@@ -541,7 +541,10 @@ With an `s3` entry and no `local` one, Kubebird creates no backup PVC: `gbak` wr
 its standard output, and restic stores it as a snapshot of a single file, under the path it would
 have had on the backup volume (e.g. `/var/lib/firebird/backup/hour/<database>.fbk`). The Jobs and Pods
 taking backups run the Firebird image (or `backup.image`), with restic's binary copied in by a
-`restic-install` init container from the restic `image`. If `gbak` fails, restic saves no snapshot.
+`restic-install` init container from the restic `image`, along with its CA bundle
+(`/etc/ssl/certs/ca-certificates.crt`, which `SSL_CERT_FILE` points restic at), since the Firebird
+images ship no CA certificates of their own; a custom `image` without that file only works with
+`http://` endpoints or `insecureSkipTLSVerify`. If `gbak` fails, restic saves no snapshot.
 Since each snapshot holds a single database, every snapshot of a run also carries the same
 `run:<timestamp>-<random>` tag: the run's UTC start time and 6 random hex digits, so two runs
 starting in the same second (e.g. a Job created by hand next to a scheduled one) never share it

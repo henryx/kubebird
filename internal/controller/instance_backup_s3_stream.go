@@ -39,7 +39,11 @@ import (
 // restic from its own, which has no gbak, while a pipe can't cross
 // containers: so an initContainer copies the restic binary (static, so it
 // runs anywhere) from the restic image into an emptyDir, and the Firebird
-// image's container runs it from there (streamingResticBin).
+// image's container runs it from there (streamingResticBin). The Firebird
+// images ship no CA certificates at all, so restic, a Go binary, couldn't
+// verify an https:// endpoint's certificate (AWS S3 included): the
+// initContainer copies the restic image's CA bundle along with the binary,
+// and the container points SSL_CERT_FILE at it (streamingCABundle).
 //
 // Confirmed against the 3.0.14, 4.0.3 and 5.0.4 images: "gbak -backup -se
 // <host>/<port>:service_mgr <database> stdout" streams a valid backup from
@@ -65,6 +69,14 @@ const (
 	// binary into streamingResticBinDir.
 	resticInstallContainerName = "restic-install"
 
+	// resticImageCABundle is the CA bundle in the restic image (Alpine),
+	// which restic-install copies to streamingCABundle.
+	resticImageCABundle = "/etc/ssl/certs/ca-certificates.crt"
+
+	// sslCertFileEnv is the variable Go's crypto/x509 reads the CA bundle
+	// from, instead of the system's (missing) one.
+	sslCertFileEnv = "SSL_CERT_FILE"
+
 	// streamingGbakStdout is the backup file name gbak treats as its
 	// standard output.
 	streamingGbakStdout = "stdout"
@@ -73,6 +85,21 @@ const (
 // streamingResticBin is the restic binary the containers streaming backups
 // run.
 var streamingResticBin = path.Join(streamingResticBinDir, binRestic)
+
+// streamingCABundle is the restic image's CA bundle, copied next to
+// streamingResticBin, which the containers streaming backups trust through
+// SSL_CERT_FILE.
+var streamingCABundle = path.Join(streamingResticBinDir, "ca-certificates.crt")
+
+// resticInstallScript renders restic-install's command: copy the restic
+// binary and, when the image has one (a custom resticImage might not), its
+// CA bundle, without which only plain http:// endpoints (or
+// insecureSkipTLSVerify) would work.
+func resticInstallScript() string {
+	return fmt.Sprintf(`cp "$(command -v %[1]s)" %[2]q
+if [ -f %[3]q ]; then cp %[3]q %[4]q; else echo "No CA bundle at %[3]s, https:// endpoints won't verify"; fi
+`, binRestic, streamingResticBin, resticImageCABundle, streamingCABundle)
+}
 
 // s3RestoredMarker is the file finishS3Restore leaves on the primary volume
 // once every database has been restored (or created), so the
@@ -127,7 +154,7 @@ func addStreamingRestic(podSpec *corev1.PodSpec, container *corev1.Container, in
 			AllowPrivilegeEscalation: ptr.To(false),
 			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 		},
-		Command:      []string{"sh", "-c", fmt.Sprintf(`cp "$(command -v %s)" %q`, binRestic, streamingResticBin)},
+		Command:      []string{"sh", "-c", resticInstallScript()},
 		VolumeMounts: []corev1.VolumeMount{bin},
 	})
 	podSpec.Volumes = append(podSpec.Volumes,
@@ -135,6 +162,7 @@ func addStreamingRestic(podSpec *corev1.PodSpec, container *corev1.Container, in
 		resticPasswordVolume(instance, s3),
 	)
 	container.Env = append(container.Env, resticEnv(instance, s3)...)
+	container.Env = append(container.Env, corev1.EnvVar{Name: sslCertFileEnv, Value: streamingCABundle})
 	container.VolumeMounts = append(container.VolumeMounts,
 		corev1.VolumeMount{Name: streamingResticBinVolumeName, MountPath: streamingResticBinDir, ReadOnly: true},
 		corev1.VolumeMount{Name: resticPasswordVolumeName, MountPath: resticPasswordMountPath, ReadOnly: true},

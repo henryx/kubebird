@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path"
 	"regexp"
 	"strings"
@@ -326,8 +327,8 @@ func TestCreateDatabaseBackupPodS3Streaming(t *testing.T) {
 	if strings.Contains(backup.Command[2], "exit 0") {
 		t.Errorf("backup script is best effort:\n%s", backup.Command[2])
 	}
-	for _, e := range backup.Env[1:] {
-		if *e.ValueFrom.SecretKeyRef.Optional {
+	for _, e := range backup.Env {
+		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && *e.ValueFrom.SecretKeyRef.Optional {
 			t.Errorf("env %s is optional", e.Name)
 		}
 	}
@@ -353,6 +354,12 @@ func checkStreamingPod(t *testing.T, pod corev1.PodSpec, primary bool) {
 		!hasMount(backup, resticPasswordVolumeName, resticPasswordMountPath, true) {
 		t.Errorf("backup mounts = %+v, want restic's binary and password", backup.VolumeMounts)
 	}
+	if !strings.Contains(install.Command[2], resticImageCABundle) || !strings.Contains(install.Command[2], streamingCABundle) {
+		t.Errorf("restic-install doesn't copy the CA bundle:\n%s", install.Command[2])
+	}
+	if env := envValue(backup.Env, sslCertFileEnv); env != streamingCABundle {
+		t.Errorf("%s = %q, want %q", sslCertFileEnv, env, streamingCABundle)
+	}
 	if hasMount(backup, primaryVolumeName, primaryDataMountPath, false) != primary {
 		t.Errorf("backup mounts = %+v, want the primary volume: %v", backup.VolumeMounts, primary)
 	}
@@ -363,6 +370,56 @@ func checkStreamingPod(t *testing.T, pod corev1.PodSpec, primary bool) {
 	}
 	if vol := resticVolume(pod.Volumes); vol == nil || *vol.Secret.Optional {
 		t.Errorf("restic password volume = %+v, want a required one", vol)
+	}
+}
+
+// envValue returns the plain value of env's variable name, or "".
+func envValue(env []corev1.EnvVar, name string) string {
+	for _, e := range env {
+		if e.Name == name {
+			return e.Value
+		}
+	}
+	return ""
+}
+
+// TestResticInstallScript runs restic-install's command under sh, its paths
+// moved into a temp dir and a stub restic on PATH: it copies the binary and
+// the CA bundle, and without a bundle (a custom image) still copies the
+// binary and succeeds, since plain http:// endpoints don't need one.
+func TestResticInstallScript(t *testing.T) {
+	for _, withBundle := range []bool{true, false} {
+		dir := t.TempDir()
+		for _, d := range []string{"path", "bin"} {
+			if err := os.Mkdir(path.Join(dir, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(path.Join(dir, "path", binRestic), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		bundle := path.Join(dir, "ca-certificates.crt")
+		if withBundle {
+			if err := os.WriteFile(bundle, []byte("certs"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := strings.NewReplacer(resticImageCABundle, bundle, streamingResticBinDir, path.Join(dir, "bin")).Replace(resticInstallScript())
+		cmd := exec.Command("sh", "-ec", script)
+		cmd.Env = append(os.Environ(), "PATH="+path.Join(dir, "path")+":/usr/bin:/bin")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("bundle %v: %v\n%s", withBundle, err, out)
+		}
+		if _, err := os.Stat(path.Join(dir, "bin", binRestic)); err != nil {
+			t.Errorf("bundle %v: restic not copied: %v", withBundle, err)
+		}
+		got, err := os.ReadFile(path.Join(dir, "bin", "ca-certificates.crt"))
+		if withBundle && string(got) != "certs" {
+			t.Errorf("CA bundle = %q, %v, want it copied", got, err)
+		}
+		if !withBundle && err == nil {
+			t.Error("CA bundle copied from nowhere")
+		}
 	}
 }
 

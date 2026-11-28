@@ -28,6 +28,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	batchv1 "k8s.io/api/batch/v1"
 
 	"github.com/henryx/kubebird/test/utils"
 )
@@ -558,6 +559,45 @@ spec:
 			output, err = s3ResticFor(s3StreamingInstanceName, "dump", "latest", "--tag", "hour", hourBackup)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(len(output)).To(BeNumerically(">", 500))
+		})
+
+		It("should give the streaming container restic's CA bundle, for https:// endpoints", func() {
+			// Silo is plain http://, so the scheduled backup above never
+			// verifies a certificate: check instead that the Firebird
+			// image's container, which ships no CA certificates, gets the
+			// bundle restic-install copies from the restic image.
+			const caJob = s3StreamingCronJob + "-ca"
+			cmd := exec.Command("kubectl", "create", "job", caJob, "--from=cronjob/"+s3StreamingCronJob,
+				"-n", namespace, "--dry-run=client", "-o", "json")
+			output, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			var job batchv1.Job
+			Expect(json.Unmarshal([]byte(output), &job)).To(Succeed())
+			job.OwnerReferences = nil
+			job.Spec.Template.Spec.Containers[0].Command = []string{"sh", "-c",
+				`echo "SSL_CERT_FILE=$SSL_CERT_FILE" && [ -n "$SSL_CERT_FILE" ] && grep -c "BEGIN CERTIFICATE" "$SSL_CERT_FILE" && /kubebird/bin/restic version`}
+			manifest, err := json.Marshal(job)
+			Expect(err).NotTo(HaveOccurred())
+			cmd = exec.Command("kubectl", "create", "-f", "-")
+			cmd.Stdin = strings.NewReader(string(manifest))
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			defer func() {
+				cmd := exec.Command("kubectl", "delete", "job", caJob, "-n", namespace, "--ignore-not-found")
+				_, _ = utils.Run(cmd)
+			}()
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "job", caJob, "-n", namespace,
+					"-o", "jsonpath={.status.succeeded}/{.status.failed}")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).NotTo(HavePrefix("/1"), "the CA bundle check failed")
+				g.Expect(output).To(HavePrefix("1/"))
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+			cmd = exec.Command("kubectl", "logs", "job/"+caJob, "-n", namespace)
+			output, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(ContainSubstring("SSL_CERT_FILE=/kubebird/bin/ca-certificates.crt"))
 		})
 
 		It("should stream the delete-time backup", func() {
