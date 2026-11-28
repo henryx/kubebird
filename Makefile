@@ -285,11 +285,11 @@ KIND_CHART_CLUSTER ?= kubebird-test-chart
 .PHONY: helm-chart
 helm-chart: kubebuilder ## Regenerate dist/chart from config/ (after RBAC or CRD changes). Also rebuilds dist/install.yaml with IMG.
 	"$(KUBEBUILDER)" edit --plugins=helm/v2-alpha
-	hack/helm-chart.sh $(HELM_CHART_DIR)
+	sh hack/helm-chart.sh $(HELM_CHART_DIR)
 
 .PHONY: test-chart
 test-chart: install-helm ## Install the chart on a Kind cluster and reconcile an Instance in a watched namespace.
-	KIND="$(KIND)" KIND_CLUSTER="$(KIND_CHART_CLUSTER)" HELM="$(HELM)" HELM_CHART_DIR="$(HELM_CHART_DIR)" hack/test-chart.sh
+	KIND="$(KIND)" KIND_CLUSTER="$(KIND_CHART_CLUSTER)" HELM="$(HELM)" HELM_CHART_DIR="$(HELM_CHART_DIR)" sh hack/test-chart.sh
 
 .PHONY: install-helm
 install-helm: ## Install the latest version of Helm.
