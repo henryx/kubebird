@@ -4,6 +4,11 @@
 
 ### Added
 
+- A Helm chart, published with every release to `oci://quay.io/kubebird/charts/kubebird` and attached
+  to the GitHub Release. Its `watchNamespaces` value lists the namespaces whose `Instance` resources
+  the operator manages (the release namespace by default), giving each the manager's `Role`, which
+  `install.yaml` only grants in `kubebird-system`. The CRD is kept on `helm uninstall`, so
+  uninstalling never deletes `Instance` resources or their data.
 - An `s3` backup destination, next to `local`, copying the local backup volume's backups to an
   encrypted [restic](https://restic.net) repository in an S3-compatible bucket (AWS S3, MinIO, Silo,
   Ceph, R2, ...). Scheduled backups upload a snapshot of their frequency's directory after every run

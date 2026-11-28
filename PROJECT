@@ -7,6 +7,10 @@ domain: github.io
 layout:
 - go.kubebuilder.io/v4
 namespaced: true
+plugins:
+  helm.kubebuilder.io/v2-alpha:
+    manifests: dist/install.yaml
+    output: dist
 projectName: kubebuilder
 repo: github.com/henryx/kubebird
 resources:

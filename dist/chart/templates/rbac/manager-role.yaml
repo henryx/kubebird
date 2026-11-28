@@ -1,0 +1,103 @@
+{{- /* Post-processed by hack/helm-chart.sh: one per watched namespace */}}
+{{- range $ns := splitList "," (include "kubebird.watchNamespaces" .) }}
+{{- with $ }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "kubebuilder.resourceName" (dict "suffix" "manager-role" "context" $) }}
+  namespace: {{ $ns }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - services
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumeclaims
+  - pods
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/exec
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - statefulsets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - cronjobs
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - kubebird.github.io
+  resources:
+  - instances
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - kubebird.github.io
+  resources:
+  - instances/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - kubebird.github.io
+  resources:
+  - instances/status
+  verbs:
+  - get
+  - patch
+  - update
+{{- end }}
+{{- end }}

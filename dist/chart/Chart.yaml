@@ -1,0 +1,24 @@
+apiVersion: v2
+name: kubebird
+description: A Kubernetes operator installing and managing Firebird RDBMS instances
+type: application
+
+# The release workflow packages the chart with --version and --app-version
+# set to the release tag. In the repository, appVersion "dev" makes the
+# manager image default to quay.io/kubebird/operator:dev, the rolling image
+# built from main, matching the CRD the chart carries.
+version: 0.0.0-dev
+appVersion: "dev"
+
+home: https://github.com/henryx/kubebird
+sources:
+  - https://github.com/henryx/kubebird
+
+keywords:
+  - kubernetes
+  - operator
+  - firebird
+  - database
+
+annotations:
+  kubebuilder.io/generated-by: kubebuilder

@@ -54,7 +54,7 @@
 ### Prerequisites
 
 - A Kubernetes cluster you have `cluster-admin` on (needed to install the CRD and RBAC).
-- `kubectl`, configured against that cluster.
+- `kubectl`, configured against that cluster, and Helm to install the chart.
 - To build from source: Go (see `go.mod` for the required version), `make`, and a container tool
   (Docker or podman) if you also want to build/push your own manager image.
 
@@ -71,10 +71,10 @@ Install the latest release directly:
 kubectl apply -f https://github.com/henryx/kubebird/releases/latest/download/install.yaml
 ```
 
-This deploys the operator into the `kubebird-system` namespace. The manager requires a
-`WATCH_NAMESPACE` env var (set on the Deployment) naming the namespace, or comma-separated list of
-namespaces, whose `Instance` resources it should reconcile. Edit the Deployment's env after
-applying, or edit `config/manager/manager.yaml` before building your own manifest, to change it.
+This deploys the operator into the `kubebird-system` namespace, managing `Instance` resources in that
+namespace only: the manager's `WATCH_NAMESPACE` env var names the namespace, or comma-separated list
+of namespaces, it reconciles, and its `Role` only grants access to `kubebird-system`. To manage
+other namespaces, install with Helm (below), which sets both from one list.
 
 Uninstall by deleting the same manifest (this also removes the CRD, and with it every `Instance`
 resource cluster-wide):
@@ -83,8 +83,34 @@ resource cluster-wide):
 kubectl delete -f https://github.com/henryx/kubebird/releases/latest/download/install.yaml
 ```
 
-Both the release and the `dev` build below only publish once lint, unit/envtest, and e2e tests all
-pass on the triggering commit. The e2e tests run against Firebird `3.0.14`, `4.0.3` and `5.0.4`.
+### With Helm
+
+Every release also publishes a Helm chart to `oci://quay.io/kubebird/charts/kubebird` (and attaches
+it to the GitHub Release), versioned like the release:
+
+```bash
+helm install kubebird oci://quay.io/kubebird/charts/kubebird --version <version> \
+  --namespace kubebird-system --create-namespace \
+  --set-json 'watchNamespaces=["firebird","firebird-staging"]'
+```
+
+`watchNamespaces` lists the namespaces whose `Instance` resources the operator manages; empty (the
+default) means the release namespace only. Each listed namespace gets the manager's `Role` and
+`RoleBinding`, so it must exist before installing or upgrading. `helm show values
+oci://quay.io/kubebird/charts/kubebird` lists every other setting (image, resources, metrics,
+ServiceMonitor, NetworkPolicy, ...). The CRD is installed by the chart but kept by `helm uninstall`
+(`crd.keep`), so uninstalling never deletes `Instance` resources or their data; remove it with
+`kubectl delete crd instances.kubebird.github.io` once you're sure.
+
+The chart is generated from `config/` into `dist/chart` by Kubebuilder's Helm plugin (`make
+helm-chart`). Installed from a checkout, it defaults to the `dev` image below:
+
+```bash
+helm install kubebird dist/chart --namespace kubebird-system --create-namespace
+```
+
+Both the release and the `dev` build below only publish once lint, unit/envtest, e2e and chart tests
+all pass on the triggering commit. The e2e tests run against Firebird `3.0.14`, `4.0.3` and `5.0.4`.
 
 ### Development builds
 

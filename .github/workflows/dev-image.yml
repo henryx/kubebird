@@ -1,9 +1,10 @@
 name: Dev image
 
-# Triggered by pushing to main. Runs the Lint, Tests and E2E Tests workflows
-# first and only proceeds if all of them pass, then builds the manager image
-# and pushes it to quay.io tagged "dev", giving a rolling image that tracks
-# main without cutting a versioned release or GitHub Release.
+# Triggered by pushing to main. Runs the Lint, Tests, E2E Tests and Test
+# Chart workflows first and only proceeds if all of them pass, then builds
+# the manager image and pushes it to quay.io tagged "dev", giving a rolling
+# image that tracks main without cutting a versioned release or GitHub
+# Release.
 #
 # Requires these repository secrets:
 #   QUAY_USERNAME - quay.io robot account (or user) name
@@ -32,8 +33,13 @@ jobs:
     permissions:
       contents: read
 
+  test-chart:
+    uses: ./.github/workflows/test-chart.yml
+    permissions:
+      contents: read
+
   dev-image:
-    needs: [lint, test, test-e2e]
+    needs: [lint, test, test-e2e, test-chart]
     permissions:
       contents: read
     name: Build and push dev image
