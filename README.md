@@ -85,11 +85,11 @@ kubectl delete -f https://github.com/henryx/kubebird/releases/latest/download/in
 
 ### With Helm
 
-Every release also publishes a Helm chart to `oci://quay.io/kubebird/charts/kubebird` (and attaches
+Every release also publishes a Helm chart to `oci://quay.io/kubebird/charts` (and attaches
 it to the GitHub Release), versioned like the release:
 
 ```bash
-helm install kubebird oci://quay.io/kubebird/charts/kubebird --version <version> \
+helm install kubebird oci://quay.io/kubebird/charts --version <version> \
   --namespace kubebird-system --create-namespace \
   --set-json 'watchNamespaces=["firebird","firebird-staging"]'
 ```
@@ -97,7 +97,7 @@ helm install kubebird oci://quay.io/kubebird/charts/kubebird --version <version>
 `watchNamespaces` lists the namespaces whose `Instance` resources the operator manages; empty (the
 default) means the release namespace only. Each listed namespace gets the manager's `Role` and
 `RoleBinding`, so it must exist before installing or upgrading. `helm show values
-oci://quay.io/kubebird/charts/kubebird` lists every other setting (image, resources, metrics,
+oci://quay.io/kubebird/charts` lists every other setting (image, resources, metrics,
 ServiceMonitor, NetworkPolicy, ...). The CRD is installed by the chart but kept by `helm uninstall`
 (`crd.keep`), so uninstalling never deletes `Instance` resources or their data; remove it with
 `kubectl delete crd instances.kubebird.github.io` once you're sure.

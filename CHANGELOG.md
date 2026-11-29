@@ -4,7 +4,7 @@
 
 ### Added
 
-- A Helm chart, published with every release to `oci://quay.io/kubebird/charts/kubebird` and attached
+- A Helm chart, published with every release to `oci://quay.io/kubebird/charts` and attached
   to the GitHub Release. Its `watchNamespaces` value lists the namespaces whose `Instance` resources
   the operator manages (the release namespace by default), giving each the manager's `Role`, which
   `install.yaml` only grants in `kubebird-system`. The CRD is kept on `helm uninstall`, so

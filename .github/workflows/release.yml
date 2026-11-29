@@ -6,7 +6,7 @@ name: Release
 # release version and "latest", and publishes a GitHub Release with the
 # consolidated CRD+RBAC+Deployment manifest (dist/install.yaml) attached.
 # The Helm chart (dist/chart), packaged with the release version as both its
-# version and appVersion, is pushed to oci://quay.io/kubebird/charts and
+# version and appVersion, is pushed with oras to oci://quay.io/kubebird/charts and
 # attached to the GitHub Release too.
 #
 # Requires these repository secrets:
@@ -77,6 +77,16 @@ jobs:
       - name: Install Helm
         run: make install-helm
 
+      - name: Install ORAS
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.4.0
+
+      # "helm push" always appends the chart's name to the destination
+      # (oci://quay.io/kubebird/charts would become quay.io/kubebird/charts/kubebird),
+      # so the packaged chart is pushed with oras instead, to the exact
+      # repository, with the media types helm push uses: the config is
+      # Chart.yaml as JSON, the single layer the packaged chart.
       - name: Package and push the Helm chart
         env:
           QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
@@ -84,8 +94,12 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: |
           helm package dist/chart --version "$VERSION" --app-version "$VERSION" --destination dist
-          printf '%s' "$QUAY_PASSWORD" | helm registry login quay.io --username "$QUAY_USERNAME" --password-stdin
-          helm push "dist/kubebird-$VERSION.tgz" oci://quay.io/kubebird/charts
+          tar -xzOf "dist/kubebird-$VERSION.tgz" kubebird/Chart.yaml | yq -o json -I0 . > dist/chart-config.json
+          printf '%s' "$QUAY_PASSWORD" | oras login quay.io --username "$QUAY_USERNAME" --password-stdin
+          cd dist
+          oras push "quay.io/kubebird/charts:$VERSION" \
+            --config chart-config.json:application/vnd.cncf.helm.config.v1+json \
+            "kubebird-$VERSION.tgz:application/vnd.cncf.helm.chart.content.v1.tar+gzip"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
