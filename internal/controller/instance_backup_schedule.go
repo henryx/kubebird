@@ -362,24 +362,23 @@ func (r *InstanceReconciler) mutateScheduledBackupCronJob(cronJob *batchv1.CronJ
 	switch s3 := s3Destination(instance); {
 	case s3 != nil && s3Streaming(instance):
 		// No backup volume: the Job streams every backup into the
-		// repository (see streamingScheduledBackupScript), so it needs
+		// bucket (see streamingScheduledBackupScript), so it needs
 		// neither the backup PVC nor to run on the Firebird pod's node.
 		backup.Command = []string{"sh", "-c", streamingScheduledBackupScript(instance, s3, freq)}
 		backup.VolumeMounts = nil
 		podSpec.Affinity = nil
 		podSpec.Volumes = nil
-		addStreamingRestic(&podSpec, &backup, instance, s3)
+		addStreamingAWS(&podSpec, &backup, s3)
 		podSpec.Containers = []corev1.Container{backup}
 	case s3 != nil:
 		// The backup runs first, as an initContainer, so the upload only
 		// starts once it succeeded, and a failed backup fails the Job
-		// without uploading anything (see resticUploadScript).
+		// without uploading anything (see s3UploadScript).
 		podSpec.InitContainers = []corev1.Container{backup}
 		podSpec.Containers = []corev1.Container{
-			resticContainer(instance, s3, uploadContainerName,
-				resticUploadScript(instance, s3, freq.name, frequencyRetention(instance, freq)), false),
+			awsCLIContainer(s3, uploadContainerName,
+				s3UploadScript(instance, s3, freq.name, frequencyRetention(instance, freq)), false),
 		}
-		podSpec.Volumes = append(podSpec.Volumes, resticPasswordVolume(instance, s3))
 	}
 
 	cronJob.Labels = withFirebirdVersionLabel(instance, labelsForInstance(instance.Name))

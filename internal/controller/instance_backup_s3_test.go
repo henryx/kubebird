@@ -36,6 +36,8 @@ import (
 const (
 	testS3Bucket      = "kubebird"
 	testS3Credentials = "s3-credentials"
+	testS3Endpoint    = "http://silo:9000"
+	testS3Region      = "eu-west-1"
 )
 
 // s3TestInstance returns an Instance with a local backup volume and the
@@ -92,82 +94,91 @@ func TestS3Destination(t *testing.T) {
 	}
 }
 
-func TestResticRepository(t *testing.T) {
+func TestS3Paths(t *testing.T) {
 	cases := []struct {
-		s3   kubebirdv1.S3BackupSpec
-		want string
+		s3             kubebirdv1.S3BackupSpec
+		url, uri, keys string
 	}{
-		{kubebirdv1.S3BackupSpec{Bucket: "b"}, "s3:s3.amazonaws.com/b/default/test"},
-		{kubebirdv1.S3BackupSpec{Bucket: "b", Endpoint: "http://silo:9000/", Prefix: "/x/y/"}, "s3:http://silo:9000/b/x/y"},
-		{kubebirdv1.S3BackupSpec{Bucket: "b", Endpoint: "minio.example.com:9000"}, "s3:minio.example.com:9000/b/default/test"},
+		{kubebirdv1.S3BackupSpec{Bucket: "b"}, "", "s3://b/default/test/hour", "default/test/hour/"},
+		{kubebirdv1.S3BackupSpec{Bucket: "b", Endpoint: testS3Endpoint + "/", Prefix: "/x/y/"}, testS3Endpoint, "s3://b/x/y/hour", "x/y/hour/"},
+		{kubebirdv1.S3BackupSpec{Bucket: "b", Endpoint: "minio.example.com:9000"}, "https://minio.example.com:9000", "s3://b/default/test/hour", "default/test/hour/"},
 	}
 	for _, c := range cases {
-		if got := resticRepository(s3TestInstance(&c.s3), &c.s3); got != c.want {
-			t.Errorf("resticRepository(%+v) = %q, want %q", c.s3, got, c.want)
+		instance := s3TestInstance(&c.s3)
+		if got := s3EndpointURL(&c.s3); got != c.url {
+			t.Errorf("s3EndpointURL(%+v) = %q, want %q", c.s3, got, c.url)
+		}
+		if got := s3URI(instance, &c.s3, backupFrequencyHour); got != c.uri {
+			t.Errorf("s3URI(%+v) = %q, want %q", c.s3, got, c.uri)
+		}
+		if got := s3KeyPrefix(instance, &c.s3, backupFrequencyHour); got != c.keys {
+			t.Errorf("s3KeyPrefix(%+v) = %q, want %q", c.s3, got, c.keys)
 		}
 	}
 }
 
-func TestResticCommand(t *testing.T) {
-	if got, want := resticCommand(&kubebirdv1.S3BackupSpec{}), "restic --password-file /etc/kubebird/restic/password"; got != want {
-		t.Errorf("resticCommand() = %q, want %q", got, want)
-	}
-	got := resticCommand(&kubebirdv1.S3BackupSpec{ForcePathStyle: true, Region: "eu-west-1", InsecureSkipTLSVerify: true})
-	for _, want := range []string{"-o s3.bucket-lookup=path", "-o s3.region=eu-west-1", "--insecure-tls"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("resticCommand() = %q, missing %q", got, want)
+func TestS3SetupScript(t *testing.T) {
+	pathStyle := s3SetupScript(binAWS, &kubebirdv1.S3BackupSpec{Bucket: "b", ForcePathStyle: true})
+	for _, want := range []string{
+		`printf '%s\n' '[default]' 's3 =' '  addressing_style = path' '  multipart_chunksize = 128MB' '  max_concurrent_requests = 2' > "$AWS_CONFIG_FILE"`,
+		`if ! aws s3api head-bucket --bucket "b" >/dev/null 2>&1; then`,
+		`aws s3 mb "s3://b"`,
+	} {
+		if !strings.Contains(pathStyle, want) {
+			t.Errorf("setup script missing %q:\n%s", want, pathStyle)
 		}
+	}
+	if auto := s3SetupScript(binAWS, &kubebirdv1.S3BackupSpec{Bucket: "b"}); strings.Contains(auto, "addressing_style") {
+		t.Errorf("setup script without forcePathStyle sets the addressing style:\n%s", auto)
+	}
+	if got := awsCommand(binAWS, &kubebirdv1.S3BackupSpec{InsecureSkipTLSVerify: true}); got != "aws --no-verify-ssl" {
+		t.Errorf("awsCommand() with insecureSkipTLSVerify = %q", got)
 	}
 }
 
-func TestFirebirdVersionTag(t *testing.T) {
+func TestBackupFirebirdVersion(t *testing.T) {
 	cases := []struct {
 		name, spec, detected, version, want string
 	}{
-		{"spec.version, not detected yet", testFirebird4Version, "", testFirebird4Version, "firebird:4.0.3"},
-		{"spec.version, detected", testLatestVersion, testFirebird5Version, testLatestVersion, "firebird:5.0.4"},
-		{"a major upgrade's backup of the version upgraded from", testFirebird4Version, testVersion, testVersion, "firebird:3.0.14"},
-		{"the version upgraded from, as an image tag", testFirebird5Version, testFirebird4Version, "4", "firebird:4"},
+		{"spec.version, not detected yet", testFirebird4Version, "", testFirebird4Version, testFirebird4Version},
+		{"spec.version, detected", testLatestVersion, testFirebird5Version, testLatestVersion, testFirebird5Version},
+		{"a major upgrade's backup of the version upgraded from", testFirebird4Version, testVersion, testVersion, testVersion},
+		{"the version upgraded from, as an image tag", testFirebird5Version, testFirebird4Version, "4", "4"},
 	}
 	for _, c := range cases {
 		instance := s3TestInstance(nil)
 		instance.Spec.Version = c.spec
 		instance.Status.FirebirdVersion = c.detected
-		if got := firebirdVersionTag(instance, c.version); got != c.want {
-			t.Errorf("%s: firebirdVersionTag() = %q, want %q", c.name, got, c.want)
+		if got := backupFirebirdVersion(instance, c.version); got != c.want {
+			t.Errorf("%s: backupFirebirdVersion() = %q, want %q", c.name, got, c.want)
 		}
 	}
 }
 
-func TestResticDuration(t *testing.T) {
-	cases := []struct {
-		d    retentionDuration
-		want string
-	}{
-		{retentionDuration{amount: 12, unit: 'h'}, "12h"},
-		{retentionDuration{amount: 3, unit: 'd'}, "3d"},
-		{retentionDuration{amount: 4, unit: 'w'}, "28d"}, // restic has no weeks
-		{retentionDuration{amount: 6, unit: 'm'}, "6m"},
-		{retentionDuration{amount: 2, unit: 'y'}, "2y"},
-	}
-	for _, c := range cases {
-		if got := c.d.resticDuration(); got != c.want {
-			t.Errorf("resticDuration(%+v) = %q, want %q", c.d, got, c.want)
-		}
-	}
-}
-
-func TestResticEnv(t *testing.T) {
+func TestAWSEnv(t *testing.T) {
 	s3 := &kubebirdv1.S3BackupSpec{Bucket: testS3Bucket}
-	instance := s3TestInstance(s3)
-	if env := resticEnv(instance, s3); len(env) != 1 || env[0].Name != "RESTIC_REPOSITORY" {
-		t.Errorf("resticEnv() without credentials = %v, want only RESTIC_REPOSITORY (ambient credentials)", env)
+	env := awsEnv(s3)
+	if envValue(env, "AWS_CONFIG_FILE") != awsConfigFile || envValue(env, "AWS_DEFAULT_REGION") != awsDefaultRegion {
+		t.Errorf("awsEnv() = %v, want the config file and the default region", env)
+	}
+	for _, e := range env {
+		if e.Name == "AWS_ENDPOINT_URL" || e.ValueFrom != nil {
+			t.Errorf("awsEnv() for AWS S3 with ambient credentials sets %s", e.Name)
+		}
 	}
 
+	s3.Region = testS3Region
+	s3.Endpoint = testS3Endpoint
 	s3.Credentials.SecretRef = testS3Credentials
-	env := resticEnv(instance, s3)
+	env = awsEnv(s3)
+	if envValue(env, "AWS_DEFAULT_REGION") != testS3Region || envValue(env, "AWS_ENDPOINT_URL") != testS3Endpoint {
+		t.Errorf("awsEnv() = %v, want the region and endpoint", env)
+	}
 	keys := map[string]bool{}
-	for _, e := range env[1:] {
+	for _, e := range env {
+		if e.ValueFrom == nil {
+			continue
+		}
 		ref := e.ValueFrom.SecretKeyRef
 		if ref.Name != testS3Credentials || ref.Key != e.Name || *ref.Optional {
 			t.Errorf("env %s = %+v, want key %s of %s, not optional", e.Name, ref, e.Name, testS3Credentials)
@@ -175,13 +186,13 @@ func TestResticEnv(t *testing.T) {
 		keys[e.Name] = true
 	}
 	if !keys[s3AccessKeyIDKey] || !keys[s3SecretAccessKeyKey] {
-		t.Errorf("resticEnv() = %v, want both AWS keys", env)
+		t.Errorf("awsEnv() = %v, want both AWS keys", env)
 	}
 }
 
 // TestMutateStatefulSetS3 checks the backup-restore initContainer runs
-// before security-database-init, with the backup volume writable and the
-// password mounted, and that nothing changes without an s3 destination.
+// before security-database-init, with the backup volume writable, and
+// that nothing changes without an s3 destination.
 func TestMutateStatefulSetS3(t *testing.T) {
 	s3 := &kubebirdv1.S3BackupSpec{Bucket: testS3Bucket}
 	instance := s3TestInstance(s3)
@@ -200,21 +211,17 @@ func TestMutateStatefulSetS3(t *testing.T) {
 		t.Fatalf("initContainers = %v, want backup-restore then security-database-init", containerNames(inits))
 	}
 	restore := inits[0]
-	if restore.Image != defaultResticImage {
-		t.Errorf("backup-restore image = %q, want %q", restore.Image, defaultResticImage)
+	if restore.Image != defaultAWSCLIImage {
+		t.Errorf("backup-restore image = %q, want %q", restore.Image, defaultAWSCLIImage)
 	}
-	if !hasMount(restore, backupVolumeName, backupDataMountPath, false) || !hasMount(restore, resticPasswordVolumeName, resticPasswordMountPath, true) {
+	if !hasMount(restore, backupVolumeName, backupDataMountPath, false) {
 		t.Errorf("backup-restore mounts = %+v", restore.VolumeMounts)
 	}
-	if !strings.Contains(restore.Command[2], `snapshots --tag "base" --group-by paths --latest 1 --json`) {
-		t.Errorf("backup-restore script doesn't restore the base snapshots:\n%s", restore.Command[2])
+	if !strings.Contains(restore.Command[2], `aws s3 sync --only-show-errors --exclude "*.partial" "s3://kubebird/default/test/base"`) {
+		t.Errorf("backup-restore script doesn't restore the base objects:\n%s", restore.Command[2])
 	}
 	if hasMount(restore, primaryVolumeName, primaryDataMountPath, true) {
 		t.Error("backup-restore mounts the primary volume next to a local destination")
-	}
-	vol := resticVolume(sts.Spec.Template.Spec.Volumes)
-	if vol == nil || vol.Secret.SecretName != "test-restic" || *vol.Secret.Optional {
-		t.Errorf("restic password volume = %+v, want the required test-restic Secret", vol)
 	}
 
 	plain := s3TestInstance(nil)
@@ -224,9 +231,6 @@ func TestMutateStatefulSetS3(t *testing.T) {
 	}
 	if n := containerNames(sts.Spec.Template.Spec.InitContainers); len(n) != 1 {
 		t.Errorf("initContainers without s3 = %v, want only security-database-init", n)
-	}
-	if resticVolume(sts.Spec.Template.Spec.Volumes) != nil {
-		t.Error("restic password volume present without an s3 destination")
 	}
 }
 
@@ -257,10 +261,13 @@ func TestMutateScheduledBackupCronJobS3(t *testing.T) {
 	if !hasMount(upload, backupVolumeName, backupDataMountPath, true) {
 		t.Errorf("upload mounts = %+v, want the backup volume read-only", upload.VolumeMounts)
 	}
+	if upload.Image != defaultAWSCLIImage {
+		t.Errorf("upload image = %q, want %q", upload.Image, defaultAWSCLIImage)
+	}
 	script := upload.Command[2]
 	for _, want := range []string{
-		`backup --retry-lock 1h --host "test" --tag "hour" --tag "firebird:3.0.14" --exclude ".claim-*" "/var/lib/firebird/backup/hour"`,
-		`forget --retry-lock 1h --tag "hour" --group-by '' --keep-within 2h --prune`,
+		`aws s3 sync --only-show-errors --exclude ".claim-*" "$@" --metadata "Firebird-Version=3.0.14" "/var/lib/firebird/backup/hour" "s3://kubebird/default/test/hour"`,
+		`LIST=$(aws s3api list-objects-v2 --bucket "kubebird" --prefix "default/test/hour/" --query 'Contents[].Key' --output text)`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("upload script missing %q:\n%s", want, script)
@@ -268,9 +275,6 @@ func TestMutateScheduledBackupCronJobS3(t *testing.T) {
 	}
 	if pod.Affinity == nil || pod.Affinity.PodAffinity == nil {
 		t.Error("the Job lost its pod affinity to the Firebird pod")
-	}
-	if vol := resticVolume(pod.Volumes); vol == nil || *vol.Secret.Optional {
-		t.Errorf("restic password volume = %+v, want a required one", vol)
 	}
 
 	plain := s3TestInstance(nil)
@@ -307,16 +311,13 @@ func TestCreateDatabaseBackupPodS3(t *testing.T) {
 	}
 	upload := pod.Spec.Containers[0]
 	if strings.Contains(upload.Command[2], "exit 0") || strings.Contains(upload.Command[2], "timeout") ||
-		!strings.Contains(upload.Command[2], `--tag "base"`) {
+		!strings.Contains(upload.Command[2], `aws s3 sync --only-show-errors --metadata "Firebird-Version=3.0.14" "/var/lib/firebird/backup/base" "s3://kubebird/default/test/base"`) {
 		t.Errorf("upload script isn't a failing upload of base:\n%s", upload.Command[2])
 	}
-	for _, e := range upload.Env[1:] {
-		if *e.ValueFrom.SecretKeyRef.Optional {
+	for _, e := range upload.Env {
+		if e.ValueFrom != nil && *e.ValueFrom.SecretKeyRef.Optional {
 			t.Errorf("env %s is optional", e.Name)
 		}
-	}
-	if vol := resticVolume(pod.Spec.Volumes); vol == nil || *vol.Secret.Optional {
-		t.Errorf("restic password volume = %+v, want a required one", vol)
 	}
 }
 
@@ -336,40 +337,10 @@ func TestPodFailureReasonInitContainer(t *testing.T) {
 func TestReconcileS3Secrets(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("generates the repository password once", func(t *testing.T) {
-		instance := s3TestInstance(&kubebirdv1.S3BackupSpec{Bucket: testS3Bucket})
-		r := s3TestReconciler(t)
-		if err := r.reconcileS3Secrets(ctx, instance); err != nil {
-			t.Fatal(err)
-		}
-		secret := &corev1.Secret{}
-		key := types.NamespacedName{Name: "test-restic", Namespace: instance.Namespace}
-		if err := r.Get(ctx, key, secret); err != nil {
-			t.Fatal(err)
-		}
-		password := secret.StringData[resticPasswordKey]
-		if len(password) < 20 {
-			t.Errorf("generated password = %q, want a random one", password)
-		}
-		if len(secret.OwnerReferences) != 0 {
-			t.Error("the repository Secret is owner-referenced, so deleting the Instance would delete it")
-		}
-		if err := r.reconcileS3Secrets(ctx, instance); err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Get(ctx, key, secret); err != nil {
-			t.Fatal(err)
-		}
-		if secret.StringData[resticPasswordKey] != password {
-			t.Error("a second reconcile changed the repository password")
-		}
-	})
-
-	t.Run("requires referenced Secrets to exist", func(t *testing.T) {
+	t.Run("requires the credentials Secret to exist", func(t *testing.T) {
 		instance := s3TestInstance(&kubebirdv1.S3BackupSpec{
 			Bucket:      testS3Bucket,
 			Credentials: kubebirdv1.S3CredentialsSpec{SecretRef: testS3Credentials},
-			Repository:  kubebirdv1.ResticRepositorySpec{SecretRef: "my-restic"},
 		})
 		r := s3TestReconciler(t)
 		if err := r.reconcileS3Secrets(ctx, instance); err == nil || !strings.Contains(err.Error(), testS3Credentials) {
@@ -378,11 +349,29 @@ func TestReconcileS3Secrets(t *testing.T) {
 
 		credentials := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: testS3Credentials, Namespace: instance.Namespace}}
 		r = s3TestReconciler(t, credentials)
-		if err := r.reconcileS3Secrets(ctx, instance); err == nil || !strings.Contains(err.Error(), "my-restic") {
-			t.Errorf("reconcileS3Secrets() = %v, want the missing repository Secret reported", err)
+		if err := r.reconcileS3Secrets(ctx, instance); err != nil {
+			t.Errorf("reconcileS3Secrets() = %v, want nil", err)
 		}
-		if got := s3SecretNames(instance); len(got) != 2 || got[0] != "my-restic" || got[1] != testS3Credentials {
+		if got := s3SecretNames(instance); len(got) != 1 || got[0] != testS3Credentials {
 			t.Errorf("s3SecretNames() = %v", got)
+		}
+	})
+
+	t.Run("creates no Secret with ambient credentials", func(t *testing.T) {
+		instance := s3TestInstance(&kubebirdv1.S3BackupSpec{Bucket: testS3Bucket})
+		r := s3TestReconciler(t)
+		if err := r.reconcileS3Secrets(ctx, instance); err != nil {
+			t.Fatal(err)
+		}
+		secrets := &corev1.SecretList{}
+		if err := r.List(ctx, secrets); err != nil {
+			t.Fatal(err)
+		}
+		if len(secrets.Items) != 0 {
+			t.Errorf("reconcileS3Secrets() created %d Secrets, want none", len(secrets.Items))
+		}
+		if got := s3SecretNames(instance); got != nil {
+			t.Errorf("s3SecretNames() = %v, want none", got)
 		}
 	})
 
@@ -412,14 +401,4 @@ func hasMount(c corev1.Container, volume, mountPath string, readOnly bool) bool 
 		}
 	}
 	return false
-}
-
-// resticVolume returns the restic password volume among volumes, or nil.
-func resticVolume(volumes []corev1.Volume) *corev1.Volume {
-	for i := range volumes {
-		if volumes[i].Name == resticPasswordVolumeName {
-			return &volumes[i]
-		}
-	}
-	return nil
 }

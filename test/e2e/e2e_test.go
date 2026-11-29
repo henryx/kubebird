@@ -378,14 +378,14 @@ var _ = Describe("Manager", Ordered, func() {
 		// instanceS3BackupSpecs (test/e2e/instance_s3_backup_test.go)
 		// exercises the s3 backup destination against Silo, deployed
 		// into the Kind cluster (see setupSilo): a scheduled backup and
-		// the delete-time backup reach the restic repository, and, with
-		// the backup PVC deleted too, a recreated Instance restores its
-		// database and users from the repository alone.
+		// the delete-time backup reach the bucket, and, with the backup
+		// PVC deleted too, a recreated Instance restores its database
+		// and users from the bucket alone.
 		instanceS3BackupSpecs()
 
 		// instanceS3StreamingBackupSpecs (same file) exercises an s3
 		// destination without a local one: no backup PVC, scheduled
-		// and delete-time backups streamed into the repository, and a
+		// and delete-time backups streamed into the bucket, and a
 		// recreated Instance restoring from it only once.
 		instanceS3StreamingBackupSpecs()
 
@@ -393,8 +393,8 @@ var _ = Describe("Manager", Ordered, func() {
 		// (test/e2e/instance_s3_streaming_load_test.go) streams every
 		// frequency's backup to S3 at once, plus extra hourly runs,
 		// while a writer keeps committing: no Job fails, the writer
-		// never stops, every run gets its own run tag, and every
-		// snapshot restores to a consistent database.
+		// never stops, every run gets its own timestamp, and every
+		// backup restores to a consistent database.
 		instanceS3StreamingLoadSpecs()
 	})
 })

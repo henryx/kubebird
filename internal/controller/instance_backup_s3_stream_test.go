@@ -22,7 +22,6 @@ import (
 	"os"
 	"os/exec"
 	"path"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -85,144 +84,6 @@ func TestS3Streaming(t *testing.T) {
 	}
 }
 
-// runTagPattern matches a streaming run's run tag.
-var runTagPattern = regexp.MustCompile(`run:[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}`)
-
-// sameRun checks every backup call carries the same run tag, and returns
-// the calls with it replaced by "run:RUN".
-func sameRun(t *testing.T, calls []string) []string {
-	t.Helper()
-	run := ""
-	normalized := make([]string, len(calls))
-	for i, c := range calls {
-		if strings.HasPrefix(c, "backup ") {
-			tags := runTagPattern.FindAllString(c, -1)
-			if len(tags) != 1 || (run != "" && tags[0] != run) {
-				t.Fatalf("backup call %q has run tags %v, want the run's single one (%q)", c, tags, run)
-			}
-			run = tags[0]
-		}
-		normalized[i] = runTagPattern.ReplaceAllString(c, "run:RUN")
-	}
-	return normalized
-}
-
-func TestStreamingScheduledBackupScript(t *testing.T) {
-	s3 := &kubebirdv1.S3BackupSpec{Bucket: testS3Bucket, ForcePathStyle: true}
-	instance := s3StreamingTestInstance(s3)
-	// The version tag is the one the server reported, not the image tag.
-	instance.Spec.Version = testLatestVersion
-	instance.Status.FirebirdVersion = testFirebird5Version
-	script := streamingScheduledBackupScript(instance, s3, backupFrequencies[0])
-
-	t.Run("streams every database, then forgets the frequency's expired snapshots", func(t *testing.T) {
-		r := newResticScriptRun(t)
-		calls, out, ok := r.run(script, stubInitExists, "SYSDBA_PASSWORD=s3cr3t")
-		if !ok {
-			t.Fatalf("script failed:\n%s", out)
-		}
-		calls = sameRun(t, calls)
-		want := make([]string, 0, 4)
-		want = append(want, resticInitCall)
-		for _, db := range []string{"a", "b"} {
-			want = append(want, "backup --retry-lock 1h --host test --tag hour --tag run:RUN --tag firebird:5.0.4 --stdin-filename "+
-				r.path(path.Join(scheduledBackupDir(backupFrequencyHour), db+".fbk"))+
-				" --stdin-from-command -- gbak -backup -se test/3050:service_mgr "+
-				r.path(path.Join(primaryDataMountPath, db+".fdb"))+" stdout -user SYSDBA -password s3cr3t")
-		}
-		want = append(want, "forget --retry-lock 1h --tag hour --group-by paths --keep-within 2h --prune")
-		if strings.Join(calls, "\n") != strings.Join(want, "\n") {
-			t.Fatalf("calls =\n%s\nwant\n%s", strings.Join(calls, "\n"), strings.Join(want, "\n"))
-		}
-		gbak, err := os.ReadFile(r.gbakLog)
-		if err != nil || strings.Count(string(gbak), "-backup -se") != 2 {
-			t.Errorf("gbak calls = %q (%v), want two backups through the Services API", gbak, err)
-		}
-	})
-
-	t.Run("fails without forgetting anything when gbak fails", func(t *testing.T) {
-		calls, out, ok := newResticScriptRun(t).run(script, stubInitExists, "STUB_GBAK_FAIL=1")
-		if ok {
-			t.Fatalf("script succeeded after a failed gbak:\n%s", out)
-		}
-		if got := subcommands(calls); strings.Join(got, ",") != "init,backup" {
-			t.Errorf("calls = %v, want init, backup", calls)
-		}
-	})
-
-	t.Run("only forgets when there's no database", func(t *testing.T) {
-		empty := s3StreamingTestInstance(s3)
-		empty.Status.Databases = nil
-		calls, out, ok := newResticScriptRun(t).run(streamingScheduledBackupScript(empty, s3, backupFrequencies[0]), "STUB_INIT=new")
-		if !ok {
-			t.Fatalf("script failed:\n%s", out)
-		}
-		if got := subcommands(calls); strings.Join(got, ",") != "init,forget" {
-			t.Errorf("calls = %v, want init, forget", calls)
-		}
-	})
-}
-
-func TestStreamingBaseBackupScript(t *testing.T) {
-	s3 := &kubebirdv1.S3BackupSpec{Bucket: testS3Bucket}
-	instance := s3StreamingTestInstance(s3)
-	// A major upgrade's backup, still with the version upgraded from.
-	instance.Spec.Version = testFirebird4Version
-	instance.Status.FirebirdVersion = testVersion
-	script := streamingBaseBackupScript(instance, s3, testVersion)
-
-	r := newResticScriptRun(t)
-	writeSecurityDatabase(t, r)
-	calls, out, ok := r.run(script, stubInitExists)
-	if !ok || !strings.Contains(out, "Uploaded the backup") {
-		t.Fatalf("script failed:\n%s", out)
-	}
-	calls = sameRun(t, calls)
-	backup := func(file, db string) string {
-		return "backup --retry-lock 1h --host test --tag base --tag run:RUN --tag firebird:3.0.14 --stdin-filename " + r.path(path.Join(instanceBackupDir(), file)) +
-			" --stdin-from-command -- gbak -backup " + r.path(path.Join(primaryDataMountPath, db)) + " stdout"
-	}
-	want := []string{
-		resticInitCall,
-		backup(backupFileName(streamingTestDatabaseA), streamingTestDatabaseA),
-		backup(backupFileName(streamingTestDatabaseB), streamingTestDatabaseB),
-		backup("security3.fbk", "security3.fdb"),
-	}
-	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("calls =\n%s\nwant\n%s", strings.Join(calls, "\n"), strings.Join(want, "\n"))
-	}
-
-	// Not best effort: the snapshots are the only copy left.
-	for name, env := range map[string]string{"repository": stubInitDenied, "upload": "STUB_BACKUP_FAIL=1", "gbak": "STUB_GBAK_FAIL=1"} {
-		failed := newResticScriptRun(t)
-		writeSecurityDatabase(t, failed)
-		if _, out, ok := failed.run(script, stubInitExists, env); ok {
-			t.Errorf("failed %s: script succeeded:\n%s", name, out)
-		}
-	}
-
-	// Deleted before the Firebird pod ever started: no security database
-	// to back up, and nothing in status.databases either.
-	instance.Status.Databases = nil
-	r = newResticScriptRun(t)
-	calls, out, ok = r.run(streamingBaseBackupScript(instance, s3, testVersion), stubInitExists)
-	if !ok || !strings.Contains(out, "No security database") {
-		t.Fatalf("without a security database, script failed or didn't say so:\n%s", out)
-	}
-	if strings.Join(calls, "\n") != resticInitCall {
-		t.Errorf("without a security database, calls = %v, want only init", calls)
-	}
-}
-
-// writeSecurityDatabase creates an empty testVersion security database
-// file on r's primary volume.
-func writeSecurityDatabase(t *testing.T, r *resticScriptRun) {
-	t.Helper()
-	if err := os.WriteFile(path.Join(r.path(primaryDataMountPath), securityDatabaseFileNameForVersion(testVersion)), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // TestMutateStatefulSetS3Streaming checks the StatefulSet restores into an
 // emptyDir backup volume, never the backup PVC, with backup-restore able
 // to see the primary volume's s3RestoredMarker, and that
@@ -270,7 +131,7 @@ func TestMutateStatefulSetS3Streaming(t *testing.T) {
 }
 
 // TestMutateScheduledBackupCronJobS3Streaming checks a frequency's Job
-// streams from the Firebird image with restic copied in, mounting no
+// streams from the Firebird image with the AWS CLI copied in, mounting no
 // backup PVC and free to run on any node.
 func TestMutateScheduledBackupCronJobS3Streaming(t *testing.T) {
 	s3 := &kubebirdv1.S3BackupSpec{Bucket: testS3Bucket, Credentials: kubebirdv1.S3CredentialsSpec{SecretRef: testS3Credentials}}
@@ -290,14 +151,14 @@ func TestMutateScheduledBackupCronJobS3Streaming(t *testing.T) {
 	if backup.Image != backupImage(instance) {
 		t.Errorf("backup image = %q, want %q", backup.Image, backupImage(instance))
 	}
-	if !strings.Contains(backup.Command[2], `--stdin-from-command -- gbak -backup -se test/3050:service_mgr "/var/lib/firebird/data/a.fdb" stdout`) {
+	if !strings.Contains(backup.Command[2], `s3_stream "s3://kubebird/default/test/hour/a-""$TS".fbk gbak -backup -se test/3050:service_mgr "/var/lib/firebird/data/a.fdb" stdout`) {
 		t.Errorf("backup script doesn't stream a.fdb:\n%s", backup.Command[2])
 	}
 	envs := map[string]bool{}
 	for _, e := range backup.Env {
 		envs[e.Name] = true
 	}
-	for _, name := range []string{"SYSDBA_PASSWORD", "RESTIC_REPOSITORY", s3AccessKeyIDKey, s3SecretAccessKeyKey} {
+	for _, name := range []string{"SYSDBA_PASSWORD", "AWS_CONFIG_FILE", s3AccessKeyIDKey, s3SecretAccessKeyKey} {
 		if !envs[name] {
 			t.Errorf("backup env misses %s", name)
 		}
@@ -305,7 +166,7 @@ func TestMutateScheduledBackupCronJobS3Streaming(t *testing.T) {
 }
 
 // TestCreateDatabaseBackupPodS3Streaming checks the delete-time backup Pod
-// streams from the Firebird image with restic copied in, mounting no
+// streams from the Firebird image with the AWS CLI copied in, mounting no
 // backup PVC, its Secrets required.
 func TestCreateDatabaseBackupPodS3Streaming(t *testing.T) {
 	s3 := &kubebirdv1.S3BackupSpec{Bucket: testS3Bucket, Credentials: kubebirdv1.S3CredentialsSpec{SecretRef: testS3Credentials}}
@@ -321,7 +182,7 @@ func TestCreateDatabaseBackupPodS3Streaming(t *testing.T) {
 	}
 	checkStreamingPod(t, pod.Spec, true)
 	backup := pod.Spec.Containers[0]
-	if !strings.Contains(backup.Command[2], `--stdin-from-command -- gbak -backup "/var/lib/firebird/data/security3.fdb" stdout`) {
+	if !strings.Contains(backup.Command[2], `s3_stream "s3://kubebird/default/test/base/security3.fbk" gbak -backup "/var/lib/firebird/data/security3.fdb" stdout`) {
 		t.Errorf("backup script doesn't stream the security database:\n%s", backup.Command[2])
 	}
 	if strings.Contains(backup.Command[2], "exit 0") {
@@ -335,30 +196,26 @@ func TestCreateDatabaseBackupPodS3Streaming(t *testing.T) {
 }
 
 // checkStreamingPod checks pod runs a single firebird container streaming
-// with restic copied in by the restic-install initContainer, without the
-// backup volume. primary is whether it mounts the primary volume.
+// with the AWS CLI copied in by the aws-install initContainer, without the backup
+// volume. primary is whether it mounts the primary volume.
 func checkStreamingPod(t *testing.T, pod corev1.PodSpec, primary bool) {
 	t.Helper()
-	if n := containerNames(pod.InitContainers); len(n) != 1 || n[0] != resticInstallContainerName {
-		t.Fatalf("initContainers = %v, want restic-install", n)
+	if n := containerNames(pod.InitContainers); len(n) != 1 || n[0] != awsInstallContainerName {
+		t.Fatalf("initContainers = %v, want aws-install", n)
 	}
 	if n := containerNames(pod.Containers); len(n) != 1 || n[0] != containerName {
 		t.Fatalf("containers = %v, want firebird", n)
 	}
 	install, backup := pod.InitContainers[0], pod.Containers[0]
-	if install.Image != defaultResticImage || !strings.Contains(install.Command[2], streamingResticBin) ||
-		!hasMount(install, streamingResticBinVolumeName, streamingResticBinDir, false) {
-		t.Errorf("restic-install = %+v", install)
+	if install.Image != defaultAWSCLIImage || !strings.Contains(install.Command[2], streamingAWSDir) ||
+		!hasMount(install, streamingAWSVolumeName, streamingAWSDir, false) {
+		t.Errorf("aws-install = %+v", install)
 	}
-	if !hasMount(backup, streamingResticBinVolumeName, streamingResticBinDir, true) ||
-		!hasMount(backup, resticPasswordVolumeName, resticPasswordMountPath, true) {
-		t.Errorf("backup mounts = %+v, want restic's binary and password", backup.VolumeMounts)
+	if !hasMount(backup, streamingAWSVolumeName, streamingAWSDir, true) {
+		t.Errorf("backup mounts = %+v, want the AWS CLI", backup.VolumeMounts)
 	}
-	if !strings.Contains(install.Command[2], resticImageCABundle) || !strings.Contains(install.Command[2], streamingCABundle) {
-		t.Errorf("restic-install doesn't copy the CA bundle:\n%s", install.Command[2])
-	}
-	if env := envValue(backup.Env, sslCertFileEnv); env != streamingCABundle {
-		t.Errorf("%s = %q, want %q", sslCertFileEnv, env, streamingCABundle)
+	if !strings.Contains(backup.Command[2], streamingAWSBin+" s3 cp") {
+		t.Errorf("backup script doesn't stream with the copied AWS CLI:\n%s", backup.Command[2])
 	}
 	if hasMount(backup, primaryVolumeName, primaryDataMountPath, false) != primary {
 		t.Errorf("backup mounts = %+v, want the primary volume: %v", backup.VolumeMounts, primary)
@@ -367,9 +224,6 @@ func checkStreamingPod(t *testing.T, pod corev1.PodSpec, primary bool) {
 		if v.Name == backupVolumeName || (v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == "test-backup") {
 			t.Errorf("volume %s: the backup volume is mounted", v.Name)
 		}
-	}
-	if vol := resticVolume(pod.Volumes); vol == nil || *vol.Secret.Optional {
-		t.Errorf("restic password volume = %+v, want a required one", vol)
 	}
 }
 
@@ -383,43 +237,38 @@ func envValue(env []corev1.EnvVar, name string) string {
 	return ""
 }
 
-// TestResticInstallScript runs restic-install's command under sh, its paths
-// moved into a temp dir and a stub restic on PATH: it copies the binary and
-// the CA bundle, and without a bundle (a custom image) still copies the
-// binary and succeeds, since plain http:// endpoints don't need one.
-func TestResticInstallScript(t *testing.T) {
-	for _, withBundle := range []bool{true, false} {
-		dir := t.TempDir()
-		for _, d := range []string{"path", "bin"} {
-			if err := os.Mkdir(path.Join(dir, d), 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(path.Join(dir, "path", binRestic), []byte("#!/bin/sh\n"), 0o755); err != nil {
+// TestAWSInstallScript runs aws-install's command under sh, its paths
+// moved into a temp dir and, on PATH, an "aws" symlink to a stand-in
+// distribution (as in the image, where it resolves into
+// /usr/local/aws-cli/v2/<version>/dist): it copies the whole distribution
+// the symlink resolves to, CA bundle included.
+func TestAWSInstallScript(t *testing.T) {
+	dir := t.TempDir()
+	dist := path.Join(dir, "dist")
+	for _, d := range []string{"path", "bin", path.Join("dist", "awscli", "botocore")} {
+		if err := os.MkdirAll(path.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		bundle := path.Join(dir, "ca-certificates.crt")
-		if withBundle {
-			if err := os.WriteFile(bundle, []byte("certs"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		script := strings.NewReplacer(resticImageCABundle, bundle, streamingResticBinDir, path.Join(dir, "bin")).Replace(resticInstallScript())
-		cmd := exec.Command("sh", "-ec", script)
-		cmd.Env = append(os.Environ(), "PATH="+path.Join(dir, "path")+":/usr/bin:/bin")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("bundle %v: %v\n%s", withBundle, err, out)
-		}
-		if _, err := os.Stat(path.Join(dir, "bin", binRestic)); err != nil {
-			t.Errorf("bundle %v: restic not copied: %v", withBundle, err)
-		}
-		got, err := os.ReadFile(path.Join(dir, "bin", "ca-certificates.crt"))
-		if withBundle && string(got) != "certs" {
-			t.Errorf("CA bundle = %q, %v, want it copied", got, err)
-		}
-		if !withBundle && err == nil {
-			t.Error("CA bundle copied from nowhere")
-		}
+	}
+	writeTestFile(t, path.Join(dist, binAWS), "#!/bin/sh\n")
+	if err := os.Chmod(path.Join(dist, binAWS), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, path.Join(dist, "awscli", "botocore", "cacert.pem"), "certs")
+	if err := os.Symlink(path.Join(dist, binAWS), path.Join(dir, "path", binAWS)); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.ReplaceAll(awsInstallScript(), streamingAWSDir, path.Join(dir, "bin"))
+	cmd := exec.Command("sh", "-ec", script)
+	cmd.Env = append(os.Environ(), "PATH="+path.Join(dir, "path")+":/usr/bin:/bin")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if info, err := os.Lstat(path.Join(dir, "bin", binAWS)); err != nil || !info.Mode().IsRegular() {
+		t.Errorf("aws not copied as a file: %v, %v", info, err)
+	}
+	if got, err := os.ReadFile(path.Join(dir, "bin", "awscli", "botocore", "cacert.pem")); string(got) != "certs" {
+		t.Errorf("CA bundle = %q, %v, want it copied with the distribution", got, err)
 	}
 }
 

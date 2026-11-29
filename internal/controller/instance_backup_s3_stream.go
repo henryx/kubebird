@@ -32,82 +32,70 @@ import (
 )
 
 // An s3 destination without a local one streams every backup straight into
-// the restic repository, with no backup PVC at all: gbak writes the backup
-// to its stdout, and "restic backup --stdin-from-command" stores it as a
-// snapshot of a single file, under the path it would have on the backup
-// volume. gbak runs from the Firebird image, which has no restic, and
-// restic from its own, which has no gbak, while a pipe can't cross
-// containers: so an initContainer copies the restic binary (static, so it
-// runs anywhere) from the restic image into an emptyDir, and the Firebird
-// image's container runs it from there (streamingResticBin). The Firebird
-// images ship no CA certificates at all, so restic, a Go binary, couldn't
-// verify an https:// endpoint's certificate (AWS S3 included): the
-// initContainer copies the restic image's CA bundle along with the binary,
-// and the container points SSL_CERT_FILE at it (streamingCABundle).
+// the bucket, with no backup PVC at all: gbak writes the backup to its
+// stdout, and "aws s3 cp -" uploads it as the object it would have been on
+// the backup volume. gbak runs from the Firebird image, which has no AWS
+// CLI, and the AWS CLI from its own, which has no gbak, while a pipe can't
+// cross containers: so an initContainer copies the AWS CLI's whole
+// self-contained (PyInstaller) distribution, about 280 MB, from its image
+// into an emptyDir, and the Firebird image's container runs it from there
+// (streamingAWSBin). Confirmed against the 3.0.14, 4.0.3 and 5.0.4 images
+// that it runs there, and that it verifies an https:// endpoint's
+// certificate (AWS S3's) with the CA bundle it ships itself
+// (botocore/cacert.pem), although the Firebird images have no CA
+// certificates of their own: unlike a Go binary, it needs none copied in.
 //
 // Confirmed against the 3.0.14, 4.0.3 and 5.0.4 images: "gbak -backup -se
 // <host>/<port>:service_mgr <database> stdout" streams a valid backup from
 // the live server, and so does a local "gbak -backup <file> stdout" with
-// the server stopped, security database included; restored with gbak, a
-// 220 MB database's data matched. A wrong password, a missing database or
-// the server dying mid-stream make gbak exit non-zero, and restic then
-// saves no snapshot: --stdin-from-command checks the command's exit status,
-// which "gbak | restic backup --stdin" couldn't.
+// the server stopped, security database included. A wrong password, a
+// missing database or the server dying mid-stream make gbak exit non-zero.
+// "aws s3 cp -" can't see that, and uploads whatever it got with exit
+// status 0 (confirmed against the AWS CLI 2.42.6), so every stream goes
+// into an s3PartialSuffix object first, renamed only once gbak (and gzip)
+// succeeded (see streamingFunctionsScript).
 //
 // Only gbak backups can be streamed this way (the CRD requires a local
 // destination for mode.type physical), and the security database is still
 // only backed up at deletion and by a major upgrade, as with a local
 // destination.
 const (
-	// streamingResticBinVolumeName and streamingResticBinDir hold the
-	// restic binary copied by the resticInstallContainerName
-	// initContainer.
-	streamingResticBinVolumeName = "restic-bin"
-	streamingResticBinDir        = "/kubebird/bin"
+	// streamingAWSVolumeName and streamingAWSDir hold the AWS CLI's
+	// distribution copied by the awsInstallContainerName initContainer.
+	streamingAWSVolumeName = "aws-cli"
+	streamingAWSDir        = "/kubebird/aws"
 
-	// resticInstallContainerName names the initContainer copying restic's
-	// binary into streamingResticBinDir.
-	resticInstallContainerName = "restic-install"
-
-	// resticImageCABundle is the CA bundle in the restic image (Alpine),
-	// which restic-install copies to streamingCABundle.
-	resticImageCABundle = "/etc/ssl/certs/ca-certificates.crt"
-
-	// sslCertFileEnv is the variable Go's crypto/x509 reads the CA bundle
-	// from, instead of the system's (missing) one.
-	sslCertFileEnv = "SSL_CERT_FILE"
+	// awsInstallContainerName names the initContainer copying the AWS
+	// CLI's distribution into streamingAWSDir.
+	awsInstallContainerName = "aws-install"
 
 	// streamingGbakStdout is the backup file name gbak treats as its
 	// standard output.
 	streamingGbakStdout = "stdout"
+
+	// streamingFailedFile flags a failed stage of a stream (see
+	// streamingFunctionsScript), since a pipeline's exit status is only
+	// its last command's.
+	streamingFailedFile = "/tmp/.kubebird-stream-failed"
 )
 
-// streamingResticBin is the restic binary the containers streaming backups
-// run.
-var streamingResticBin = path.Join(streamingResticBinDir, binRestic)
+// streamingAWSBin is the AWS CLI the containers streaming backups run.
+var streamingAWSBin = path.Join(streamingAWSDir, binAWS)
 
-// streamingCABundle is the restic image's CA bundle, copied next to
-// streamingResticBin, which the containers streaming backups trust through
-// SSL_CERT_FILE.
-var streamingCABundle = path.Join(streamingResticBinDir, "ca-certificates.crt")
-
-// resticInstallScript renders restic-install's command: copy the restic
-// binary and, when the image has one (a custom resticImage might not), its
-// CA bundle, without which only plain http:// endpoints (or
-// insecureSkipTLSVerify) would work.
-func resticInstallScript() string {
-	return fmt.Sprintf(`cp "$(command -v %[1]s)" %[2]q
-if [ -f %[3]q ]; then cp %[3]q %[4]q; else echo "No CA bundle at %[3]s, https:// endpoints won't verify"; fi
-`, binRestic, streamingResticBin, resticImageCABundle, streamingCABundle)
+// awsInstallScript renders aws-install's command: copy the directory the
+// image's aws command resolves to (its PyInstaller distribution, binary,
+// libraries and CA bundle alike).
+func awsInstallScript() string {
+	return fmt.Sprintf("cp -a \"$(dirname \"$(readlink -f \"$(command -v %s)\")\")/.\" %q\n", binAWS, streamingAWSDir+"/")
 }
 
 // s3RestoredMarker is the file finishS3Restore leaves on the primary volume
 // once every database has been restored (or created), so the
-// backup-restore initContainer doesn't restore from the repository again
-// on every later start of the pod (see resticBootstrapScript). A major
-// upgrade, deleting the Instance or losing the primary volume take it
-// away along with the primary volume, so the next start restores again;
-// so does adding a database (see reconcileS3Restore), which removes it.
+// backup-restore initContainer doesn't restore from the bucket again on
+// every later start of the pod (see s3BootstrapScript). A major upgrade,
+// deleting the Instance or losing the primary volume take it away along
+// with the primary volume, so the next start restores again; so does
+// adding a database (see reconcileS3Restore), which removes it.
 var s3RestoredMarker = path.Join(primaryDataMountPath, ".kubebird-s3-restored")
 
 // s3Streaming reports whether the instance streams its backups into an s3
@@ -126,9 +114,9 @@ func hasBackupDestination(instance *kubebirdv1.Instance) bool {
 
 // backupVolume returns the StatefulSet's backup volume: the backup PVC with
 // a local destination, otherwise an emptyDir the backup-restore
-// initContainer restores the "base" snapshots into (see
-// resticBootstrapScript), from which security-database-init and
-// restoreDatabaseIfBackedUp restore as from a local backup.
+// initContainer restores "<prefix>/base" into (see s3BootstrapScript),
+// from which security-database-init and restoreDatabaseIfBackedUp restore
+// as from a local backup.
 func backupVolume(instance *kubebirdv1.Instance) corev1.Volume {
 	if backupVolumeSpec(instance) == nil {
 		return corev1.Volume{Name: backupVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
@@ -141,114 +129,163 @@ func backupVolume(instance *kubebirdv1.Instance) corev1.Volume {
 	}
 }
 
-// addStreamingRestic sets podSpec up for container, one of its containers
-// running the Firebird image, to stream backups with streamingResticBin:
-// an initContainer copying restic's binary into the emptyDir both mount,
-// plus the repository's environment and password.
-func addStreamingRestic(podSpec *corev1.PodSpec, container *corev1.Container, instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) {
-	bin := corev1.VolumeMount{Name: streamingResticBinVolumeName, MountPath: streamingResticBinDir}
+// addStreamingAWS sets podSpec up for container, one of its containers
+// running the Firebird image, to stream backups with streamingAWSBin: an
+// initContainer copying the AWS CLI into the emptyDir both mount, plus the
+// AWS CLI's environment.
+func addStreamingAWS(podSpec *corev1.PodSpec, container *corev1.Container, s3 *kubebirdv1.S3BackupSpec) {
 	podSpec.InitContainers = append(podSpec.InitContainers, corev1.Container{
-		Name:  resticInstallContainerName,
-		Image: resticImage(s3),
+		Name:  awsInstallContainerName,
+		Image: awsCLIImage(s3),
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: ptr.To(false),
 			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 		},
-		Command:      []string{"sh", "-c", resticInstallScript()},
-		VolumeMounts: []corev1.VolumeMount{bin},
+		Command:      []string{"sh", "-c", awsInstallScript()},
+		VolumeMounts: []corev1.VolumeMount{{Name: streamingAWSVolumeName, MountPath: streamingAWSDir}},
 	})
 	podSpec.Volumes = append(podSpec.Volumes,
-		corev1.Volume{Name: streamingResticBinVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-		resticPasswordVolume(instance, s3),
+		corev1.Volume{Name: streamingAWSVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 	)
-	container.Env = append(container.Env, resticEnv(instance, s3)...)
-	container.Env = append(container.Env, corev1.EnvVar{Name: sslCertFileEnv, Value: streamingCABundle})
+	container.Env = append(container.Env, awsEnv(s3)...)
 	container.VolumeMounts = append(container.VolumeMounts,
-		corev1.VolumeMount{Name: streamingResticBinVolumeName, MountPath: streamingResticBinDir, ReadOnly: true},
-		corev1.VolumeMount{Name: resticPasswordVolumeName, MountPath: resticPasswordMountPath, ReadOnly: true},
+		corev1.VolumeMount{Name: streamingAWSVolumeName, MountPath: streamingAWSDir, ReadOnly: true},
 	)
 }
 
-// resticRunTagPrefix prefixes the tag every snapshot of a streaming run
-// shares, e.g. "run:20261128T000000Z-a1b2c3": the run's UTC start time, in
-// the scheduledBackupTimestampDate format, and 6 random hex digits, since
-// two runs of the same frequency can start within the same second (a Job
-// created from the CronJob by hand next to a scheduled one) and would
-// otherwise share it. Each snapshot holds a single database, so the tag is
-// what lists, or restores, a run's databases together.
-const resticRunTagPrefix = "run:"
-
-// streamingRunScript renders the shell line setting $RUN to the run's
-// identifier, for its snapshots' run tag (see resticRunTagPrefix and
-// streamingBackupCommand).
-func streamingRunScript() string {
-	return fmt.Sprintf("RUN=$(date -u %s)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \\n')\n", scheduledBackupTimestampDate)
+// streamingFunctionsScript renders the s3_stream shell function the
+// streaming scripts call as "s3_stream <object URI> <command> [<arg>...]":
+// it runs the command (gbak), gzip-compresses its output when compress is
+// set, and uploads it into "<object>.partial" with "aws s3 cp -". Since
+// dash has no pipefail, every stage touches streamingFailedFile when it
+// fails. Only when none did is the object renamed to its final name (a
+// server-side copy, which keeps its metadata); otherwise the partial
+// object is deleted (best effort: a leftover expires like a backup, see
+// s3PruneScript, and is never restored) and the function fails, which
+// fails the script under set -e. Every object records version (see
+// firebirdVersionMetadata). aws is the command line to run (see
+// awsCommand).
+func streamingFunctionsScript(aws, version string, compress bool) string {
+	upload := fmt.Sprintf("%s s3 cp --only-show-errors %s - \"$OBJ%s\"", aws, s3Metadata(version), s3PartialSuffix)
+	stream := fmt.Sprintf(`{ "$@" || touch "$FAILED"; } | %s || touch "$FAILED"`, upload)
+	if compress {
+		stream = fmt.Sprintf(`{ { "$@" || touch "$FAILED"; } | { gzip -c || touch "$FAILED"; }; } | %s || touch "$FAILED"`, upload)
+	}
+	return fmt.Sprintf(`FAILED=%[1]q
+s3_stream() {
+	OBJ=$1
+	shift
+	rm -f "$FAILED"
+	%[2]s
+	if [ -e "$FAILED" ]; then
+		%[3]s s3 rm --only-show-errors "$OBJ%[4]s" >/dev/null 2>&1 || true
+		echo "Failed to back up into $OBJ" >&2
+		return 1
+	fi
+	%[3]s s3 mv --only-show-errors "$OBJ%[4]s" "$OBJ"
+	echo "Backed up into $OBJ"
+}
+`, streamingFailedFile, stream, aws, s3PartialSuffix)
 }
 
-// streamingBackupCommand renders the restic call streaming gbakArgs' backup
-// into a snapshot of the single file file, tagged tag, with the run tag
-// (see resticRunTagPrefix, expecting $RUN to be set) and the Firebird
-// version tag of version (see firebirdVersionTag).
-func streamingBackupCommand(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, tag, version, file, gbakArgs string) string {
-	return fmt.Sprintf("%s backup --retry-lock %s --host %q --tag %q --tag %q --tag %q --stdin-filename %q --stdin-from-command -- %s %s\n",
-		resticCommandFor(streamingResticBin, s3), resticLockWait, instance.Name, tag, resticRunTagPrefix+"$RUN",
-		firebirdVersionTag(instance, version), file, binGbak, gbakArgs)
+// s3ClaimTimestampScript renders the shell snippet that sets $TS to a UTC
+// timestamp (scheduledBackupTimestampDate) no other streaming run of the
+// same frequency uses, the counterpart of
+// scheduledBackupUniqueTimestampScript without a shared filesystem: a run
+// claims the current timestamp by putting the empty object
+// "<dir>/.claim-$TS" with "If-None-Match: *", which the server only
+// accepts when no such object exists yet, so of several runs starting
+// within the same second only one gets it (confirmed against Silo: the
+// others get PreconditionFailed; a server ignoring the header lets them
+// share it, and the later run's backups replace the earlier one's). It
+// also skips a timestamp an object right under dir already carries (a run
+// that finished within the same second it started and has dropped its
+// claim since, or one still uploading). Any other failure to claim fails
+// the script. The claim is deleted when the script exits; one left behind
+// by a killed run is pruned along with expired backups (see
+// s3PruneScript).
+func s3ClaimTimestampScript(aws string, instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, dir string) string {
+	keyPrefix := s3KeyPrefix(instance, s3, dir)
+	claim := fmt.Sprintf("%q\"$TS\"", s3URI(instance, s3, dir)+"/"+scheduledBackupClaimPrefix)
+	return fmt.Sprintf(`while :; do
+	TS=$(date -u %[1]s)
+	if OUT=$(%[2]s s3api put-object --bucket %[3]q --key %[4]q"$TS" --if-none-match '*' 2>&1); then
+		LIST=$(%[5]s)
+		case "$LIST" in
+		*"-$TS."*) %[2]s s3 rm --only-show-errors %[6]s ;;
+		*) break ;;
+		esac
+	else
+		case "$OUT" in
+		*PreconditionFailed*) ;;
+		*) echo "$OUT" >&2; exit 1 ;;
+		esac
+	fi
+	sleep 1
+done
+trap '%[2]s s3 rm --only-show-errors %[6]s >/dev/null 2>&1 || true' EXIT
+`, scheduledBackupTimestampDate, aws, s3.Bucket, keyPrefix+scheduledBackupClaimPrefix,
+		s3ListScript(aws, s3, keyPrefix, true), claim)
 }
 
 // streamingScheduledBackupScript renders the script a frequency's Jobs run
 // without a local destination, in place of scheduledBackupScript and
-// resticUploadScript together: for every database in status.databases,
-// the live server's gbak backup (through the Services API, like
-// scheduledBackupScript's, but to the client's stdout) is streamed into a
-// snapshot of "<frequency dir>/<database>.fbk", tagged with the frequency;
-// then that frequency's snapshots older than its retention are forgotten,
-// every database's separately (--group-by paths: grouping by tags too
-// would make every run, with its own run tag, a group of its own, never
-// forgotten). The file needs no
-// timestamp: every snapshot is a version of it, and two runs at once just
-// make two. Under set -e, a failed backup fails the Job before forgetting
-// anything. Expects $SYSDBA_PASSWORD to be set.
+// s3UploadScript together: after claiming a unique timestamp (see
+// s3ClaimTimestampScript), the live server's gbak backup of every database
+// in status.databases (through the Services API, like
+// scheduledBackupScript's, but to the client's stdout) is streamed into
+// "<prefix>/<frequency>/<database>-$TS.fbk" (".fbk.gz" when
+// spec.backup.compress is true), the same name it would have on a backup
+// volume; then the frequency's objects older than its retention are
+// pruned (see s3PruneScript). Under set -e, a failed backup fails the Job
+// before pruning anything. Expects $SYSDBA_PASSWORD to be set.
 func streamingScheduledBackupScript(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, freq backupFrequency) string {
-	restic := resticCommandFor(streamingResticBin, s3)
+	aws := awsCommand(streamingAWSBin, s3)
 	conn := backupServiceConnection(instance)
-	dir := scheduledBackupDir(freq.name)
+	uri := s3URI(instance, s3, freq.name)
+	suffix := ".fbk"
+	if instance.Spec.Backup.Compress {
+		suffix += ".gz"
+	}
 	var b strings.Builder
 	b.WriteString("set -e\n")
-	b.WriteString(streamingRunScript())
-	b.WriteString(resticEnsureRepositoryScript(restic))
+	b.WriteString(s3SetupScript(aws, s3))
+	b.WriteString(streamingFunctionsScript(aws, backupFirebirdVersion(instance, instance.Spec.Version), instance.Spec.Backup.Compress))
+	b.WriteString(s3ClaimTimestampScript(aws, instance, s3, freq.name))
 	for _, name := range instance.Status.Databases {
-		gbakArgs := fmt.Sprintf("-backup -se %s %q %s %s %s %s \"$SYSDBA_PASSWORD\"",
-			conn, path.Join(primaryDataMountPath, name), streamingGbakStdout, flagUser, sysdbaUsername, flagPassword)
-		b.WriteString(streamingBackupCommand(instance, s3, freq.name, instance.Spec.Version, path.Join(dir, backupFileName(name)), gbakArgs))
+		obj := fmt.Sprintf("%q\"$TS\"%s", uri+"/"+strings.TrimSuffix(name, ".fdb")+"-", suffix)
+		fmt.Fprintf(&b, "s3_stream %s %s -backup -se %s %q %s %s %s %s \"$SYSDBA_PASSWORD\"\n",
+			obj, binGbak, conn, path.Join(primaryDataMountPath, name), streamingGbakStdout, flagUser, sysdbaUsername, flagPassword)
 	}
-	fmt.Fprintf(&b, "%s forget --retry-lock %s --tag %q --group-by paths --keep-within %s --prune\n",
-		restic, resticLockWait, freq.name, frequencyRetention(instance, freq).resticDuration())
+	b.WriteString(s3PruneScript(aws, instance, s3, freq.name, frequencyRetention(instance, freq)))
 	return b.String()
 }
 
 // streamingBaseBackupScript renders the script the delete-time (and major
 // upgrade) backup Pod runs without a local destination, in place of
-// databaseBackupScript and resticBaseUploadScript together: the same local
+// databaseBackupScript and s3BaseUploadScript together: the same local
 // gbak backups, of every database in status.databases and then the
-// security database, with the server stopped, each streamed into a "base"
-// snapshot of the file databaseBackupScript would have written. Not best
-// effort, like resticBaseUploadScript: the primary volume is released
-// right after, so these snapshots are the only copy left, and any failure
-// fails the Pod, which backupDatabasesOffline then retries. version is as
-// for databaseBackupScript.
+// security database, with the server stopped, each streamed into the
+// "<prefix>/base" object databaseBackupScript's file would have been
+// synced to, replacing it. Not best effort, like s3BaseUploadScript: the
+// primary volume is released right after, so these objects are the only
+// copy left, and any failure fails the Pod, which backupDatabasesOffline
+// then retries. version is as for databaseBackupScript.
 func streamingBaseBackupScript(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, version string) string {
+	aws := awsCommand(streamingAWSBin, s3)
+	uri := s3URI(instance, s3, backupBaseDirName)
 	var b strings.Builder
 	b.WriteString("set -e\n")
-	b.WriteString(streamingRunScript())
-	b.WriteString(resticEnsureRepositoryScript(resticCommandFor(streamingResticBin, s3)))
+	b.WriteString(s3SetupScript(aws, s3))
+	b.WriteString(streamingFunctionsScript(aws, backupFirebirdVersion(instance, version), false))
 	for _, name := range instance.Status.Databases {
-		gbakArgs := fmt.Sprintf("-backup %q %s", path.Join(primaryDataMountPath, name), streamingGbakStdout)
-		b.WriteString(streamingBackupCommand(instance, s3, resticBaseTag, version, path.Join(instanceBackupDir(), backupFileName(name)), gbakArgs))
+		fmt.Fprintf(&b, "s3_stream %q %s -backup %q %s\n",
+			uri+"/"+backupFileName(name), binGbak, path.Join(primaryDataMountPath, name), streamingGbakStdout)
 	}
 	src := path.Join(primaryDataMountPath, securityDatabaseFileNameForVersion(version))
-	b.WriteString(ifSecurityDatabaseExists(src, streamingBackupCommand(instance, s3, resticBaseTag, version,
-		securityDatabaseBackupPathForVersion(version), fmt.Sprintf("-backup %q %s", src, streamingGbakStdout))))
-	b.WriteString("echo \"Uploaded the backup to the S3 repository\"\n")
+	b.WriteString(ifSecurityDatabaseExists(src, fmt.Sprintf("s3_stream %q %s -backup %q %s\n",
+		uri+"/"+path.Base(securityDatabaseBackupPathForVersion(version)), binGbak, src, streamingGbakStdout)))
+	b.WriteString("echo \"Uploaded the backup to S3\"\n")
 	return b.String()
 }
 
@@ -260,8 +297,8 @@ const s3RestoredAnnotationKey = "kubebird.github.io/s3-restored"
 
 // reconcileS3Restore runs, only without a local destination, before
 // reconcileDatabases creates or restores any database. The backup-restore
-// initContainer only restores the "base" snapshots into the emptyDir when
-// the primary volume lacks s3RestoredMarker (see resticBootstrapScript).
+// initContainer only restores "<prefix>/base" into the emptyDir when the
+// primary volume lacks s3RestoredMarker (see s3BootstrapScript).
 //
 // With no pending database, there's nothing left to restore (the security
 // database was checked by security-database-init when the pod started), so
@@ -269,13 +306,13 @@ const s3RestoredAnnotationKey = "kubebird.github.io/s3-restored"
 // with no databases doesn't restore again on every start.
 //
 // With a pending database, it checks the marker: when it's missing, the
-// pod's start restored the base snapshots and reconcileDatabases can
+// pod's start restored the base backups and reconcileDatabases can
 // restore from them. When it's there, a database was added after the
-// first restore and the base snapshots are gone, while the Firebird
-// container has no restic or S3 credentials to fetch them: so it removes
-// the marker and deletes the pod, whose next start restores them again,
-// then reports that it's waiting. That's a restart for every database
-// added later, even one the repository has no backup of.
+// first restore and the base backups are gone, while the Firebird
+// container has no AWS CLI or S3 credentials to fetch them: so it removes the
+// marker and deletes the pod, whose next start restores them again, then
+// reports that it's waiting. That's a restart for every database added
+// later, even one the bucket has no backup of.
 func (r *InstanceReconciler) reconcileS3Restore(ctx context.Context, instance *kubebirdv1.Instance, pending bool) error {
 	if !s3Streaming(instance) {
 		return nil
@@ -311,8 +348,8 @@ func (r *InstanceReconciler) reconcileS3Restore(ctx context.Context, instance *k
 	if err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); client.IgnoreNotFound(err) != nil {
 		return fmt.Errorf("failed to restart the Firebird pod: %w", err)
 	}
-	logf.FromContext(ctx).Info("Restarted the Firebird pod to restore new databases from the S3 repository", "pod", pod.Name)
-	return waiting("Restarting the Firebird pod to restore new databases from the S3 repository")
+	logf.FromContext(ctx).Info("Restarted the Firebird pod to restore new databases from S3", "pod", pod.Name)
+	return waiting("Restarting the Firebird pod to restore new databases from S3")
 }
 
 // podReady reports whether pod's Ready condition is true.
@@ -336,7 +373,7 @@ func (r *InstanceReconciler) finishS3RestoreOf(ctx context.Context, instance *ku
 
 // finishS3Restore runs once every pending database has been restored (or
 // created) without a local destination, or right away when none is
-// pending: it deletes the "base" backups the backup-restore initContainer
+// pending: it deletes the base backups the backup-restore initContainer
 // restored into the emptyDir, which no longer serve any purpose but take
 // up the node's disk, leaves s3RestoredMarker on the primary volume, so a
 // later start of the pod doesn't restore them again, and annotates the pod
@@ -346,7 +383,7 @@ func (r *InstanceReconciler) finishS3RestoreOf(ctx context.Context, instance *ku
 func (r *InstanceReconciler) finishS3Restore(ctx context.Context, instance *kubebirdv1.Instance, pod *corev1.Pod) error {
 	script := fmt.Sprintf("rm -rf %q && touch %q", instanceBackupDir(), s3RestoredMarker)
 	if err := r.execInPod(ctx, instance.Namespace, pod.Name, []string{"sh", "-c", script}); err != nil {
-		return fmt.Errorf("failed to clean up the backups restored from the S3 repository: %w", err)
+		return fmt.Errorf("failed to clean up the backups restored from S3: %w", err)
 	}
 	patch := client.MergeFrom(pod.DeepCopy())
 	if pod.Annotations == nil {
@@ -356,6 +393,6 @@ func (r *InstanceReconciler) finishS3Restore(ctx context.Context, instance *kube
 	if err := r.Patch(ctx, pod, patch); err != nil {
 		return fmt.Errorf("failed to annotate the Firebird pod as restored: %w", err)
 	}
-	logf.FromContext(ctx).Info("Finished restoring from the S3 repository", "pod", pod.Name)
+	logf.FromContext(ctx).Info("Finished restoring from S3", "pod", pod.Name)
 	return nil
 }

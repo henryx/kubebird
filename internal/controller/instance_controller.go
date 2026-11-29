@@ -48,7 +48,7 @@ const conditionTypeAvailable = "Available"
 
 // secretRefIndexField indexes Instances by the Secrets their users'
 // (SYSDBA and regular ones) credentials, and their s3 backup destination's
-// credentials and repository password (see s3SecretNames), are read from,
+// credentials (see s3SecretNames), are read from,
 // so a Secret change can be mapped back to the Instances that depend on it.
 const secretRefIndexField = ".spec.authentication.secretRef"
 
@@ -346,7 +346,7 @@ func (r *InstanceReconciler) setDeletionMessage(ctx context.Context, instance *k
 // backupDatabases runs a final backup of every database recorded in
 // instance.Status.Databases, plus the instance's security database (see
 // backupDatabasesOffline), into the backup volume, or streamed into the
-// S3 repository without one (see streamingBaseBackupScript). Only called
+// S3 bucket without one (see streamingBaseBackupScript). Only called
 // when a backup destination exists (hasBackupDestination) and
 // spec.backup.backupOnDelete is true — releasePrimaryAndShadowStorage deletes the primary/shadow PVCs
 // regardless, so without a backup volume, or with backupOnDelete set to

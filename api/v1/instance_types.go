@@ -154,10 +154,10 @@ type BackupSpec struct {
 	Enabled bool `json:"enabled,omitempty"`
 
 	// destinations lists the backup destinations to configure: "local" (a
-	// dedicated PVC, where every backup is taken) and "s3" (a restic
-	// repository; with a local destination too, the local backups are
-	// copied to it, and without one, every backup is streamed straight
-	// into it). Required to be non-empty when enabled is true.
+	// dedicated PVC, where every backup is taken) and "s3" (an
+	// S3-compatible bucket; with a local destination too, the local
+	// backups are copied to it, and without one, every backup is streamed
+	// straight into it). Required to be non-empty when enabled is true.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=8
@@ -174,7 +174,7 @@ type BackupSpec struct {
 	// backup into destinations before releasing the primary/shadow
 	// storage. Only takes effect when a destination exists (see
 	// destinations); has no effect otherwise. With an s3 destination and no
-	// local one, the repository then holds the only copy, so deleting the
+	// local one, the bucket then holds the only copy, so deleting the
 	// Instance waits until that backup has been uploaded; set this to
 	// false to delete it without one. Defaults to true; a pointer
 	// so an explicit false is distinguishable from an omitted field once
@@ -188,10 +188,9 @@ type BackupSpec struct {
 	// compress gzip-compresses every scheduled backup (see retention) once
 	// it's been taken, turning "<database>-<timestamp>.fbk" into
 	// "<database>-<timestamp>.fbk.gz". gzip is used because it's the only
-	// compressor the firebirdsql/firebird image ships. Has no effect on
-	// backups streamed to an s3 destination without a local one, which
-	// restic compresses itself. Defaults to false, leaving backups
-	// uncompressed.
+	// compressor the firebirdsql/firebird image ships. Backups streamed to
+	// an s3 destination without a local one are compressed on the fly
+	// instead. Defaults to false, leaving backups uncompressed.
 	// +kubebuilder:default=false
 	// +optional
 	Compress bool `json:"compress,omitempty"`
@@ -314,42 +313,47 @@ type BackupDestinationSpec struct {
 	// +optional
 	Local *LocalBackupSpec `json:"local,omitempty"`
 
-	// s3 backs up into a restic repository on an S3-compatible object
-	// store; see S3BackupSpec. With a local destination too, the local
+	// s3 backs up into an S3-compatible bucket, as plain objects; see
+	// S3BackupSpec. With a local destination too, the local
 	// backups are copied into it; without one, backups are streamed into
 	// it directly.
 	// +optional
 	S3 *S3BackupSpec `json:"s3,omitempty"`
 }
 
-// S3BackupSpec configures backing up to a restic repository in an
-// S3-compatible bucket (AWS S3, MinIO, Silo, Ceph, R2, ...).
+// S3BackupSpec configures backing up to an S3-compatible bucket (AWS S3,
+// MinIO, Silo, Ceph, R2, ...), as plain objects uploaded with the AWS CLI,
+// under prefix: each backup's object has the path, relative to
+// prefix, its file has (or would have) relative to the backup volume, e.g.
+// "<prefix>/hour/<database>-<timestamp>.fbk" or "<prefix>/base/<database>.fbk".
+// Objects aren't encrypted by Kubebird: use the bucket's own default
+// encryption if needed. Every object records the Firebird version its
+// backup was taken with in its "Firebird-Version" metadata.
 //
 // With a local destination too, the local backup volume stays the staging
-// area: every scheduled backup run (see RetentionSpec) takes a restic
-// snapshot of its frequency's directory, tagged with the frequency, and
-// then forgets that frequency's snapshots older than its retention; every
-// delete-time or major upgrade backup takes a snapshot of the "base"
-// directory, tagged "base", which is never forgotten. When an Instance
-// starts with an empty backup volume (e.g. it was lost along with its
-// cluster) and the repository holds "base" snapshots, they're restored
-// into the backup volume first, so the security database and every
-// database are restored from them as from a local backup.
+// area: every scheduled backup run (see RetentionSpec) syncs its
+// frequency's directory into the bucket, then deletes that frequency's
+// objects whose name's timestamp is older than its retention, the same way
+// local backups are pruned; every delete-time or major upgrade backup
+// syncs the "base" directory, replacing the objects of the backups it
+// changed. When an Instance starts with an empty backup volume (e.g. it was
+// lost along with its cluster) and the bucket holds "base" objects,
+// they're restored into the backup volume first, so the security database
+// and every database are restored from them as from a local backup.
 //
 // Without a local destination, no backup volume is created: gbak streams
-// every backup straight into restic, one snapshot per database file, under
-// the path the file would have on the backup volume (e.g.
-// "/var/lib/firebird/backup/hour/<database>.fbk", tagged "hour"). Each
-// frequency keeps every database's snapshots within its retention; the
-// "base" ones are never forgotten. The delete-time and major upgrade
-// backups then hold the only copy, so they wait until the upload
-// succeeds. Whenever the Instance starts on fresh primary storage (a new
-// or recreated Instance, or a major upgrade), the latest "base" snapshots
-// are restored into a temporary volume first, so the security database
-// and every database are restored from them; they're deleted once every
-// database has been restored. A database added to spec.databases later on
-// restarts the pod, so that it's restored the same way. mode.type physical
-// needs a local destination.
+// every backup straight into the object its file would have been synced
+// to (gzip compressed on the fly when compress is true, for scheduled
+// backups), uploaded under a temporary ".partial" name and renamed once
+// the whole backup made it. Each frequency's objects are pruned under its
+// retention as above. The delete-time and major upgrade backups then hold
+// the only copy, so they wait until the upload succeeds. Whenever the
+// Instance starts on fresh primary storage (a new or recreated Instance,
+// or a major upgrade), the "base" objects are restored into a temporary
+// volume first, so the security database and every database are restored
+// from them; they're deleted once every database has been restored. A
+// database added to spec.databases later on restarts the pod, so that it's
+// restored the same way. mode.type physical needs a local destination.
 type S3BackupSpec struct {
 	// endpoint is the S3 endpoint, as host[:port] (HTTPS) or a full
 	// http:// or https:// URL. Defaults to AWS S3 (s3.amazonaws.com).
@@ -358,38 +362,40 @@ type S3BackupSpec struct {
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
 
-	// bucket is the bucket holding the restic repository; restic creates
-	// it when it doesn't exist yet.
+	// bucket is the bucket holding the backups; it's created when it
+	// doesn't exist yet.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9.-]*[a-z0-9]$`
 	Bucket string `json:"bucket"`
 
-	// prefix is the path of the restic repository inside the bucket.
-	// Defaults to "<namespace>/<name>" of the Instance. Point it at another
-	// Instance's repository to restore that Instance's backups into this
-	// one, e.g. in another cluster.
+	// prefix is the path of the backups inside the bucket. Defaults to
+	// "<namespace>/<name>" of the Instance. Point it at another Instance's
+	// prefix to restore that Instance's backups into this one, e.g. in
+	// another cluster.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._/-]*$`
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	Prefix string `json:"prefix,omitempty"`
 
-	// region is the bucket's region, e.g. "eu-west-1". Detected
-	// automatically when empty.
+	// region is the bucket's region, e.g. "eu-west-1", also used to create
+	// the bucket. Detected automatically when empty.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9-]*$`
 	// +kubebuilder:validation:MaxLength=64
 	// +optional
 	Region string `json:"region,omitempty"`
 
 	// forcePathStyle addresses the bucket as "<endpoint>/<bucket>" instead
-	// of "<bucket>.<endpoint>", as MinIO and Silo need. Defaults to false.
+	// of "<bucket>.<endpoint>". When false, the AWS CLI picks the style
+	// itself: "<bucket>.<endpoint>" for AWS S3, "<endpoint>/<bucket>" for a
+	// custom endpoint (MinIO, Silo, ...). Defaults to false.
 	// +kubebuilder:default=false
 	// +optional
 	ForcePathStyle bool `json:"forcePathStyle,omitempty"`
 
 	// insecureSkipTLSVerify skips verifying the endpoint's TLS certificate
-	// (restic's --insecure-tls), e.g. for a self-signed one. The connection
+	// (the AWS CLI's --no-verify-ssl), e.g. for a self-signed one. The connection
 	// is still encrypted, but open to man-in-the-middle attacks. Has no
 	// effect on a plain http:// endpoint. Defaults to false.
 	// +kubebuilder:default=false
@@ -400,12 +406,11 @@ type S3BackupSpec struct {
 	// +optional
 	Credentials S3CredentialsSpec `json:"credentials,omitzero"`
 
-	// repository configures the restic repository's password.
-	// +optional
-	Repository ResticRepositorySpec `json:"repository,omitzero"`
-
-	// image is the restic container image (including tag) that uploads
-	// and restores backups. Defaults to the restic version Kubebird was
+	// image is the AWS CLI (v2) container image (including tag) that
+	// uploads and restores backups, and whose AWS CLI distribution (the
+	// directory "aws" resolves to, CA bundle included) is copied into the
+	// Firebird image to stream backups. Its scripts need a POSIX shell,
+	// GNU date and coreutils. Defaults to the AWS CLI version Kubebird was
 	// tested with.
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
@@ -415,22 +420,9 @@ type S3BackupSpec struct {
 // S3CredentialsSpec configures the credentials used to reach the bucket.
 type S3CredentialsSpec struct {
 	// secretRef is the name of a Secret holding the AWS_ACCESS_KEY_ID and
-	// AWS_SECRET_ACCESS_KEY keys. When empty, restic falls back to the
-	// pod's ambient credentials (IAM roles for service accounts, EC2
-	// instance profile, ...).
-	// +optional
-	SecretRef string `json:"secretRef,omitempty"`
-}
-
-// ResticRepositorySpec configures the restic repository's encryption.
-type ResticRepositorySpec struct {
-	// secretRef is the name of the Secret holding the repository password
-	// under its "password" key, mounted into the restic containers and
-	// passed with --password-file. Defaults to "<instance-name>-restic",
-	// created with a generated password if it doesn't exist yet. When set,
-	// the Secret must already exist. Like the users' Secrets, it's never
-	// deleted along with the Instance: without the password, the
-	// repository can't be read, so keep a copy of it outside the cluster.
+	// AWS_SECRET_ACCESS_KEY keys. When empty, the AWS CLI's default
+	// credential chain is used: IAM roles for service accounts, EKS Pod
+	// Identity, EC2 instance profiles, and so on.
 	// +optional
 	SecretRef string `json:"secretRef,omitempty"`
 }

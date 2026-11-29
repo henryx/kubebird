@@ -38,9 +38,9 @@ func TestDatabaseBackupScript(t *testing.T) {
 		Status:     kubebirdv1.InstanceStatus{Databases: []string{streamingTestDatabaseA}},
 	}
 
-	r := newResticScriptRun(t)
+	r := newS3ScriptRun(t)
 	writeSecurityDatabase(t, r)
-	if _, out, ok := r.run(databaseBackupScript(instance, testVersion)); !ok {
+	if out, ok := r.run(databaseBackupScript(instance, testVersion)); !ok {
 		t.Fatalf("script failed:\n%s", out)
 	}
 	want := []string{
@@ -52,15 +52,15 @@ func TestDatabaseBackupScript(t *testing.T) {
 	}
 
 	// A failed backup still fails the Pod.
-	failed := newResticScriptRun(t)
+	failed := newS3ScriptRun(t)
 	writeSecurityDatabase(t, failed)
-	if _, out, ok := failed.run(databaseBackupScript(instance, testVersion), "STUB_GBAK_FAIL=1"); ok {
+	if out, ok := failed.run(databaseBackupScript(instance, testVersion), "STUB_GBAK_FAIL=1"); ok {
 		t.Errorf("with gbak failing, script succeeded:\n%s", out)
 	}
 
 	instance.Status.Databases = nil
-	r = newResticScriptRun(t)
-	_, out, ok := r.run(databaseBackupScript(instance, testVersion))
+	r = newS3ScriptRun(t)
+	out, ok := r.run(databaseBackupScript(instance, testVersion))
 	if !ok || !strings.Contains(out, "No security database") {
 		t.Fatalf("without a security database, script failed or didn't say so:\n%s", out)
 	}
@@ -70,7 +70,7 @@ func TestDatabaseBackupScript(t *testing.T) {
 }
 
 // gbakCalls returns the arguments of every call r's stub gbak logged.
-func gbakCalls(t *testing.T, r *resticScriptRun) []string {
+func gbakCalls(t *testing.T, r *s3ScriptRun) []string {
 	t.Helper()
 	data, err := os.ReadFile(r.gbakLog)
 	if os.IsNotExist(err) {

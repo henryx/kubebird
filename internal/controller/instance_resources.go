@@ -504,8 +504,8 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	if hasBackupDestination(instance) {
 		// Lets securityDatabaseInitScript restore a security database
 		// backup left behind by an earlier Instance's backupDatabases
-		// under the same name (or restored from the S3 repository, see
-		// resticBootstrapScript), instead of always falling back to the
+		// under the same name (or restored from S3, see
+		// s3BootstrapScript), instead of always falling back to the
 		// image's stock default.
 		initVolumeMounts = append(initVolumeMounts, corev1.VolumeMount{Name: backupVolumeName, MountPath: backupDataMountPath})
 	}
@@ -522,11 +522,10 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 		},
 	}
 	if s3 := s3Destination(instance); s3 != nil {
-		// Restores the backup volume's base directory from the S3
-		// repository when it's due, before security-database-init looks
-		// for a security database backup in it (see
-		// resticBootstrapScript).
-		restore := resticContainer(instance, s3, backupRestoreInitContainerName, resticBootstrapScript(instance, s3), true)
+		// Restores the backup volume's base directory from S3 when it's
+		// due, before security-database-init looks for a security
+		// database backup in it (see s3BootstrapScript).
+		restore := awsCLIContainer(s3, backupRestoreInitContainerName, s3BootstrapScript(instance, s3), true)
 		if s3Streaming(instance) {
 			// To find s3RestoredMarker.
 			restore.VolumeMounts = append(restore.VolumeMounts,
@@ -561,10 +560,6 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 			},
 		})
 	}
-	if s3 := s3Destination(instance); s3 != nil {
-		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, resticPasswordVolume(instance, s3))
-	}
-
 	return controllerutil.SetControllerReference(instance, sts, r.Scheme)
 }
 

@@ -95,7 +95,7 @@ spec:
                       backup into destinations before releasing the primary/shadow
                       storage. Only takes effect when a destination exists (see
                       destinations); has no effect otherwise. With an s3 destination and no
-                      local one, the repository then holds the only copy, so deleting the
+                      local one, the bucket then holds the only copy, so deleting the
                       Instance waits until that backup has been uploaded; set this to
                       false to delete it without one. Defaults to true; a pointer
                       so an explicit false is distinguishable from an omitted field once
@@ -109,18 +109,17 @@ spec:
                       compress gzip-compresses every scheduled backup (see retention) once
                       it's been taken, turning "<database>-<timestamp>.fbk" into
                       "<database>-<timestamp>.fbk.gz". gzip is used because it's the only
-                      compressor the firebirdsql/firebird image ships. Has no effect on
-                      backups streamed to an s3 destination without a local one, which
-                      restic compresses itself. Defaults to false, leaving backups
-                      uncompressed.
+                      compressor the firebirdsql/firebird image ships. Backups streamed to
+                      an s3 destination without a local one are compressed on the fly
+                      instead. Defaults to false, leaving backups uncompressed.
                     type: boolean
                   destinations:
                     description: |-
                       destinations lists the backup destinations to configure: "local" (a
-                      dedicated PVC, where every backup is taken) and "s3" (a restic
-                      repository; with a local destination too, the local backups are
-                      copied to it, and without one, every backup is streamed straight
-                      into it). Required to be non-empty when enabled is true.
+                      dedicated PVC, where every backup is taken) and "s3" (an
+                      S3-compatible bucket; with a local destination too, the local
+                      backups are copied to it, and without one, every backup is streamed
+                      straight into it). Required to be non-empty when enabled is true.
                     items:
                       description: BackupDestinationSpec selects one backup destination
                         for the instance.
@@ -153,15 +152,15 @@ spec:
                           type: object
                         s3:
                           description: |-
-                            s3 backs up into a restic repository on an S3-compatible object
-                            store; see S3BackupSpec. With a local destination too, the local
+                            s3 backs up into an S3-compatible bucket, as plain objects; see
+                            S3BackupSpec. With a local destination too, the local
                             backups are copied into it; without one, backups are streamed into
                             it directly.
                           properties:
                             bucket:
                               description: |-
-                                bucket is the bucket holding the restic repository; restic creates
-                                it when it doesn't exist yet.
+                                bucket is the bucket holding the backups; it's created when it
+                                doesn't exist yet.
                               maxLength: 63
                               minLength: 3
                               pattern: ^[a-z0-9][a-z0-9.-]*[a-z0-9]$
@@ -172,9 +171,9 @@ spec:
                                 secretRef:
                                   description: |-
                                     secretRef is the name of a Secret holding the AWS_ACCESS_KEY_ID and
-                                    AWS_SECRET_ACCESS_KEY keys. When empty, restic falls back to the
-                                    pod's ambient credentials (IAM roles for service accounts, EC2
-                                    instance profile, ...).
+                                    AWS_SECRET_ACCESS_KEY keys. When empty, the AWS CLI's default
+                                    credential chain is used: IAM roles for service accounts, EKS Pod
+                                    Identity, EC2 instance profiles, and so on.
                                   type: string
                               type: object
                             endpoint:
@@ -188,12 +187,17 @@ spec:
                               default: false
                               description: |-
                                 forcePathStyle addresses the bucket as "<endpoint>/<bucket>" instead
-                                of "<bucket>.<endpoint>", as MinIO and Silo need. Defaults to false.
+                                of "<bucket>.<endpoint>". When false, the AWS CLI picks the style
+                                itself: "<bucket>.<endpoint>" for AWS S3, "<endpoint>/<bucket>" for a
+                                custom endpoint (MinIO, Silo, ...). Defaults to false.
                               type: boolean
                             image:
                               description: |-
-                                image is the restic container image (including tag) that uploads
-                                and restores backups. Defaults to the restic version Kubebird was
+                                image is the AWS CLI (v2) container image (including tag) that
+                                uploads and restores backups, and whose AWS CLI distribution (the
+                                directory "aws" resolves to, CA bundle included) is copied into the
+                                Firebird image to stream backups. Its scripts need a POSIX shell,
+                                GNU date and coreutils. Defaults to the AWS CLI version Kubebird was
                                 tested with.
                               maxLength: 512
                               type: string
@@ -201,41 +205,26 @@ spec:
                               default: false
                               description: |-
                                 insecureSkipTLSVerify skips verifying the endpoint's TLS certificate
-                                (restic's --insecure-tls), e.g. for a self-signed one. The connection
+                                (the AWS CLI's --no-verify-ssl), e.g. for a self-signed one. The connection
                                 is still encrypted, but open to man-in-the-middle attacks. Has no
                                 effect on a plain http:// endpoint. Defaults to false.
                               type: boolean
                             prefix:
                               description: |-
-                                prefix is the path of the restic repository inside the bucket.
-                                Defaults to "<namespace>/<name>" of the Instance. Point it at another
-                                Instance's repository to restore that Instance's backups into this
-                                one, e.g. in another cluster.
+                                prefix is the path of the backups inside the bucket. Defaults to
+                                "<namespace>/<name>" of the Instance. Point it at another Instance's
+                                prefix to restore that Instance's backups into this one, e.g. in
+                                another cluster.
                               maxLength: 512
                               pattern: ^[A-Za-z0-9._/-]*$
                               type: string
                             region:
                               description: |-
-                                region is the bucket's region, e.g. "eu-west-1". Detected
-                                automatically when empty.
+                                region is the bucket's region, e.g. "eu-west-1", also used to create
+                                the bucket. Detected automatically when empty.
                               maxLength: 64
                               pattern: ^[A-Za-z0-9-]*$
                               type: string
-                            repository:
-                              description: repository configures the restic repository's
-                                password.
-                              properties:
-                                secretRef:
-                                  description: |-
-                                    secretRef is the name of the Secret holding the repository password
-                                    under its "password" key, mounted into the restic containers and
-                                    passed with --password-file. Defaults to "<instance-name>-restic",
-                                    created with a generated password if it doesn't exist yet. When set,
-                                    the Secret must already exist. Like the users' Secrets, it's never
-                                    deleted along with the Instance: without the password, the
-                                    repository can't be read, so keep a copy of it outside the cluster.
-                                  type: string
-                              type: object
                           required:
                           - bucket
                           type: object

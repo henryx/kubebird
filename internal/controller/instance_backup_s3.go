@@ -24,10 +24,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
 )
@@ -36,59 +34,74 @@ import (
 // area for every backup: the Firebird server (scheduled backups) and gbak
 // (delete-time and upgrade backups) only write to a filesystem, and the
 // firebirdsql/firebird image ships no S3 client. An s3 destination then
-// adds a restic container, running spec.backup.destinations[].s3.image,
-// after each of them, that copies the directory just written into a
-// restic repository in the bucket. Without a local destination, backups
-// are streamed into the repository instead (see instance_backup_s3_stream.go).
-// Either way, a restic initContainer in the StatefulSet restores the "base"
-// snapshots into the backup volume before security-database-init (see
-// resticBootstrapScript).
+// adds an AWS CLI container, running spec.backup.destinations[].s3.image,
+// after each of them, that syncs the directory just written into the
+// bucket as plain objects, under the same relative names:
+// "<prefix>/<frequency>/<database>-<timestamp>.fbk",
+// "<prefix>/base/<database>.fbk", and so on. Without a local destination,
+// backups are streamed into the bucket instead (see
+// instance_backup_s3_stream.go). Either way, an AWS CLI initContainer in
+// the StatefulSet restores "<prefix>/base" into the backup volume before
+// security-database-init (see s3BootstrapScript).
 const (
-	// defaultResticImage is the restic image used when the s3 destination
-	// doesn't set one.
-	defaultResticImage = "restic/restic:0.19.1"
+	// defaultAWSCLIImage is the AWS CLI image used when the s3 destination
+	// doesn't set one. It's Amazon Linux based, with bash and GNU
+	// coreutils, sed and awk, but no gzip.
+	defaultAWSCLIImage = "amazon/aws-cli:2.42.6"
 
-	// binRestic is restic's binary in its image.
-	binRestic = "restic"
+	// binAWS is the AWS CLI's command in its image.
+	binAWS = "aws"
 
-	// resticPasswordVolumeName, resticPasswordMountPath and
-	// resticPasswordFile mount the repository password Secret's "password"
-	// key as a file, which every restic command reads with --password-file,
-	// so the password never shows up in an environment variable or in a
-	// command line.
-	resticPasswordVolumeName = "restic-password"
-	resticPasswordMountPath  = "/etc/kubebird/restic"
-	resticPasswordKey        = "password"
+	// awsConfigFile is the AWS CLI configuration file every script writes
+	// first (see s3SetupScript), pointed at by AWS_CONFIG_FILE: a writable
+	// path in every image that runs the AWS CLI.
+	awsConfigFile = "/tmp/.kubebird-aws-config"
+
+	// awsDefaultRegion is the region the AWS CLI signs requests for when
+	// the s3 destination sets none: S3 itself redirects a request to a
+	// bucket in another region, and S3-compatible stores mostly accept it.
+	awsDefaultRegion = "us-east-1"
+
+	// s3MultipartChunkSize and s3MaxConcurrentRequests bound uploads: a
+	// stream of unknown size (see instance_backup_s3_stream.go) is split
+	// into parts of s3MultipartChunkSize, each buffered in memory, at
+	// most s3MaxConcurrentRequests at once, and an object can have at most
+	// 10000 parts, so a streamed backup can be up to 1.25 TiB.
+	s3MultipartChunkSize    = "128MB"
+	s3MaxConcurrentRequests = 2
 
 	// s3AccessKeyIDKey and s3SecretAccessKeyKey are the keys of
 	// spec.backup.destinations[].s3.credentials.secretRef, exposed under
-	// the same names as environment variables, which restic reads.
+	// the same names as environment variables, which the AWS CLI reads.
 	s3AccessKeyIDKey     = "AWS_ACCESS_KEY_ID"
 	s3SecretAccessKeyKey = "AWS_SECRET_ACCESS_KEY"
 
-	// uploadContainerName names the restic container that copies a
-	// backup into the repository, in the scheduled backup Jobs and the
-	// delete-time backup Pod.
+	// uploadContainerName names the AWS CLI container that copies a backup
+	// into the bucket, in the scheduled backup Jobs and the delete-time
+	// backup Pod.
 	uploadContainerName = "upload"
 
-	// backupRestoreInitContainerName names the StatefulSet's restic
-	// initContainer that restores the base directory from the repository
-	// (see resticBootstrapScript), before security-database-init.
+	// backupRestoreInitContainerName names the StatefulSet's AWS CLI
+	// initContainer that restores the base directory from the bucket (see
+	// s3BootstrapScript), before security-database-init.
 	backupRestoreInitContainerName = "backup-restore"
 
-	// resticBaseTag tags the snapshots of the base directory: the
-	// delete-time and upgrade backups (see resticBaseUploadScript).
-	// Scheduled backups' snapshots are tagged with their frequency instead.
-	resticBaseTag = backupBaseDirName
+	// s3PartialSuffix marks an object still being uploaded by a streaming
+	// backup (see streamingFunctionsScript): it only gets its final name
+	// once the whole backup made it, so a truncated one never looks like a
+	// good backup. Never restored, and pruned like a backup once expired.
+	s3PartialSuffix = ".partial"
 
-	// resticLockWait is how long a restic command waits for another one's
-	// exclusive repository lock (a forget --prune of another frequency)
-	// instead of failing.
-	resticLockWait = "1h"
+	// firebirdVersionMetadata is the object metadata key
+	// ("x-amz-meta-firebird-version") recording the Firebird version an
+	// object's backup was taken with, e.g. "4.0.3".
+	firebirdVersionMetadata = "Firebird-Version"
+
+	// s3RestoreDirName is the backup volume's directory s3BootstrapScript
+	// downloads the base backups into, before moving it into place as the
+	// base directory, so a failed download never leaves a partial one.
+	s3RestoreDirName = ".base-restore"
 )
-
-// resticPasswordFile is where the repository password is mounted.
-var resticPasswordFile = path.Join(resticPasswordMountPath, resticPasswordKey)
 
 // s3Destination returns the instance's s3 backup destination, or nil when
 // it has none or spec.backup.enabled is false. The CRD only allows a
@@ -105,86 +118,94 @@ func s3Destination(instance *kubebirdv1.Instance) *kubebirdv1.S3BackupSpec {
 	return nil
 }
 
-// resticSecretName returns the name of the Secret holding the restic
-// repository's password: spec.backup.destinations[].s3.repository.secretRef,
-// or "<instance-name>-restic".
-func resticSecretName(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) string {
-	if s3.Repository.SecretRef != "" {
-		return s3.Repository.SecretRef
-	}
-	return instance.Name + "-restic"
-}
-
 // s3SecretNames returns the Secrets the instance's s3 destination reads,
 // so the Secret watch (see SetupWithManager) reconciles the Instance once
 // one of them is created or changed.
 func s3SecretNames(instance *kubebirdv1.Instance) []string {
 	s3 := s3Destination(instance)
-	if s3 == nil {
+	if s3 == nil || s3.Credentials.SecretRef == "" {
 		return nil
 	}
-	names := []string{resticSecretName(instance, s3)}
-	if s3.Credentials.SecretRef != "" {
-		names = append(names, s3.Credentials.SecretRef)
-	}
-	return names
+	return []string{s3.Credentials.SecretRef}
 }
 
-// resticImage returns the image of the restic containers.
-func resticImage(s3 *kubebirdv1.S3BackupSpec) string {
+// awsCLIImage returns the image of the AWS CLI containers.
+func awsCLIImage(s3 *kubebirdv1.S3BackupSpec) string {
 	if s3.Image != "" {
 		return s3.Image
 	}
-	return defaultResticImage
+	return defaultAWSCLIImage
 }
 
-// resticRepository returns the restic repository URL of the s3
-// destination, e.g. "s3:s3.amazonaws.com/bucket/namespace/name" or
-// "s3:http://silo:9000/bucket/namespace/name"; restic uses HTTPS unless
-// the endpoint says http://.
-func resticRepository(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) string {
+// s3EndpointURL returns the s3 destination's endpoint as the URL the AWS
+// CLI expects (AWS_ENDPOINT_URL): HTTPS unless the endpoint says http://,
+// and "" for AWS S3 itself, which the AWS CLI then picks by region.
+func s3EndpointURL(s3 *kubebirdv1.S3BackupSpec) string {
 	endpoint := strings.TrimSuffix(s3.Endpoint, "/")
-	if endpoint == "" {
-		endpoint = "s3.amazonaws.com"
+	switch {
+	case endpoint == "":
+		return ""
+	case strings.HasPrefix(endpoint, "http://"), strings.HasPrefix(endpoint, "https://"):
+		return endpoint
+	default:
+		return "https://" + endpoint
 	}
-	prefix := strings.Trim(s3.Prefix, "/")
-	if prefix == "" {
-		prefix = instance.Namespace + "/" + instance.Name
-	}
-	return fmt.Sprintf("s3:%s/%s/%s", endpoint, s3.Bucket, prefix)
 }
 
-// resticCommand returns the restic command line every script below runs,
-// before its subcommand: the repository comes from RESTIC_REPOSITORY (see
-// resticEnv), the password from the mounted Secret.
-func resticCommand(s3 *kubebirdv1.S3BackupSpec) string {
-	return resticCommandFor(binRestic, s3)
+// s3Prefix returns the s3 destination's prefix inside the bucket,
+// "<namespace>/<name>" of the Instance unless set.
+func s3Prefix(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) string {
+	if prefix := strings.Trim(s3.Prefix, "/"); prefix != "" {
+		return prefix
+	}
+	return instance.Namespace + "/" + instance.Name
 }
 
-// resticCommandFor is resticCommand running the restic binary bin, e.g.
-// the copy streamingResticBin of the containers streaming backups.
-func resticCommandFor(bin string, s3 *kubebirdv1.S3BackupSpec) string {
-	cmd := fmt.Sprintf("%s --password-file %s", bin, resticPasswordFile)
-	if s3.ForcePathStyle {
-		cmd += " -o s3.bucket-lookup=path"
-	}
-	if s3.Region != "" {
-		cmd += " -o s3.region=" + s3.Region
-	}
+// s3KeyPrefix returns the key prefix of dir (e.g. "hour" or "base") under
+// the s3 destination's prefix, with a trailing slash, e.g.
+// "namespace/name/hour/".
+func s3KeyPrefix(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, dir string) string {
+	return path.Join(s3Prefix(instance, s3), dir) + "/"
+}
+
+// s3URI returns the S3 URI of dir under the s3 destination's prefix, e.g.
+// "s3://bucket/namespace/name/hour".
+func s3URI(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, dir string) string {
+	return "s3://" + path.Join(s3.Bucket, s3Prefix(instance, s3), dir)
+}
+
+// awsCommand returns the command line running the AWS CLI binary bin
+// (binAWS, or streamingAWSBin) against the s3 destination, before its
+// subcommand: with --no-verify-ssl for insecureSkipTLSVerify, which the
+// AWS CLI has no configuration setting for.
+func awsCommand(bin string, s3 *kubebirdv1.S3BackupSpec) string {
 	if s3.InsecureSkipTLSVerify {
-		cmd += " --insecure-tls"
+		return bin + " --no-verify-ssl"
 	}
-	return cmd
+	return bin
 }
 
-// resticEnv returns the restic containers' environment: the repository
-// and, when credentials.secretRef is set, the S3 credentials from it.
-// Without it, restic falls back to the pod's ambient credentials (IAM
-// roles for service accounts and the like). The Secret's keys aren't
-// optional: every upload must succeed, so a missing Secret keeps the
-// container from starting rather than running without credentials.
-func resticEnv(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) []corev1.EnvVar {
-	env := []corev1.EnvVar{{Name: "RESTIC_REPOSITORY", Value: resticRepository(instance, s3)}}
+// awsEnv returns the AWS CLI containers' environment: its configuration
+// file (see s3SetupScript), the region, the endpoint and, when
+// credentials.secretRef is set, the S3 credentials from it. Without it,
+// the AWS CLI uses its default credential chain: IAM roles for service
+// accounts, EKS Pod Identity, EC2 instance profiles, and so on. The
+// Secret's keys aren't optional: every upload must succeed, so a missing
+// Secret keeps the container from starting rather than running without
+// credentials.
+func awsEnv(s3 *kubebirdv1.S3BackupSpec) []corev1.EnvVar {
+	region := s3.Region
+	if region == "" {
+		region = awsDefaultRegion
+	}
+	env := []corev1.EnvVar{
+		{Name: "AWS_CONFIG_FILE", Value: awsConfigFile},
+		{Name: "AWS_DEFAULT_REGION", Value: region},
+		{Name: "AWS_PAGER", Value: ""},
+	}
+	if endpoint := s3EndpointURL(s3); endpoint != "" {
+		env = append(env, corev1.EnvVar{Name: "AWS_ENDPOINT_URL", Value: endpoint})
+	}
 	if s3.Credentials.SecretRef == "" {
 		return env
 	}
@@ -203,260 +224,261 @@ func resticEnv(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) []cor
 	return env
 }
 
-// resticPasswordVolume returns the volume mounting the repository password
-// Secret (see resticPasswordFile), not optional either (see resticEnv).
-func resticPasswordVolume(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) corev1.Volume {
-	return corev1.Volume{
-		Name: resticPasswordVolumeName,
-		VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{
-				SecretName:  resticSecretName(instance, s3),
-				Items:       []corev1.KeyToPath{{Key: resticPasswordKey, Path: resticPasswordKey}},
-				DefaultMode: ptr.To(int32(0o400)),
-				Optional:    ptr.To(false),
-			},
-		},
-	}
-}
-
-// resticContainer returns a restic container running script, with the
+// awsCLIContainer returns an AWS CLI container running script, with the
 // backup volume mounted at backupDataMountPath (read-only unless
-// writable) and the repository password at resticPasswordMountPath.
-func resticContainer(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, name, script string, writable bool) corev1.Container {
+// writable).
+func awsCLIContainer(s3 *kubebirdv1.S3BackupSpec, name, script string, writable bool) corev1.Container {
 	return corev1.Container{
 		Name:  name,
-		Image: resticImage(s3),
+		Image: awsCLIImage(s3),
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: ptr.To(false),
 			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 		},
 		Command: []string{"sh", "-c", script},
-		Env:     resticEnv(instance, s3),
+		Env:     awsEnv(s3),
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: backupVolumeName, MountPath: backupDataMountPath, ReadOnly: !writable},
-			{Name: resticPasswordVolumeName, MountPath: resticPasswordMountPath, ReadOnly: true},
 		},
 	}
 }
 
-// resticEnsureRepositoryScript renders a shell snippet that initializes
-// the repository unless it already is: restic init creates the bucket
-// too when it's missing, and fails fast, with "already initialized", on
-// an existing repository, while "restic cat config" retries a missing
-// bucket for about 15 minutes. Two runs initializing at once are fine:
-// the loser sees "already initialized" too. restic is the command line
-// to run (see resticCommand).
-func resticEnsureRepositoryScript(restic string) string {
-	return fmt.Sprintf(`if ! OUT=$(%s init 2>&1); then
-	case "$OUT" in
-	*"already initialized"*|*"already exists"*) ;;
-	*) echo "$OUT" >&2; exit 1 ;;
-	esac
-fi
-`, restic)
-}
-
-// resticDuration renders the retention as a restic duration for forget's
-// --keep-within, which knows y, m, d and h but not weeks.
-func (d retentionDuration) resticDuration() string {
-	if d.unit == 'w' {
-		return fmt.Sprintf("%dd", d.amount*7)
+// s3SetupScript renders the shell snippet every AWS CLI script starts
+// with, aws being the command line to run (see awsCommand): it writes the
+// configuration file (path-style addressing for forcePathStyle, otherwise
+// the AWS CLI's own choice, virtual-hosted for AWS S3 and path style for a
+// custom endpoint; and the multipart limits, see s3MultipartChunkSize),
+// then creates the bucket when "head-bucket" can't see it, so credentials
+// that can't create buckets work with an existing one.
+func s3SetupScript(aws string, s3 *kubebirdv1.S3BackupSpec) string {
+	lines := []string{"[default]", "s3 ="}
+	if s3.ForcePathStyle {
+		lines = append(lines, "  addressing_style = path")
 	}
-	return fmt.Sprintf("%d%c", d.amount, d.unit)
+	lines = append(lines,
+		"  multipart_chunksize = "+s3MultipartChunkSize,
+		fmt.Sprintf("  max_concurrent_requests = %d", s3MaxConcurrentRequests))
+	quoted := make([]string, len(lines))
+	for i, l := range lines {
+		quoted[i] = "'" + l + "'"
+	}
+	return fmt.Sprintf(`printf '%%s\n' %[1]s > "$AWS_CONFIG_FILE"
+if ! %[2]s s3api head-bucket --bucket %[3]q >/dev/null 2>&1; then
+	%[2]s s3 mb %[4]q
+fi
+`, strings.Join(quoted, " "), aws, s3.Bucket, "s3://"+s3.Bucket)
 }
 
-// resticUploadScript renders the scheduled backup Jobs' upload container
-// script: a snapshot of the frequency's directory, tagged with the
-// frequency (the directory's state after the backup container's own
-// pruning, so the latest snapshot always mirrors it), then a forget of
-// the frequency's snapshots older than its retention, relative to the
-// latest one, pruning the data only they referenced. A file pruned locally
-// therefore stays in the repository until the last snapshot holding it is
-// forgotten, up to twice the retention: in exchange, a backup volume that
-// was lost or emptied doesn't take the repository's copies with it on the
-// next run. Any failure fails the Job, so it shows up like a failed
-// backup. Each snapshot is also tagged with the Firebird version (see
-// firebirdVersionTag). The frequency's snapshots are forgotten as a single
-// group (--group-by ”), since the host name is the Instance's and the
-// path the frequency's anyway, while grouping by tags would split them at
-// every version change and never forget the older version's.
-func resticUploadScript(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, frequency string, retention retentionDuration) string {
-	restic := resticCommand(s3)
+// backupFirebirdVersion returns the Firebird version of a backup taken
+// with version, as recorded in firebirdVersionMetadata: spec.version, or,
+// during a major upgrade's backup, the version upgraded from. For
+// spec.version, it's the version the running server reported
+// (status.firebirdVersion) once detected, since spec.version is only an
+// image tag (e.g. "latest").
+func backupFirebirdVersion(instance *kubebirdv1.Instance, version string) string {
+	if version == instance.Spec.Version && instance.Status.FirebirdVersion != "" {
+		return instance.Status.FirebirdVersion
+	}
+	return version
+}
+
+// s3Metadata renders the --metadata argument recording version (see
+// backupFirebirdVersion) on the objects the AWS CLI uploads.
+func s3Metadata(version string) string {
+	return fmt.Sprintf("--metadata %q", firebirdVersionMetadata+"="+version)
+}
+
+// s3ListScript renders the command listing every key under keyPrefix in
+// the s3 destination's bucket, as tab-separated words ("None" when there's
+// none), only those right under it when topLevel is set.
+func s3ListScript(aws string, s3 *kubebirdv1.S3BackupSpec, keyPrefix string, topLevel bool) string {
+	delimiter := ""
+	if topLevel {
+		delimiter = " --delimiter /"
+	}
+	return fmt.Sprintf("%s s3api list-objects-v2 --bucket %q --prefix %q%s --query 'Contents[].Key' --output text",
+		aws, s3.Bucket, keyPrefix, delimiter)
+}
+
+// timestampCasePattern is a shell case pattern matching a
+// scheduledBackupTimestampDate timestamp, e.g. "20261128T000000Z".
+var timestampCasePattern = strings.Repeat("[0-9]", 8) + "T" + strings.Repeat("[0-9]", 6) + "Z"
+
+// s3PruneScript renders the shell snippet deleting every object under dir
+// (a frequency's directory) whose name's timestamp is older than
+// retention, the same way pruneScheduledBackupsScript prunes the backup
+// volume: "<database>-<timestamp>.fbk" and ".nbk" objects, compressed or
+// not, and their s3PartialSuffix leftovers by their own timestamp; every
+// object of a "pool-<timestamp>/" (mode.incremental) by the pool's; and
+// streaming runs' ".claim-<timestamp>" objects (see s3ClaimTimestampScript).
+// Anything else is never deleted. Keys are parsed with shell parameter
+// expansion only, so it runs in any image. The listing is captured first,
+// so a failed AWS CLI fails the script under set -e instead of pruning
+// nothing. It leaves $TS alone, which the streaming scripts' EXIT trap
+// still needs.
+func s3PruneScript(aws string, instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, dir string, retention retentionDuration) string {
+	keyPrefix := s3KeyPrefix(instance, s3, dir)
 	var b strings.Builder
-	b.WriteString("set -e\n")
-	b.WriteString(resticEnsureRepositoryScript(restic))
-	fmt.Fprintf(&b, "%s backup --retry-lock %s --host %q --tag %q --tag %q --exclude %q %q\n",
-		restic, resticLockWait, instance.Name, frequency, firebirdVersionTag(instance, instance.Spec.Version),
-		scheduledBackupClaimPrefix+"*", scheduledBackupDir(frequency))
-	fmt.Fprintf(&b, "%s forget --retry-lock %s --tag %q --group-by '' --keep-within %s --prune\n",
-		restic, resticLockWait, frequency, retention.resticDuration())
+	fmt.Fprintf(&b, "CUTOFF=$(date -u -d %q %s)\n", retention.dateAgo(), scheduledBackupTimestampDate)
+	fmt.Fprintf(&b, "LIST=$(%s)\n", s3ListScript(aws, s3, keyPrefix, false))
+	fmt.Fprintf(&b, `set -f
+for KEY in $LIST; do
+	[ "$KEY" != None ] || continue
+	KEY=${KEY#%[7]s}
+	case "$KEY" in
+	%[1]s*) OTS=${KEY#%[1]s} ;;
+	%[2]s*/*) OTS=${KEY%%%%/*}; OTS=${OTS#%[2]s} ;;
+	*/*) continue ;;
+	*)
+		N=${KEY%%%[3]s}
+		N=${N%%.gz}
+		case "$N" in
+		*.fbk|*.nbk) N=${N%%.?bk}; OTS=${N##*-} ;;
+		*) continue ;;
+		esac
+		;;
+	esac
+	case "$OTS" in
+	%[4]s) ;;
+	*) continue ;;
+	esac
+	if expr "$OTS" \< "$CUTOFF" >/dev/null; then
+		%[5]s s3 rm --only-show-errors %[6]q/"$KEY"
+		echo "Deleted expired backup "%[6]q/"$KEY"
+	fi
+done
+set +f
+`, scheduledBackupClaimPrefix, scheduledBackupPoolPrefix, s3PartialSuffix, timestampCasePattern, aws, s3URI(instance, s3, dir), keyPrefix)
 	return b.String()
 }
 
-// resticVersionTagPrefix prefixes the tag recording the Firebird version a
-// snapshot's backups were taken with, e.g. "firebird:4.0.3".
-const resticVersionTagPrefix = "firebird:"
-
-// firebirdVersionTag returns the tag recording the Firebird version of a
-// backup taken with version: spec.version, or, during a major upgrade's
-// backup, the version upgraded from. For spec.version, it's the version
-// the running server reported (status.firebirdVersion) once detected,
-// since spec.version is only an image tag (e.g. "latest").
-func firebirdVersionTag(instance *kubebirdv1.Instance, version string) string {
-	if version == instance.Spec.Version && instance.Status.FirebirdVersion != "" {
-		version = instance.Status.FirebirdVersion
-	}
-	return resticVersionTagPrefix + version
+// s3UploadScript renders the scheduled backup Jobs' upload container
+// script, with a local destination: it syncs the frequency's directory
+// (after the backup container's own pruning) into the bucket, uploading
+// only what's new or changed there, then prunes the frequency's objects
+// older than its retention (see s3PruneScript). Syncing never deletes
+// anything in the bucket, so a backup volume that was lost or emptied
+// doesn't take the bucket's copies with it. A run of the same frequency
+// still in flight (a Job created by hand next to a scheduled one) is left
+// out, by its timestamp claim (see scheduledBackupUniqueTimestampScript),
+// so its half-written files aren't uploaded: the next run picks them up.
+// Any failure fails the Job, so it shows up like a failed backup. Every
+// uploaded object records the Firebird version (see
+// firebirdVersionMetadata).
+func s3UploadScript(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, frequency string, retention retentionDuration) string {
+	aws := awsCommand(binAWS, s3)
+	dir := scheduledBackupDir(frequency)
+	var b strings.Builder
+	b.WriteString("set -e\n")
+	b.WriteString(s3SetupScript(aws, s3))
+	b.WriteString("set --\n")
+	fmt.Fprintf(&b, `for c in %[1]q/%[2]s*; do
+	[ -e "$c" ] || continue
+	T=${c##*/%[2]s}
+	set -- "$@" --exclude "*-$T.*" --exclude "%[3]s$T/*"
+done
+`, dir, scheduledBackupClaimPrefix, scheduledBackupPoolPrefix)
+	fmt.Fprintf(&b, "%s s3 sync --only-show-errors --exclude %q \"$@\" %s %q %q\n",
+		aws, scheduledBackupClaimPrefix+"*", s3Metadata(backupFirebirdVersion(instance, instance.Spec.Version)), dir,
+		s3URI(instance, s3, frequency))
+	b.WriteString(s3PruneScript(aws, instance, s3, frequency, retention))
+	return b.String()
 }
 
-// resticBaseUploadScript renders the delete-time backup Pod's upload
-// container script: a snapshot of the base directory, tagged
-// resticBaseTag, never forgotten, so the security database backups of
-// older Firebird versions stay in it too. Not best effort (user
-// decision), like streamingBaseBackupScript: a failed upload fails the
-// Pod, which backupDatabasesOffline deletes and recreates, so the
-// deletion, or a major upgrade's BackingUp stage, waits until the upload
-// succeeds, even though the backup is safe on the backup volume; each
-// retry runs gbak again too, since the same Pod does both. Setting
-// backupOnDelete to false, or removing the s3 entry, gets a deletion
-// past it. version is the Firebird version the backup was taken with (see
-// firebirdVersionTag).
-func resticBaseUploadScript(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, version string) string {
-	return "set -e\n" + resticEnsureRepositoryScript(resticCommand(s3)) +
-		fmt.Sprintf("%s backup --retry-lock %s --host %q --tag %q --tag %q %q\n",
-			resticCommand(s3), resticLockWait, instance.Name, resticBaseTag, firebirdVersionTag(instance, version), instanceBackupDir()) +
-		`echo "Uploaded the backup to the S3 repository"` + "\n"
+// s3BaseUploadScript renders the delete-time backup Pod's upload
+// container script: it syncs the base directory into "<prefix>/base",
+// replacing every object whose backup changed and never deleting any, so
+// the security database backups of older Firebird versions stay in it
+// too. Not best effort (user decision), like streamingBaseBackupScript: a
+// failed upload fails the Pod, which backupDatabasesOffline deletes and
+// recreates, so the deletion, or a major upgrade's BackingUp stage, waits
+// until the upload succeeds, even though the backup is safe on the backup
+// volume; each retry runs gbak again too, since the same Pod does both.
+// Setting backupOnDelete to false, or removing the s3 entry, gets a
+// deletion past it. version is the Firebird version the backup was taken
+// with (see backupFirebirdVersion).
+func s3BaseUploadScript(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, version string) string {
+	aws := awsCommand(binAWS, s3)
+	return "set -e\n" + s3SetupScript(aws, s3) +
+		fmt.Sprintf("%s s3 sync --only-show-errors %s %q %q\n",
+			aws, s3Metadata(backupFirebirdVersion(instance, version)), instanceBackupDir(), s3URI(instance, s3, backupBaseDirName)) +
+		`echo "Uploaded the backup to S3"` + "\n"
 }
 
-// resticBootstrapScript renders the StatefulSet's backup-restore
-// initContainer script, which restores the latest "base" snapshots into
-// the backup volume's base directory, so security-database-init and
+// s3BootstrapScript renders the StatefulSet's backup-restore
+// initContainer script, which restores "<prefix>/base" into the backup
+// volume's base directory, so security-database-init and
 // restoreDatabaseIfBackedUp find the backups as if they had been there all
 // along. With a local destination, it only runs when the base directory
 // is empty or missing (a new Instance, or the backup volume was lost),
 // and never touches one that already holds something, which is always at
-// least as recent as the repository's copy of it. Without one (see
+// least as recent as the bucket's copy of it. Without one (see
 // s3Streaming), the backup volume is a fresh emptyDir on every start, so
 // it runs whenever the primary volume hasn't been restored yet, i.e. holds
 // no s3RestoredMarker (see finishS3Restore).
 //
-// The repository can hold two kinds of "base" snapshots: of the whole
-// base directory (resticBaseUploadScript) and of a single file in it
-// (streamingBaseBackupScript). The latest snapshot of every path is
-// restored, oldest first, so a newer one wins wherever they overlap: a
-// directory snapshot with restore "<id>:<base>", a file one with dump.
-// Any other path, including one escaping base with "..", is skipped.
-// Neither restores the parent directories' metadata, which "--target /"
-// does, and which fails where it can't be set (e.g. SELinux labels).
-// Snapshot paths are absolute, whatever Instance took them (see
-// S3BackupSpec.Prefix). Failing here (e.g. the endpoint is unreachable)
-// fails the pod's start, rather than starting fresh databases where a
-// restore was due: the snapshot list is captured into a variable first,
-// so a failed restic command isn't hidden by the pipeline parsing it.
-func resticBootstrapScript(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) string {
-	restic := resticCommand(s3)
+// The objects are downloaded into s3RestoreDirName first, leaving out any
+// s3PartialSuffix one, and only moved into place as the base directory
+// once all of them are there, so a failed download (retried along with
+// the init container) never leaves a partial base directory that a local
+// destination would then never restore again. Failing here (e.g. the
+// endpoint is unreachable) fails the pod's start, rather than starting
+// fresh databases where a restore was due: the listing is captured into a
+// variable first, so a failed AWS CLI isn't mistaken for an empty bucket.
+// The prefix can point at another Instance's backups (see
+// S3BackupSpec.Prefix).
+func s3BootstrapScript(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) string {
+	aws := awsCommand(binAWS, s3)
 	base := instanceBackupDir()
+	restore := path.Join(backupDataMountPath, s3RestoreDirName)
 	var b strings.Builder
 	b.WriteString("set -e\n")
 	if s3Streaming(instance) {
 		fmt.Fprintf(&b, `if [ -e %q ]; then
-	echo "The primary volume was already restored; not restoring from the S3 repository"
+	echo "The primary volume was already restored; not restoring from S3"
 	exit 0
 fi
 `, s3RestoredMarker)
 	} else {
 		fmt.Fprintf(&b, `if [ -n "$(ls -A %q 2>/dev/null)" ]; then
-	echo "The backup volume already holds backups; not restoring from the S3 repository"
+	echo "The backup volume already holds backups; not restoring from S3"
 	exit 0
 fi
 `, base)
 	}
-	b.WriteString(resticEnsureRepositoryScript(restic))
-	fmt.Fprintf(&b, `SNAPSHOTS=$(%[1]s snapshots --tag %[2]q --group-by paths --latest 1 --json)
-LIST=$(printf '%%s\n' "$SNAPSHOTS" | grep -o '"\(time\|short_id\)":"[^"]*"\|"paths":\["[^"]*"' | awk -F'"' '$2 == "time" { t = $4 } $2 == "paths" { p = $4 } $2 == "short_id" { print t, $4, p }' | sort)
-if [ -z "$LIST" ]; then
-	echo "The S3 repository holds no backup to restore"
+	b.WriteString(s3SetupScript(aws, s3))
+	fmt.Fprintf(&b, `LIST=$(%[1]s)
+case "$LIST" in
+""|None)
+	echo "S3 holds no backup to restore"
 	exit 0
-fi
-echo "Restoring the backups from the S3 repository"
-mkdir -p %[3]q
-while read -r TIME ID P; do
-	case "$P" in
-	*/..|*/../*)
-		echo "Skipping snapshot $ID of $P, outside the base directory" >&2
-		;;
-	%[3]q)
-		%[1]s restore "$ID:$P" --target "$P"
-		;;
-	%[3]q/*)
-		%[1]s dump "$ID" "$P" > "$P.tmp"
-		mv "$P.tmp" "$P"
-		;;
-	esac
-done <<EOF
-$LIST
-EOF
-`, restic, resticBaseTag, base)
+	;;
+esac
+echo "Restoring the backups from S3"
+rm -rf %[2]q
+mkdir -p %[2]q
+%[3]s s3 sync --only-show-errors --exclude %[4]q %[5]q %[2]q
+rm -rf %[6]q
+mv %[2]q %[6]q
+`, s3ListScript(aws, s3, s3KeyPrefix(instance, s3, backupBaseDirName), false), restore, aws,
+		"*"+s3PartialSuffix, s3URI(instance, s3, backupBaseDirName), base)
 	return b.String()
 }
 
-// reconcileS3Secrets ensures the Secrets the s3 destination reads exist:
-// the credentials Secret, when set, must already exist; the repository
-// password Secret is created with a generated password when unset and
-// missing (see reconcileResticSecret).
+// reconcileS3Secrets ensures the credentials Secret the s3 destination
+// reads, when set, exists. Unlike a user's Secret, Kubebird never creates
+// it: it holds credentials only the user can provide.
 func (r *InstanceReconciler) reconcileS3Secrets(ctx context.Context, instance *kubebirdv1.Instance) error {
 	s3 := s3Destination(instance)
-	if s3 == nil {
+	if s3 == nil || s3.Credentials.SecretRef == "" {
 		return nil
 	}
-	if name := s3.Credentials.SecretRef; name != "" {
-		if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: instance.Namespace}, &corev1.Secret{}); err != nil {
-			if apierrors.IsNotFound(err) {
-				return fmt.Errorf("secret %q specified in spec.backup.destinations[].s3.credentials.secretRef not found", name)
-			}
-			return fmt.Errorf("failed to get S3 credentials Secret %q: %w", name, err)
+	name := s3.Credentials.SecretRef
+	if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: instance.Namespace}, &corev1.Secret{}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("secret %q specified in spec.backup.destinations[].s3.credentials.secretRef not found", name)
 		}
+		return fmt.Errorf("failed to get S3 credentials Secret %q: %w", name, err)
 	}
-	return r.reconcileResticSecret(ctx, instance, s3)
-}
-
-// reconcileResticSecret ensures the restic repository password Secret
-// exists, the same way reconcileUserSecret does a user's: a secretRef must
-// name an existing Secret, otherwise "<instance-name>-restic" is created
-// with a generated password if missing. Never owner-referenced, so it
-// survives deleting the Instance: a recreated Instance needs the same
-// password to read the repository.
-func (r *InstanceReconciler) reconcileResticSecret(ctx context.Context, instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec) error {
-	name := resticSecretName(instance, s3)
-	existing := &corev1.Secret{}
-	if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: instance.Namespace}, existing); err == nil {
-		if err := r.syncFirebirdVersionLabel(ctx, instance, existing); err != nil {
-			return fmt.Errorf("failed to label restic repository Secret %q with the Firebird version: %w", name, err)
-		}
-		return nil
-	} else if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to get restic repository Secret %q: %w", name, err)
-	}
-
-	if s3.Repository.SecretRef != "" {
-		return fmt.Errorf("secret %q specified in spec.backup.destinations[].s3.repository.secretRef not found", name)
-	}
-
-	password, err := generateRandomPassword()
-	if err != nil {
-		return fmt.Errorf("failed to generate the restic repository password: %w", err)
-	}
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: instance.Namespace,
-			Labels:    withFirebirdVersionLabel(instance, labelsForInstance(instance.Name)),
-		},
-		StringData: map[string]string{resticPasswordKey: password},
-	}
-	if err := r.Create(ctx, secret); err != nil {
-		return fmt.Errorf("failed to create restic repository Secret %q: %w", name, err)
-	}
-	logf.FromContext(ctx).Info("Created restic repository Secret with a generated password", "name", name)
 	return nil
 }

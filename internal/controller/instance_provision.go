@@ -378,8 +378,8 @@ exit;
 // a freshly created, recreated or upgraded Instance always needs seeding;
 // the check only ever finds one already there across a plain pod restart.
 // When a backup volume exists (hasBackupDestination: the backup PVC, or the
-// emptyDir resticBootstrapScript restores the S3 repository's "base"
-// snapshots into), it's seeded from the
+// emptyDir s3BootstrapScript restores the bucket's "base" objects
+// into), it's seeded from the
 // most recently written security database backup in the backup volume's
 // base subdirectory (backupDatabasesOffline's "security<M>.fbk", see
 // securityDatabaseBackupPathForVersion) of a Firebird major version M no
@@ -876,21 +876,19 @@ func (r *InstanceReconciler) createDatabaseBackupPod(ctx context.Context, instan
 	switch s3 := s3Destination(instance); {
 	case s3 != nil && streaming:
 		// No backup volume: gbak streams every backup straight into the
-		// repository (see streamingBaseBackupScript), and a failure fails
-		// the Pod, which backupDatabasesOffline retries.
+		// bucket (see streamingBaseBackupScript), and a failure fails the
+		// Pod, which backupDatabasesOffline retries.
 		container := &pod.Spec.Containers[0]
 		container.Command = []string{"sh", "-c", streamingBaseBackupScript(instance, s3, version)}
-		addStreamingRestic(&pod.Spec, container, instance, s3)
+		addStreamingAWS(&pod.Spec, container, s3)
 	case s3 != nil:
-		// gbak runs first, as an initContainer, then restic copies the
-		// base directory to the S3 repository; a failed upload fails the
-		// Pod, which backupDatabasesOffline retries (see
-		// resticBaseUploadScript).
+		// gbak runs first, as an initContainer, then the AWS CLI syncs the base
+		// directory into the bucket; a failed upload fails the Pod, which
+		// backupDatabasesOffline retries (see s3BaseUploadScript).
 		pod.Spec.InitContainers = []corev1.Container{backup}
 		pod.Spec.Containers = []corev1.Container{
-			resticContainer(instance, s3, uploadContainerName, resticBaseUploadScript(instance, s3, version), false),
+			awsCLIContainer(s3, uploadContainerName, s3BaseUploadScript(instance, s3, version), false),
 		}
-		pod.Spec.Volumes = append(pod.Spec.Volumes, resticPasswordVolume(instance, s3))
 	}
 	if err := controllerutil.SetControllerReference(instance, pod, r.Scheme); err != nil {
 		return fmt.Errorf("failed to set owner reference on database backup Pod: %w", err)

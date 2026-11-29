@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -50,57 +49,39 @@ const (
 	s3LoadBulkRows = 100000
 	// s3LoadExtraHourlyRuns is how many Jobs are created from the hourly
 	// CronJob on top of one per frequency: same-frequency runs starting
-	// within the same second, which must still get distinct run tags.
+	// within the same second, which must still get distinct timestamps.
 	s3LoadExtraHourlyRuns = 2
 )
 
-// s3LoadSnapshot is a snapshot of the load test's repository.
-type s3LoadSnapshot struct {
-	ID    string   `json:"short_id"`
-	Paths []string `json:"paths"`
-	Tags  []string `json:"tags"`
-}
-
 // s3LoadCheckPattern matches the line the verify Pod prints for every
-// snapshot it restored.
+// backup it restored.
 var s3LoadCheckPattern = regexp.MustCompile(`CHECK (\S+) MARKER=(\d+) BULK=(\d+) WRITES=(\d+) MAXW=(\d+)`)
 
 // s3LoadVerify runs script in a throwaway Pod of the Firebird image with
-// restic's binary copied in (as Kubebird's own streaming Jobs do), as
-// $RESTIC, set up against the load test Instance's repository, and returns
-// its output once it succeeds.
+// the AWS CLI copied in onto $PATH (as Kubebird's own streaming Jobs do),
+// pointed at Silo (see s3CLIEnv), and returns its output once it succeeds.
 func s3LoadVerify(script string) string {
 	const bin = "/kubebird-e2e/bin"
-	restic := bin + "/restic --password-file /etc/restic/password -o s3.bucket-lookup=path"
 	overrides, err := json.Marshal(map[string]any{
 		"spec": map[string]any{
 			"restartPolicy": "Never",
 			"initContainers": []map[string]any{{
-				"name":         "restic-install",
-				"image":        s3ResticImage,
-				"command":      []string{"sh", "-c", "cp \"$(command -v restic)\" " + bin + "/restic"},
+				"name":         "aws-install",
+				"image":        s3CLIImage,
+				"command":      []string{"sh", "-c", "cp -a \"$(dirname \"$(readlink -f \"$(command -v aws)\")\")/.\" " + bin + "/"},
 				"volumeMounts": []map[string]any{{"name": "bin", "mountPath": bin}},
 			}},
 			"containers": []map[string]any{{
 				"name":    "verify",
 				"image":   "firebirdsql/firebird:" + firebirdVersion,
-				"command": []string{"sh", "-c", "RESTIC=\"" + restic + "\"\n" + script},
-				"env": []map[string]any{
-					{"name": "RESTIC_REPOSITORY",
-						"value": fmt.Sprintf("s3:%s/%s/%s/%s", siloEndpoint, s3Bucket, namespace, s3LoadInstanceName)},
-					{"name": "AWS_ACCESS_KEY_ID", "valueFrom": map[string]any{
-						"secretKeyRef": map[string]any{"name": s3LoadCredentials, "key": "AWS_ACCESS_KEY_ID"}}},
-					{"name": "AWS_SECRET_ACCESS_KEY", "valueFrom": map[string]any{
-						"secretKeyRef": map[string]any{"name": s3LoadCredentials, "key": "AWS_SECRET_ACCESS_KEY"}}},
-				},
+				"command": []string{"sh", "-c", "set -e\nexport PATH=" + bin + ":/opt/firebird/bin:$PATH\n" + script},
+				"env":     s3CLIEnv(s3LoadInstanceName),
 				"volumeMounts": []map[string]any{
 					{"name": "bin", "mountPath": bin, "readOnly": true},
-					{"name": "password", "mountPath": "/etc/restic", "readOnly": true},
 				},
 			}},
 			"volumes": []map[string]any{
 				{"name": "bin", "emptyDir": map[string]any{}},
-				{"name": "password", "secret": map[string]any{"secretName": s3LoadInstanceName + "-restic"}},
 			},
 		},
 	})
@@ -136,7 +117,7 @@ func s3LoadVerify(script string) string {
 // would be). While a writer in the Firebird pod commits a row every half
 // second (exiting on its first failed commit), every Job must succeed
 // without stopping the writer or putting the database into physical
-// backup mode, every run must get its own run tag, and every snapshot must
+// backup mode, every run must get its own timestamp, and every backup must
 // restore to a consistent database: the marker row, all the padding, and
 // a gap-free prefix of the writer's rows (each gbak reads the database in
 // a single snapshot transaction).
@@ -176,9 +157,6 @@ spec:
       month: "2m"
       year: "2y"
 `, s3LoadInstanceName, namespace, firebirdVersion, s3LoadDatabaseName, siloEndpoint, s3Bucket, s3LoadCredentials)
-	backupPath := func(frequency string) string {
-		return "/var/lib/firebird/backup/" + frequency + "/" + strings.TrimSuffix(s3LoadDatabaseName, ".fdb") + ".fbk"
-	}
 
 	podExec := func(script string) (string, error) {
 		cmd := exec.Command("kubectl", "exec", s3LoadPodName, "-n", namespace, "-c", firebirdContainer,
@@ -230,7 +208,7 @@ spec:
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "pvc", s3LoadInstanceName+"-primary", "-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "secret", s3LoadSysdbaSecret, s3LoadInstanceName+"-restic",
+			cmd = exec.Command("kubectl", "delete", "secret", s3LoadSysdbaSecret,
 				s3LoadCredentials, "-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 		})
@@ -331,35 +309,24 @@ echo $! > %[1]s`, s3LoadWriterPIDFile, password, s3LoadDBConn))
 			Expect(output).To(ContainSubstring("STATE=0"))
 
 			// A frequency's real schedule can tick while this runs (the
-			// hourly one at every :00), adding its own snapshot, so only a
-			// lower bound is exact here.
-			By("streaming one snapshot per run, each with its own run tag")
-			output, err = s3ResticFor(s3LoadInstanceName, "snapshots", "--json")
-			Expect(err).NotTo(HaveOccurred())
-			var snapshots []s3LoadSnapshot
-			Expect(json.Unmarshal([]byte(output[strings.Index(output, "["):]), &snapshots)).To(Succeed())
+			// hourly one at every :00), adding its own backup, so only a
+			// lower bound is exact here. Every run names its backup after its
+			// own timestamp, so one object per run means none overwrote
+			// another's.
+			By("streaming one backup per run, each under its own timestamp, and leaving nothing partial")
+			pattern := regexp.MustCompile(`^[a-z]+/` + strings.TrimSuffix(s3LoadDatabaseName, ".fdb") + `-[0-9]{8}T[0-9]{6}Z\.fbk$`)
 			for _, freq := range concurrentBackupFrequencies {
 				want := 1
 				if freq == "hour" {
 					want += s3LoadExtraHourlyRuns
 				}
-				runs := map[string]bool{}
-				n := 0
-				for _, s := range snapshots {
-					if !slices.Contains(s.Tags, freq) {
-						continue
-					}
-					n++
-					Expect(s.Paths).To(Equal([]string{backupPath(freq)}), "%s snapshot %s", freq, s.ID)
-					Expect(s.Tags).To(ContainElement("firebird:"+firebirdVersion), "%s snapshot %s", freq, s.ID)
-					for _, tag := range s.Tags {
-						if strings.HasPrefix(tag, "run:") {
-							runs[tag] = true
-						}
-					}
+				objects, err := s3ObjectsFor(s3LoadInstanceName, freq)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(len(objects)).To(BeNumerically(">=", want), "%s backups: %v", freq, s3Keys(objects))
+				for _, o := range objects {
+					Expect(o.Key).To(MatchRegexp(pattern.String()), "%s backup", freq)
+					Expect(o.Version).To(Equal(firebirdVersion), "%s's Firebird version", o.Key)
 				}
-				Expect(n).To(BeNumerically(">=", want), "%s snapshots", freq)
-				Expect(runs).To(HaveLen(n), "every %s run has its own run tag", freq)
 			}
 
 			By("not reporting any reconcile error")
@@ -375,26 +342,27 @@ echo $! > %[1]s`, s3LoadWriterPIDFile, password, s3LoadDBConn))
 			_, err := podExec(fmt.Sprintf("kill $(cat %[1]s); rm -f %[1]s", s3LoadWriterPIDFile))
 			Expect(err).NotTo(HaveOccurred())
 
-			By("restoring every snapshot with gbak, straight from restic dump")
-			output, err := s3ResticFor(s3LoadInstanceName, "snapshots", "--json")
-			Expect(err).NotTo(HaveOccurred())
-			var snapshots []s3LoadSnapshot
-			Expect(json.Unmarshal([]byte(output[strings.Index(output, "["):]), &snapshots)).To(Succeed())
+			By("restoring every backup with gbak, straight from aws s3 cp")
+			var keys []string
+			for _, freq := range concurrentBackupFrequencies {
+				objects, err := s3ObjectsFor(s3LoadInstanceName, freq)
+				Expect(err).NotTo(HaveOccurred())
+				keys = append(keys, s3Keys(objects)...)
+			}
 			var script strings.Builder
-			script.WriteString("set -e\nexport PATH=/opt/firebird/bin:$PATH\n")
-			for _, s := range snapshots {
+			for _, key := range keys {
 				fmt.Fprintf(&script, `rm -f /tmp/r.fdb
-$RESTIC dump %[1]s %[2]q | gbak -create stdin /tmp/r.fdb
+aws s3 cp --only-show-errors %[2]q - | gbak -create stdin /tmp/r.fdb
 echo "SELECT 'CHECK %[1]s MARKER=' || (SELECT ID FROM MARKER) || ' BULK=' || (SELECT COUNT(*) FROM BULK) || ' WRITES=' || (SELECT COUNT(*) FROM WRITES) || ' MAXW=' || (SELECT COALESCE(MAX(ID), 0) FROM WRITES) FROM RDB\$DATABASE;" | isql -q -user SYSDBA /tmp/r.fdb
-`, s.ID, s.Paths[0])
+`, key, s3InstancePrefix(s3LoadInstanceName)+"/"+key)
 			}
 			checks := s3LoadCheckPattern.FindAllStringSubmatch(s3LoadVerify(script.String()), -1)
-			Expect(checks).To(HaveLen(len(snapshots)), "one check per snapshot")
+			Expect(checks).To(HaveLen(len(keys)), "one check per backup")
 			for _, c := range checks {
-				Expect(c[2]).To(Equal("42"), "snapshot %s's marker", c[1])
-				Expect(c[3]).To(Equal(strconv.Itoa(s3LoadBulkRows)), "snapshot %s's padding", c[1])
-				Expect(c[4]).NotTo(Equal("0"), "snapshot %s has none of the writer's rows", c[1])
-				Expect(c[4]).To(Equal(c[5]), "snapshot %s's writer rows aren't a gap-free prefix", c[1])
+				Expect(c[2]).To(Equal("42"), "backup %s's marker", c[1])
+				Expect(c[3]).To(Equal(strconv.Itoa(s3LoadBulkRows)), "backup %s's padding", c[1])
+				Expect(c[4]).NotTo(Equal("0"), "backup %s has none of the writer's rows", c[1])
+				Expect(c[4]).To(Equal(c[5]), "backup %s's writer rows aren't a gap-free prefix", c[1])
 			}
 		})
 	})

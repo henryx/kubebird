@@ -10,28 +10,32 @@
   `install.yaml` only grants in `kubebird-system`. The CRD is kept on `helm uninstall`, so
   uninstalling never deletes `Instance` resources or their data.
 - An `s3` backup destination, next to `local`, copying the local backup volume's backups to an
-  encrypted [restic](https://restic.net) repository in an S3-compatible bucket (AWS S3, MinIO, Silo,
-  Ceph, R2, ...). Scheduled backups upload a snapshot of their frequency's directory after every run
-  and forget snapshots older than the frequency's retention; the delete-time and major upgrade
-  backups upload `base/`, best effort. When an `Instance` starts with an empty backup volume, a new
-  `backup-restore` init container restores `base/` from the repository first, so a lost backup PVC
-  (or cluster) can be recovered from S3 alone. The repository password comes from a Secret
-  (`<name>-restic`, generated when not given) mounted into the restic containers and read with
-  `--password-file`; the S3 credentials from a Secret's `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
-  keys, or the pod's ambient credentials. `insecureSkipTLSVerify: true` skips verifying the
-  endpoint's TLS certificate (restic's `--insecure-tls`), e.g. for a self-signed one. Adding an `s3`
-  entry restarts the Firebird pod once.
+  S3-compatible bucket (AWS S3, MinIO, Silo, Ceph, R2, ...) as plain objects with the
+  [AWS CLI](https://aws.amazon.com/cli/) (`amazon/aws-cli:2.42.6` by default), under `prefix` (`<namespace>/<name>` by
+  default), with the same relative paths as on the backup volume (e.g.
+  `hour/<database>-<timestamp>.fbk`, `base/<database>.fbk`). Scheduled backups sync their
+  frequency's directory after every run and delete the frequency's objects older than its retention,
+  judged by the timestamp in their names, as locally; the delete-time and major upgrade backups sync
+  `base/`, and wait until the upload succeeds. When an `Instance` starts with an empty backup volume, a
+  new `backup-restore` init container downloads `base/` from the bucket first, so a lost backup PVC
+  (or cluster) can be recovered from S3 alone. The S3 credentials come from a Secret's
+  `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` keys, or the AWS CLI's default credential chain (IRSA,
+  EKS Pod Identity, instance profiles, ...). Objects aren't encrypted by Kubebird (use the bucket's
+  default encryption); each records the Firebird version its backup was taken with in its
+  `firebird-version` metadata.
+  `insecureSkipTLSVerify: true` skips verifying the endpoint's TLS certificate, e.g. for a self-signed
+  one. Adding an `s3` entry restarts the Firebird pod once.
 - An `s3` destination no longer needs a `local` one. On its own, no backup PVC is created: `gbak`
-  streams every backup straight into the restic repository, one snapshot per database file. The
-  delete-time and major upgrade backups are then the only copy, so they wait until the upload
-  succeeds instead of being best effort. A new or recreated `Instance` (or a major upgrade) restores
-  from the repository through a temporary `emptyDir`, deleted once every database is restored.
-  `mode.type: physical` still needs a `local` destination, since `nbackup` can't stream. The
-  snapshots of a run share a `run:<timestamp>-<random>` tag. Since the Firebird images ship no CA
-  certificates, the restic image's CA bundle is copied in along with restic's binary, so `https://`
-  endpoints (AWS S3 included) are verified as usual.
-- Every S3 snapshot is tagged with the Firebird version its backups were taken with, e.g.
-  `firebird:4.0.3`.
+  streams every backup straight into the bucket with `aws s3 cp -`, under a temporary `.partial` name until
+  the whole backup made it, gzip-compressed on the fly when `backup.compress` is true. Runs of the same
+  frequency starting in the same second each claim their own timestamp with a conditional
+  (`If-None-Match: *`) upload. The delete-time and major upgrade backups are then the only copy, so
+  they wait until the upload succeeds. A new or recreated `Instance` (or a major upgrade) restores from
+  the bucket through a temporary `emptyDir`, deleted once every database is restored.
+  `mode.type: physical` still needs a `local` destination, since `nbackup` can't stream. The AWS CLI's
+  self-contained distribution (about 280 MB) is copied into the Firebird image's container for this,
+  and brings its own CA bundle, so `https://` endpoints (AWS S3 included) are verified although the
+  Firebird images ship no CA certificates.
 - Regular Firebird users. `spec.authentication` now maps each user name to its credentials: `sysdba`
   configures SYSDBA as before, and any other key declares a regular user, whose password comes from
   `secretRef`, or from a generated `<name>-user-<user>` Secret (lowercased, underscores turned

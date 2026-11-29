@@ -203,18 +203,16 @@ spec:
           storage:
             class: ""
             size: 3Gi
-      - s3: # optional; back up to a restic repository in an S3-compatible bucket. with a local entry, copies its backups; without one, streams them
+      - s3: # optional; back up to an S3-compatible bucket as plain objects, with the AWS CLI. with a local entry, copies its backups; without one, streams them
           endpoint: "" # host[:port] or http(s):// URL; empty means AWS S3
-          bucket: kubebird-backups
-          prefix: "" # path of the repository in the bucket; defaults to "<namespace>/<name>"
+          bucket: kubebird-backups # created if missing
+          prefix: "" # path of the backups in the bucket; defaults to "<namespace>/<name>"
           region: "" # detected automatically when empty
-          forcePathStyle: false # true for MinIO, Silo and the like
+          forcePathStyle: false # true forces path-style URLs; when false, the AWS CLI uses them for a custom endpoint, not for AWS S3
           insecureSkipTLSVerify: false # skip TLS certificate verification (e.g. self-signed); use an http:// endpoint for plain HTTP
           credentials:
-            secretRef: "" # Secret with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY; empty means the pod's ambient credentials (e.g. IRSA)
-          repository:
-            secretRef: "" # Secret with the repository "password" key; if empty, "<name>-restic" is generated
-          image: "" # restic image; defaults to restic/restic:0.19.1
+            secretRef: "" # Secret with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY; empty means the pod's ambient credentials (IRSA, EKS Pod Identity, instance profile, ...)
+          image: "" # AWS CLI image; defaults to amazon/aws-cli:2.42.6
     retention: # time-based retention per frequency, as <n><unit> with unit h (hours), d (days), w (weeks), m (months), y (years). if omitted (or zero), that frequency is disabled. these backups are made with gbak, or nbackup when mode.type is physical
       hour: ""  # start every hour, e.g. "12h" deletes hourly backups older than 12 hours
       day: ""   # start at 00:00 of every day, e.g. "3d" deletes daily backups older than three days
@@ -227,7 +225,7 @@ With this CR, Kubebird can:
 - Deploy an instance of Firebird, in a StatefulSet mode using `image` and `version` specified, in whichever namespace the `Instance` itself is created in. The `firebird` container sets `allowPrivilegeEscalation: false` and a `RuntimeDefault` seccomp profile, satisfying the `baseline` Pod Security Standard; it does **not** run as non-root or drop capabilities, since the `firebirdsql/firebird` image's entrypoint needs root's full DAC override (e.g. to manage files owned by its own `firebird` user) whenever `FIREBIRD_ROOT_PASSWORD` is set, which Kubebird always does — so `Instance` pods can't satisfy the stricter `restricted` standard, and the namespace they run in must enforce `baseline` or looser.
 - Create a service for the instance. Default service type is `ClusterIP`, exposed on `service.port` (defaults to `3050`); the pod's container port is always `3050` regardless of this setting.
 - Define the PVC used for the instance's primary data (`storage.primary`), named `<instance-name>-primary`, with specified size and storage class. If storage class isn't specified, it uses the default storage class. Size must be a valid Kubernetes quantity (e.g. `3Gi`, `500Mi`); the CRD rejects anything else. This PVC isn't owned by the `Instance` (so it isn't garbage-collected alongside it), but Kubebird always deletes it itself when the `Instance` is deleted — see "Deleting an Instance" below.
-- Optionally define a `<instance-name>-backup` PVC, mounted into the pod at `/var/lib/firebird/backup`, sized via `backup.destinations[].local.storage` — created only when `backup.enabled` is `true` *and* `backup.destinations` has a `local` entry (an `s3` entry adds a copy of every backup in an S3 bucket, or, without a `local` entry, takes its place; see "Copying backups to S3" below). `backup.backupOnDelete` (defaults to `true`) controls whether deleting the `Instance` runs one last backup into it first; setting it to `false` skips that final backup, but never affects whether the PVC itself is created or retained. `backup.compress` (defaults to `false`) gzips every scheduled `backup.retention` backup right after it's taken; the delete-time `gbak` backups are never compressed, and neither are backups streamed to S3, which restic compresses itself. `backup.mode` picks how the scheduled backups are taken: `gbak` (`type: logical`, the default) or `nbackup` (`type: physical`), the latter optionally `incremental`. See "Backups" and "Restoring an Instance" below for what Kubebird does with it.
+- Optionally define a `<instance-name>-backup` PVC, mounted into the pod at `/var/lib/firebird/backup`, sized via `backup.destinations[].local.storage` — created only when `backup.enabled` is `true` *and* `backup.destinations` has a `local` entry (an `s3` entry adds a copy of every backup in an S3 bucket, or, without a `local` entry, takes its place; see "Copying backups to S3" below). `backup.backupOnDelete` (defaults to `true`) controls whether deleting the `Instance` runs one last backup into it first; setting it to `false` skips that final backup, but never affects whether the PVC itself is created or retained. `backup.compress` (defaults to `false`) gzips every scheduled `backup.retention` backup right after it's taken (or, when streamed to S3, on the fly); the delete-time `gbak` backups are never compressed. `backup.mode` picks how the scheduled backups are taken: `gbak` (`type: logical`, the default) or `nbackup` (`type: physical`), the latter optionally `incremental`. See "Backups" and "Restoring an Instance" below for what Kubebird does with it.
 - Declare a list of the databases managed by instance. Based by of the configuration, database can be instantiated in shadow mode; shadow files live on a second, separate PVC (`storage.shadow`, named `<instance-name>-shadow`), which is required if any database has `shadow: true`. Each database can also set `pageSize` (one of `4096`, `8192`, `16384`; defaults to `8192`), `charset` and `collation` (both default to `UTF8`).
 - Register a Firebird alias for each database in `/opt/firebird/databases.conf` using a ConfigMap called `<instance-name>-aliases`, so clients can connect using that alias instead of the in-pod filesystem path. Uses `alias` if set, otherwise falls back to the database's own `name` (e.g. `instance.fdb`). Since this file replaces the image's own `databases.conf` rather than merging with it, Kubebird also adds a `security.db` alias for the instance's security database (`RemoteAccess = false`, so it's only reachable through the embedded/local connection Kubebird itself uses), which the image's default file would otherwise have provided.
 - Keep the security database (`securityN.fdb`, `N` being the Firebird major version) on the primary PVC (`/var/lib/firebird/data`) instead of the image's own ephemeral install directory, so it survives a pod restart. A `security-database-init` init container seeds it there — on every fresh primary PVC, since Kubebird always deletes the previous one on `Instance` deletion — before the `firebird` container starts, either restoring it from a backup or seeding the image's own default (see "Restoring an Instance" below); the `security.db` alias above and a `FIREBIRD_CONF_SecurityDatabase` environment variable both point the engine at this same relocated path.
@@ -238,11 +236,11 @@ With this CR, Kubebird can:
 - Label the Firebird server pod, the `StatefulSet`, the `Service`, the aliases ConfigMap, the PVCs, the user secrets, the scheduled backup CronJobs and the delete-time backup Pod with `kubebird.github.io/firebird-version: <version>`, the version the running server itself reports (e.g. `3.0.14`), also recorded in `status.firebirdVersion`. It's detected once per server pod, through the Services API (`fbsvcmgr -info_server_version`), so an `Instance` with no databases gets it too, and detected again whenever the pod is recreated (e.g. after changing `spec.version`). The PVCs and the user secrets (including ones you supply via `secretRef`) are created before the server runs and survive deleting the `Instance`, so Kubebird patches just this label onto them once the version is known and keeps it up to date: after recreating an `Instance` with a new `spec.version`, the retained backup PVC and secrets keep the old version's label until the new server's version is detected, then switch to it. That's the only change Kubebird ever makes to an existing PVC or secret.
 - Report the most recent error, if any, in `status.error` — surfaced without needing to check the operator's own logs, via the `MESSAGE` column below. It's cleared automatically once the `Instance` reconciles successfully again.
 - Warn, in `status.warning`, when a database that's provisioned or restored (i.e. `spec.databases` has a pending entry) leaves behind an orphaned backup: a `.fbk` file in the backup volume's `base/` subdirectory whose database is no longer in `spec.databases` — typically because the `Instance` was recreated with a different database list, or a database was dropped after its backup was taken. The security database's own backup (`securityN.fbk`) is never reported this way, even though it sits in that same directory. Cleared automatically once no orphaned backup remains.
-- Optionally back up to an S3-compatible bucket (AWS S3, MinIO, Silo, Ceph, R2, ...) as an encrypted,
-  deduplicated [restic](https://restic.net) repository: either copying every backup from the local
-  backup volume, keeping the same retention as locally, or, without a local backup volume, streaming
-  every backup straight into it. Either way, an `Instance` can be restored from the repository alone,
-  e.g. in a new cluster. See "Copying backups to S3" below.
+- Optionally back up to an S3-compatible bucket (AWS S3, MinIO, Silo, Ceph, R2, ...) as plain
+  objects, with the [AWS CLI](https://aws.amazon.com/cli/): either copying every backup from
+  the local backup volume, keeping the same retention as locally, or, without a local backup volume,
+  streaming every backup straight into it. Either way, an `Instance` can be restored from the bucket
+  alone, e.g. in a new cluster. See "Copying backups to S3" below.
 - Surface `kubectl get instances` columns beyond the default `NAME`/`AGE`: `VERSION` (the Firebird version deployed, from `spec.version`), `STATUS` (`Provisioning`, `Ready`, or `Deleting`), `DATABASES` (the number of databases currently provisioned, i.e. `len(status.databases)`), and `MESSAGE` (the reconcile error if the last reconcile failed; otherwise `status.warning` if one is set; otherwise, while `Provisioning`/`Ready`, why it's currently in that phase; while `Deleting`, the specific operation deletion is currently performing, e.g. "Backing up databases into the backup volume" — see "Deleting an Instance" below).
 
 ### Object creation flow
@@ -329,7 +327,7 @@ does depends on how the version changes, compared with the version the `Stateful
   `status.upgrade` records `fromVersion`, `toVersion` and the current `stage`:
   1. `BackingUp`: the pod is stopped and every database, plus the security database, is backed up
      with `gbak` by the old version's own image (the new version's engine can't open the old on-disk
-     structure) into the backup volume's `base/` directory (or streamed into the S3 repository, with
+     structure) into the backup volume's `base/` directory (or streamed into the S3 bucket, with
      `s3` only), exactly as on deletion, whatever `backup.backupOnDelete` says.
   2. `Releasing`: the primary and shadow PVCs are deleted.
   3. `Restoring`: the new version starts on fresh PVCs, restoring the security database and then
@@ -386,7 +384,7 @@ that performs the deletion-time backup below; if unset, it defaults to the same 
 
 **On deletion**, whenever a local backup volume exists *and* `backup.backupOnDelete` is `true` (the
 default), Kubebird backs up every database (with an `s3` entry and no `local` one, the same backups
-are streamed into the S3 repository instead; see "S3 without a local destination" below) before releasing the primary/shadow storage (see
+are streamed into the S3 bucket instead; see "S3 without a local destination" below) before releasing the primary/shadow storage (see
 "Deleting an Instance" above): it first stops the pod (scaling the StatefulSet to 0 replicas), since
 `gbak` can't back up a database — the security database included — while a live server still has it
 open, then runs the short-lived helper Pod, mounting the same PVCs, which runs `gbak -backup -verify`
@@ -519,44 +517,50 @@ of old record versions until it finishes.
 
 ### Copying backups to S3 (`destinations[].s3`)
 
-An `s3` entry in `backup.destinations` backs up to a [restic](https://restic.net) repository in an
-S3-compatible bucket, so the backups survive losing the backup volume, its node or the whole cluster.
-Next to a `local` entry, the local volume stays where every backup is taken, and the `s3` entry
-copies them; on its own, every backup is streamed into the repository instead, with no backup volume
-at all (see "S3 without a local destination" below). Only one `s3` entry is allowed. restic
-encrypts the repository with the password in the `password` key of the `repository.secretRef` Secret, which must already exist when set; when empty, Kubebird creates a
-`<name>-restic` Secret with a random password. That Secret is mounted into every restic container
-and read with `--password-file`, and, like the users' Secrets, it's never deleted with the
-`Instance`. **Keep a copy of it outside the cluster**: without it, the repository can't be read.
+An `s3` entry in `backup.destinations` backs up to an S3-compatible bucket, so the backups survive
+losing the backup volume, its node or the whole cluster. Next to a `local` entry, the local volume
+stays where every backup is taken, and the `s3` entry copies them; on its own, every backup is
+streamed into the bucket instead, with no backup volume at all (see "S3 without a local destination"
+below). Only one `s3` entry is allowed. Backups are uploaded by the [AWS CLI](https://aws.amazon.com/cli/)
+(v2; `image`, `amazon/aws-cli:2.42.6` by default), as plain objects under
+`prefix` (`<namespace>/<name>` by default) in `bucket`, which is created on first use when it doesn't
+exist. Each object has the path, relative to `prefix`, its file has (or would have) relative to the
+backup volume: `hour/<database>-<timestamp>.fbk[.gz]`, `base/<database>.fbk`, `base/securityN.fbk`,
+and so on, so an object can be downloaded and restored with `aws s3` or any other S3 client. Kubebird doesn't encrypt the objects: if they must be encrypted at rest, turn on the bucket's
+own default encryption. Every object records the Firebird version its backup was taken with in its
+`firebird-version` metadata (`x-amz-meta-firebird-version`, e.g. `4.0.3`): the version the running
+server reports (`status.firebirdVersion`), or `spec.version` until it's detected, and, for a major
+upgrade's backup, the version upgraded from.
+
 The S3 credentials come from the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` keys of the
-`credentials.secretRef` Secret, or, when it's empty, from the pod's ambient credentials (IAM roles
-for service accounts, an EC2 instance profile, ...). The repository lives under `prefix`
-(`<namespace>/<name>` by default) in `bucket`; restic creates both on first use. The Firebird pods
-and the backup Jobs need network access to the endpoint, so allow that egress if a NetworkPolicy
-restricts it. Every snapshot is also tagged with the Firebird version its backups were taken with,
-e.g. `firebird:4.0.3`: the version the running server reports (`status.firebirdVersion`), or
-`spec.version` until it's detected, and, for a major upgrade's backup, the version upgraded from.
+`credentials.secretRef` Secret, which must already exist, exposed to the AWS CLI as environment
+variables of the same names. When `credentials.secretRef` is empty, the AWS CLI's default credential
+chain is used: IAM roles for service accounts (IRSA), EKS Pod Identity, an EC2 instance profile, and
+so on. `region` (`us-east-1` when empty) is the region requests are signed for, and the one a missing
+bucket is created in. The Firebird pods and the backup Jobs need network access to the
+endpoint, so allow that egress if a NetworkPolicy restricts it.
 
 - **Scheduled backups.** Each `backup.retention` Job takes its backup first, as before, in an init
-  container, then an `upload` container (running `image`, `restic/restic:0.19.1` by default) takes a
-  restic snapshot of that frequency's directory, tagged with the frequency, and forgets the
-  frequency's snapshots older than its retention. Since the latest snapshot always mirrors the local
-  directory, a backup pruned locally stays in S3 until the last snapshot holding it is forgotten, up
-  to twice the retention; in exchange, a lost or emptied backup volume doesn't take the S3 copies with
-  it. A failed upload fails the Job like a failed backup.
-- **Delete-time and upgrade backups.** The `gbak` backup Pod's `upload` container takes a snapshot of
-  `base/`, tagged `base`, which is never forgotten. A failed upload fails the Pod, which Kubebird
-  recreates, running the `gbak` backup and the upload again, so the deletion (or the major upgrade)
-  waits until the upload succeeds, even though the backup is already safe on the backup volume. If
-  the bucket is unreachable for good, set `backup.backupOnDelete: false` to delete the `Instance`
-  without that last backup, or remove the `s3` entry (the only way past a stuck major upgrade, whose
-  backup doesn't depend on `backupOnDelete`).
-- **Restoring from S3.** The Firebird pod gets a `backup-restore` init container, which restores the
-  repository's backups into an empty `base/` directory, e.g. after the backup PVC was lost; see
+  container, then an `upload` container syncs that frequency's directory into the bucket
+  (uploading only new or changed files, and leaving out the files of another run of the same
+  frequency still in progress), and deletes the frequency's objects whose name's timestamp is older
+  than its retention, the same way local backups are pruned. Objects not named like backups are never
+  deleted. Syncing never deletes anything else, so a lost or emptied backup volume doesn't take
+  the S3 copies with it. A failed upload fails the Job like a failed backup.
+- **Delete-time and upgrade backups.** The `gbak` backup Pod's `upload` container syncs `base/`
+  into the bucket, replacing the objects whose backup changed and leaving the others (e.g. an older
+  Firebird version's `securityN.fbk`) alone. A failed upload fails the Pod, which Kubebird recreates,
+  running the `gbak` backup and the upload again, so the deletion (or the major upgrade) waits until
+  the upload succeeds, even though the backup is already safe on the backup volume. If the bucket is
+  unreachable for good, set `backup.backupOnDelete: false` to delete the `Instance` without that last
+  backup, or remove the `s3` entry (the only way past a stuck major upgrade, whose backup doesn't
+  depend on `backupOnDelete`).
+- **Restoring from S3.** The Firebird pod gets a `backup-restore` init container, which downloads the
+  bucket's `base/` objects into an empty `base/` directory, e.g. after the backup PVC was lost; see
   "Restoring an Instance" below. Scheduled backups aren't restored automatically.
-- **The security database** is only in the repository as of the last deletion or major upgrade,
-  since it can only be backed up while the server is stopped; see "Restoring an Instance" below for
-  what that means for its users.
+- **The security database** is only in the bucket as of the last deletion or major upgrade, since it
+  can only be backed up while the server is stopped; see "Restoring an Instance" below for what that
+  means for its users.
 
 Adding an `s3` entry to an existing `Instance` changes the Firebird pod's template, so its pod restarts
 once.
@@ -564,29 +568,30 @@ once.
 #### S3 without a local destination
 
 With an `s3` entry and no `local` one, Kubebird creates no backup PVC: `gbak` writes each backup to
-its standard output, and restic stores it as a snapshot of a single file, under the path it would
-have had on the backup volume (e.g. `/var/lib/firebird/backup/hour/<database>.fbk`). The Jobs and Pods
-taking backups run the Firebird image (or `backup.image`), with restic's binary copied in by a
-`restic-install` init container from the restic `image`, along with its CA bundle
-(`/etc/ssl/certs/ca-certificates.crt`, which `SSL_CERT_FILE` points restic at), since the Firebird
-images ship no CA certificates of their own; a custom `image` without that file only works with
-`http://` endpoints or `insecureSkipTLSVerify`. If `gbak` fails, restic saves no snapshot.
-Since each snapshot holds a single database, every snapshot of a run also carries the same
-`run:<timestamp>-<random>` tag: the run's UTC start time and 6 random hex digits, so two runs
-starting in the same second (e.g. a Job created by hand next to a scheduled one) never share it
-(e.g. `run:20261128T000000Z-a1b2c3`). `restic snapshots --tag run:20261128T000000Z-a1b2c3` lists, and
-restores, a run's databases together.
+its standard output, and `aws s3 cp -` uploads it as the object it would have been copied to from
+the backup volume (e.g. `hour/<database>-<timestamp>.fbk`). The Jobs and Pods taking backups run the
+Firebird image (or `backup.image`), with the AWS CLI copied in by an `aws-install` init container from
+the AWS CLI `image`: its whole self-contained distribution (about 280 MB, in an `emptyDir`), which
+also brings its own CA bundle, so `https://` endpoints are verified although the Firebird images ship
+no CA certificates of their own. Every backup is
+uploaded as `<object>.partial` first, and only renamed to its final name once `gbak` succeeded and
+the whole stream made it, so a failed or truncated backup never looks like a good one (a leftover
+`.partial` object is never restored, and expires like a backup).
 
 - **Scheduled backups.** Each `backup.retention` Job streams every database's backup from the live
-  server, one snapshot per database, tagged with the frequency, then forgets that frequency's
-  snapshots older than its retention, every database's separately. The Jobs mount no volume, so they
-  can run on any node. `backup.compress` has no effect: restic compresses the repository itself.
-  `backup.mode.type: physical` isn't supported here (`nbackup` can't stream its backups), so the CRD
-  requires a `local` entry for it.
+  server, one object per database, named after the run's UTC start time, then deletes that
+  frequency's expired objects, as next to a `local` entry. Two runs of the same frequency starting in
+  the same second (e.g. a Job created by hand next to a scheduled one) never share a timestamp: each
+  run claims its own first, with an empty `.claim-<timestamp>` object uploaded with
+  `If-None-Match: *`, which the server only accepts once (on a server that ignores that header, the
+  later run's backups replace the earlier one's). `backup.compress` gzips the stream on the fly,
+  making `.fbk.gz` objects. The Jobs mount no volume, so they can run on any node. Streaming uploads
+  128 MB parts, up to two at once, buffered in memory, which caps a backup at 1.25 TiB. `backup.mode.type: physical` isn't
+  supported here (`nbackup` can't stream its backups), so the CRD requires a `local` entry for it.
 - **Delete-time and upgrade backups.** The backup Pod streams every database and the security
-  database into `base` snapshots. The primary volume is deleted right after, so these snapshots are
-  the only copy, and the deletion (or the major upgrade) waits, retrying, until the upload succeeds,
-  as next to a `local` entry. If the bucket is unreachable for good, set
+  database into `base/` objects, replacing the previous ones. The primary volume is deleted right
+  after, so these objects are the only copy, and the deletion (or the major upgrade) waits, retrying,
+  until the upload succeeds, as next to a `local` entry. If the bucket is unreachable for good, set
   `backup.backupOnDelete: false` to delete the `Instance` without that last backup.
 - **Restoring from S3.** Whenever the Firebird pod starts on a fresh primary volume, the backups are
   restored through a temporary `emptyDir`, deleted once every database is restored; a database added
@@ -620,19 +625,20 @@ restored automatically (see "Restoring a scheduled backup by hand" below).
 The Firebird pod goes through three steps before it's `Ready`:
 
 1. **The `backup-restore` init container**, only with an `s3` destination, decides whether to fetch the
-   backups from the repository:
+   backups from the bucket:
 
    | Destinations | Doesn't fetch when | Because |
    |---|---|---|
-   | `local` and `s3` | the backup PVC's `base/` directory holds anything | the local backups are at least as recent as the repository's |
+   | `local` and `s3` | the backup PVC's `base/` directory holds anything | the local backups are at least as recent as the bucket's |
    | `s3` only | the primary PVC holds `/var/lib/firebird/data/.kubebird-s3-restored` | that primary volume was already restored |
 
-   Otherwise it lists the repository's `base` snapshots. If there are none (a new repository), it
-   logs `The S3 repository holds no backup to restore` and carries on. If there are some, it writes
-   the latest one of every file into `base/` (the backup PVC, or a temporary `emptyDir` with `s3`
-   only), the newer one winning when two hold the same file. If the repository can't be read
-   (unreachable endpoint, wrong credentials), the init container fails and the pod doesn't start: it
-   never assumes there's nothing to restore.
+   Otherwise it lists the bucket's `base/` objects under `prefix`. If there are none (a new
+   `Instance`), it logs `S3 holds no backup to restore` and carries on. If there are some, it
+   downloads them (all but leftover `.partial` ones) into a temporary directory, then moves that into
+   place as `base/` (the backup PVC, or a temporary `emptyDir` with `s3` only), so a failed download
+   never leaves a half-filled `base/` behind. If the bucket can't be read (unreachable endpoint, wrong
+   credentials), the init container fails and the pod doesn't start: it never assumes there's nothing
+   to restore.
 2. **The `security-database-init` init container** leaves a security database already on the primary
    PVC alone. Otherwise, with a backup destination, it restores the most recent `base/security<M>.fbk`
    of a Firebird major version `M` no newer than `spec.version`; from a Firebird 3 backup into a newer
@@ -647,11 +653,11 @@ The Firebird pod goes through three steps before it's `Ready`:
    is restored from it with `gbak -create` (as its `owner`, recreating its shadow file for a
    `shadow: true` database), and any other one is created empty. With `s3` only, once every database
    is done, the restored copies in `base/` are deleted (they'd only take up the node's disk) and the
-   marker above is written, so a later restart of the pod doesn't need the repository. A pod restarted
+   marker above is written, so a later restart of the pod doesn't need the bucket. A pod restarted
    before that restores again, so a database whose restore failed is restored on the next try rather
    than created empty. A database added to `spec.databases` after that, with `s3` only, makes Kubebird
    remove the marker and restart the pod, so step 1 fetches the backups again and it's restored if the
-   repository has a backup of it, as with a `local` destination. A failed restore is reported in
+   bucket has a backup of it, as with a `local` destination. A failed restore is reported in
    `status.error` and retried.
 
 Users and passwords follow the security database: users created directly in it come back with it,
@@ -672,21 +678,18 @@ by its `owner`, whoever owned it when it was backed up.
 | Recreated with a newer `spec.version` | Restored as usual: `gbak` restores backups of older versions, and the security database comes from the older version's backup (migrated from Firebird 3). This doubles as a major upgrade, though changing `spec.version` in place does the same without deleting the `Instance`. |
 | Recreated with an older major version | Not supported: a backup written by a newer major version can't be read by an older one. |
 | In-place major upgrade | The `Restoring` stage restores from the backups the `BackingUp` stage just took, the same way (see "Upgrading an Instance" above). |
-| Database added to a running `Instance` | Restored if there's a `base/<database>.fbk` backup of it, created empty otherwise. With `s3` only, `base/` is gone once the first restore is done, so Kubebird restarts the pod to fetch the repository's backups again first (even when it has none of that database); with a `local` destination, the pod keeps running. |
-| Backup PVC lost, with `local` and `s3` | The recreated `Instance` starts with an empty `base/`, so `backup-restore` fills it from the repository first. |
-| `s3` only | Every new or recreated `Instance` (and every major upgrade) checks the repository, since its primary PVC is always fresh. |
-| Another namespace or cluster | Only from S3: create the `Instance` there with the same repository password (`repository.secretRef`) and `prefix` pointing at the original repository. |
+| Database added to a running `Instance` | Restored if there's a `base/<database>.fbk` backup of it, created empty otherwise. With `s3` only, `base/` is gone once the first restore is done, so Kubebird restarts the pod to fetch the bucket's backups again first (even when it has none of that database); with a `local` destination, the pod keeps running. |
+| Backup PVC lost, with `local` and `s3` | The recreated `Instance` starts with an empty `base/`, so `backup-restore` fills it from the bucket first. |
+| `s3` only | Every new or recreated `Instance` (and every major upgrade) checks the bucket, since its primary PVC is always fresh. |
+| Another namespace or cluster | Only from S3: create the `Instance` there with `prefix` pointing at the original `Instance`'s (`<namespace>/<name>` by default). |
 | Pod restart | Nothing is restored (see above). |
 
 Since it's the backups that exist, not whether an `Instance` is meant to be new, that decide:
 
 - **To start fresh under a name already used**, delete the retained backup PVC (`<name>-backup`) and,
-  with `s3`, point `prefix` (or `bucket`) somewhere else or empty the repository first. The S3
-  repository defaults to `<namespace>/<name>` in `bucket`, so it's shared by every `Instance` ever
+  with `s3`, point `prefix` (or `bucket`) somewhere else or delete the `base/` objects under it first.
+  The S3 prefix defaults to `<namespace>/<name>` in `bucket`, so it's shared by every `Instance` ever
   created under that name and namespace.
-- **Keep the restic password.** The `<name>-restic` Secret survives deleting the `Instance`, so a
-  recreated one reads the same repository. If it's deleted, a new `Instance` generates a new password
-  and can't read the existing repository: keep the Secret, and a copy of it outside the cluster.
 - **The security database** can only be backed up while the server is stopped, i.e. at deletion or
   during a major upgrade, never by scheduled backups. Users created directly in it since the last of
   those are lost by a restore; users declared in `authentication` are put back from their Secrets
@@ -701,14 +704,11 @@ Scheduled backups are kept for you to restore by hand, into a new database or ov
 - a physical one, `<frequency>/<database>-<timestamp>.nbk[.gz]`, with `nbackup -R`, or, for
   `incremental` pools, the pool's level 0 plus a run's level 1 (see "Physical scheduled backups"
   above);
-- from S3, with `restic restore` or `restic dump` of a snapshot tagged with the frequency, using the
-  repository password from the `<name>-restic` Secret. With a `local` destination too, a snapshot
-  holds the frequency's whole directory; with `s3` only, every snapshot holds a single database's
-  backup, `/var/lib/firebird/backup/<frequency>/<database>.fbk`, e.g.
-  `restic dump latest --tag hour --path /var/lib/firebird/backup/hour/instance.fbk /var/lib/firebird/backup/hour/instance.fbk > instance.fbk`
-  (`--path` picks that database's own latest snapshot), and the `run:<timestamp>-<random>` tag finds every
-  database of the same run. The `firebird:<version>` tag tells which Firebird version a backup needs
-  to be restored with (that version or a newer one).
+- from S3, by downloading the object, `<prefix>/<frequency>/<database>-<timestamp>.fbk[.gz]` (or
+  `.nbk[.gz]`, or a pool's objects), with any S3 client, e.g.
+  `aws s3 cp s3://<bucket>/<namespace>/<name>/hour/instance-20261128T000000Z.fbk - | gbak -create stdin instance.fdb`.
+  A run's databases share its timestamp. The object's `firebird-version` metadata (`aws s3api head-object`) tells
+  which Firebird version a backup needs to be restored with (that version or a newer one).
 
 ## License
 

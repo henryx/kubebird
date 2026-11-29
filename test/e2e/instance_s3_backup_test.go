@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,62 +41,69 @@ const (
 	s3UserKey          = "s3User"
 	s3UserSecret       = s3InstanceName + "-user-s3user"
 	s3SysdbaSecret     = s3InstanceName + "-user-sysdba"
-	s3ResticSecret     = s3InstanceName + "-restic"
 	s3CredentialSecret = s3InstanceName + "-s3-credentials"
 	s3PrimaryPVC       = s3InstanceName + "-primary"
 	s3BackupPVC        = s3InstanceName + "-backup"
 	s3CronJob          = s3InstanceName + "-backup-hour"
 	s3Bucket           = "kubebird-e2e"
-	s3ResticPod        = s3InstanceName + "-restic-check"
+	s3CLIPod           = "e2e-s3-aws-check"
 
-	// s3ResticImage must match the operator's default restic image
-	// (defaultResticImage in internal/controller).
-	s3ResticImage = "restic/restic:0.19.1"
+	// s3CLIImage must match the operator's default AWS CLI image
+	// (defaultAWSCLIImage in internal/controller).
+	s3CLIImage = "amazon/aws-cli:2.42.6"
+
+	// s3VersionMetadata is the object metadata recording the Firebird
+	// version of a backup (firebirdVersionMetadata in internal/controller),
+	// as the AWS CLI reports it.
+	s3VersionMetadata = "firebird-version"
 )
 
-// s3Restic runs restic with args against the e2e-s3-backup Instance's
-// repository (see s3ResticFor).
-func s3Restic(args ...string) (string, error) {
-	return s3ResticFor(s3InstanceName, args...)
+// s3InstancePrefix returns the S3 URI of instance's backups in Silo.
+func s3InstancePrefix(instance string) string {
+	return fmt.Sprintf("s3://%s/%s/%s", s3Bucket, namespace, instance)
 }
 
-// s3ResticFor runs restic with args against instance's repository, from a
-// throwaway Pod mounting the Instance's repository password Secret and its
-// "<instance>-s3-credentials" Secret the same way Kubebird's own restic
-// containers do, and returns its output once it exits.
-func s3ResticFor(instance string, args ...string) (string, error) {
+// s3CLIEnv returns the environment pointing the AWS CLI at Silo with
+// instance's "<instance>-s3-credentials" Secret, the same way Kubebird's
+// own AWS CLI containers get it.
+func s3CLIEnv(instance string) []map[string]any {
 	credentials := instance + "-s3-credentials"
+	return []map[string]any{
+		{"name": "AWS_ENDPOINT_URL", "value": siloEndpoint},
+		{"name": "AWS_DEFAULT_REGION", "value": "us-east-1"},
+		{"name": "AWS_PAGER", "value": ""},
+		{"name": "AWS_ACCESS_KEY_ID", "valueFrom": map[string]any{
+			"secretKeyRef": map[string]any{"name": credentials, "key": "AWS_ACCESS_KEY_ID"}}},
+		{"name": "AWS_SECRET_ACCESS_KEY", "valueFrom": map[string]any{
+			"secretKeyRef": map[string]any{"name": credentials, "key": "AWS_SECRET_ACCESS_KEY"}}},
+	}
+}
+
+// s3CLI runs script in a throwaway Pod of the AWS CLI image pointed at
+// Silo with instance's S3 credentials (see s3CLIEnv), and returns its
+// output once it exits.
+func s3CLI(instance, script string) (string, error) {
 	overrides, err := json.Marshal(map[string]any{
 		"spec": map[string]any{
 			"restartPolicy": "Never",
 			"containers": []map[string]any{{
-				"name":  "restic",
-				"image": s3ResticImage,
-				"args": append([]string{"--password-file", "/etc/restic/password", "-o", "s3.bucket-lookup=path"},
-					args...),
-				"env": []map[string]any{
-					{"name": "RESTIC_REPOSITORY",
-						"value": fmt.Sprintf("s3:%s/%s/%s/%s", siloEndpoint, s3Bucket, namespace, instance)},
-					{"name": "AWS_ACCESS_KEY_ID", "valueFrom": map[string]any{
-						"secretKeyRef": map[string]any{"name": credentials, "key": "AWS_ACCESS_KEY_ID"}}},
-					{"name": "AWS_SECRET_ACCESS_KEY", "valueFrom": map[string]any{
-						"secretKeyRef": map[string]any{"name": credentials, "key": "AWS_SECRET_ACCESS_KEY"}}},
-				},
-				"volumeMounts": []map[string]any{{"name": "password", "mountPath": "/etc/restic", "readOnly": true}},
+				"name":    "aws",
+				"image":   s3CLIImage,
+				"command": []string{"sh", "-c", "set -e\n" + script},
+				"env":     s3CLIEnv(instance),
 			}},
-			"volumes": []map[string]any{{"name": "password", "secret": map[string]any{"secretName": instance + "-restic"}}},
 		},
 	})
 	if err != nil {
 		return "", err
 	}
-	cmd := exec.Command("kubectl", "run", s3ResticPod, "--restart=Never", "-n", namespace,
-		"--image="+s3ResticImage, "--overrides", string(overrides))
+	cmd := exec.Command("kubectl", "run", s3CLIPod, "--restart=Never", "-n", namespace,
+		"--image="+s3CLIImage, "--overrides", string(overrides))
 	if _, err := utils.Run(cmd); err != nil {
 		return "", err
 	}
 	defer func() {
-		cmd := exec.Command("kubectl", "delete", "pod", s3ResticPod, "-n", namespace, "--ignore-not-found")
+		cmd := exec.Command("kubectl", "delete", "pod", s3CLIPod, "-n", namespace, "--ignore-not-found")
 		_, _ = utils.Run(cmd)
 	}()
 
@@ -103,58 +111,86 @@ func s3ResticFor(instance string, args ...string) (string, error) {
 	deadline := time.Now().Add(3 * time.Minute)
 	for phase != "Succeeded" && phase != "Failed" {
 		if time.Now().After(deadline) {
-			return "", fmt.Errorf("restic %v didn't finish in time (phase %q)", args, phase)
+			return "", fmt.Errorf("AWS CLI script didn't finish in time (phase %q)", phase)
 		}
 		time.Sleep(2 * time.Second)
-		cmd := exec.Command("kubectl", "get", "pod", s3ResticPod, "-n", namespace, "-o", "jsonpath={.status.phase}")
+		cmd := exec.Command("kubectl", "get", "pod", s3CLIPod, "-n", namespace, "-o", "jsonpath={.status.phase}")
 		if phase, err = utils.Run(cmd); err != nil {
 			return "", err
 		}
 	}
-	cmd = exec.Command("kubectl", "logs", s3ResticPod, "-n", namespace)
+	cmd = exec.Command("kubectl", "logs", s3CLIPod, "-n", namespace)
 	output, err := utils.Run(cmd)
 	if err != nil {
 		return "", err
 	}
 	if phase == "Failed" {
-		return output, fmt.Errorf("restic %v failed: %s", args, output)
+		return output, fmt.Errorf("AWS CLI script failed: %s", output)
 	}
 	return output, nil
 }
 
-// s3Snapshots returns the time of every snapshot tagged tag in the
-// e2e-s3-backup Instance's repository.
-func s3Snapshots(tag string) ([]string, error) {
-	snapshots, err := s3SnapshotsFor(s3InstanceName, tag)
+// s3Object is an object under an Instance's prefix.
+type s3Object struct {
+	// Key is the object's key relative to the Instance's prefix, e.g.
+	// "hour/s3-20261128T000000Z.fbk".
+	Key     string
+	Size    int64
+	Version string
+}
+
+// s3ObjectsFor lists every object under instance's prefix in dir (e.g.
+// "hour" or "base"), with its size and Firebird version metadata, sorted by
+// key.
+func s3ObjectsFor(instance, dir string) ([]s3Object, error) {
+	keyPrefix := fmt.Sprintf("%s/%s/%s/", namespace, instance, dir)
+	output, err := s3CLI(instance, fmt.Sprintf(`LIST=$(aws s3api list-objects-v2 --bucket %[1]q --prefix %[2]q --query 'Contents[].Key' --output text)
+for KEY in $LIST; do
+	[ "$KEY" != None ] || continue
+	printf 'OBJECT %%s ' "$KEY"
+	aws s3api head-object --bucket %[1]q --key "$KEY" --output json | tr -d '\n'
+	echo
+done
+`, s3Bucket, keyPrefix))
 	if err != nil {
 		return nil, err
 	}
-	times := make([]string, len(snapshots))
-	for i, s := range snapshots {
-		times[i] = s.Time
+	var objects []s3Object
+	for _, line := range strings.Split(output, "\n") {
+		if !strings.HasPrefix(line, "OBJECT ") {
+			continue
+		}
+		key, head, _ := strings.Cut(strings.TrimPrefix(line, "OBJECT "), " ")
+		var parsed struct {
+			ContentLength int64             `json:"ContentLength"`
+			Metadata      map[string]string `json:"Metadata"`
+		}
+		if err := json.Unmarshal([]byte(head), &parsed); err != nil {
+			return nil, fmt.Errorf("unexpected head-object output %q: %w", head, err)
+		}
+		objects = append(objects, s3Object{
+			Key:     dir + "/" + strings.TrimPrefix(key, keyPrefix),
+			Size:    parsed.ContentLength,
+			Version: parsed.Metadata[s3VersionMetadata],
+		})
 	}
-	return times, nil
+	slices.SortFunc(objects, func(a, b s3Object) int { return strings.Compare(a.Key, b.Key) })
+	return objects, nil
 }
 
-// s3Snapshot is a snapshot, as "restic snapshots --json" lists it.
-type s3Snapshot struct {
-	Time  string   `json:"time"`
-	Paths []string `json:"paths"`
-	Tags  []string `json:"tags"`
+// s3Keys returns the keys of objects.
+func s3Keys(objects []s3Object) []string {
+	keys := make([]string, len(objects))
+	for i, o := range objects {
+		keys[i] = o.Key
+	}
+	return keys
 }
 
-// s3SnapshotsFor returns every snapshot tagged tag in instance's
-// repository.
-func s3SnapshotsFor(instance, tag string) ([]s3Snapshot, error) {
-	output, err := s3ResticFor(instance, "snapshots", "--tag", tag, "--json")
-	if err != nil {
-		return nil, err
-	}
-	var snapshots []s3Snapshot
-	if err := json.Unmarshal([]byte(output[strings.Index(output, "["):]), &snapshots); err != nil {
-		return nil, fmt.Errorf("unexpected restic snapshots output %q: %w", output, err)
-	}
-	return snapshots, nil
+// s3PlantFor uploads a small object at key under instance's prefix.
+func s3PlantFor(instance, key string) error {
+	_, err := s3CLI(instance, fmt.Sprintf("echo old | aws s3 cp --only-show-errors - %q\n", s3InstancePrefix(instance)+"/"+key))
+	return err
 }
 
 // applyS3Manifest applies the Instance manifest.
@@ -214,10 +250,9 @@ func waitForS3InstanceDatabases(instance, databases string) {
 // instanceS3BackupSpecs exercises the s3 backup destination against Silo,
 // the S3-compatible object store the suite deploys into the Kind cluster
 // (see setupSilo): a scheduled backup Job uploads its backup into the
-// restic repository and forgets an expired snapshot, deleting the Instance
-// uploads the delete-time backup, and, after the backup PVC is deleted too,
-// a recreated Instance restores its database and users from the repository
-// alone.
+// bucket and prunes an expired one, deleting the Instance uploads the
+// delete-time backup, and, after the backup PVC is deleted too, a recreated
+// Instance restores its database and users from the bucket alone.
 //
 // It must be called from inside the "Manager" Ordered Describe in
 // e2e_test.go, before that Describe's AfterAll tears down the manager.
@@ -273,24 +308,18 @@ spec:
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "pvc", s3PrimaryPVC, s3BackupPVC, "-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "secret", s3SysdbaSecret, s3UserSecret, s3ResticSecret,
+			cmd = exec.Command("kubectl", "delete", "secret", s3SysdbaSecret, s3UserSecret,
 				s3CredentialSecret, "-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 		})
 
-		It("should upload a scheduled backup into the restic repository", func() {
+		It("should upload a scheduled backup into the bucket", func() {
 			By("applying the Instance CR")
 			applyS3Manifest(manifest)
 			waitForS3Instance()
 
-			By("generating the restic repository password Secret")
-			password, err := getSecretField(s3ResticSecret, "password")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(password).NotTo(BeEmpty())
-
-			By("planting an hourly snapshot older than the 2h retention")
-			_, err = s3Restic("backup", "--host", s3InstanceName, "--tag", "hour",
-				"--time", "2000-01-01 00:00:00", "/etc/hostname")
+			By("planting an hourly backup older than the 2h retention")
+			err := s3PlantFor(s3InstanceName, "hour/s3-20000101T000000Z.fbk")
 			Expect(err).NotTo(HaveOccurred())
 
 			By("running the hourly CronJob's backup and upload")
@@ -316,21 +345,12 @@ spec:
 				g.Expect(output).To(Equal("1"))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
-			By("forgetting the expired snapshot, keeping only the new one")
-			snapshots, err := s3Snapshots("hour")
+			By("pruning the expired backup, keeping only the new one, with the Firebird version recorded")
+			objects, err := s3ObjectsFor(s3InstanceName, "hour")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(snapshots).To(HaveLen(1))
-			Expect(snapshots[0]).NotTo(HavePrefix("2000-"))
-
-			By("tagging the snapshot with the Firebird version")
-			tagged, err := s3SnapshotsFor(s3InstanceName, "hour")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(tagged[0].Tags).To(ConsistOf("hour", "firebird:"+firebirdVersion))
-
-			By("finding the backup in the repository's latest hourly snapshot")
-			output, err := s3Restic("ls", "latest", "--tag", "hour")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(MatchRegexp(`/var/lib/firebird/backup/hour/s3-[0-9]{8}T[0-9]{6}Z\.fbk`))
+			Expect(objects).To(HaveLen(1))
+			Expect(objects[0].Key).To(MatchRegexp(`^hour/s3-[0-9]{8}T[0-9]{6}Z\.fbk$`))
+			Expect(objects[0].Version).To(Equal(firebirdVersion))
 		})
 
 		It("should upload the delete-time backup", func() {
@@ -347,14 +367,13 @@ spec:
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("finding the database and the security database in the repository's latest base snapshot")
-			output, err := s3Restic("ls", "latest", "--tag", "base")
+			By("finding the database and the security database in the bucket's base directory")
+			objects, err := s3ObjectsFor(s3InstanceName, "base")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(ContainSubstring("/var/lib/firebird/backup/base/s3.fbk"))
-			Expect(output).To(ContainSubstring("/var/lib/firebird/backup/base/" + securityDatabaseFile(".fbk")))
+			Expect(s3Keys(objects)).To(ConsistOf("base/s3.fbk", "base/"+securityDatabaseFile(".fbk")))
 		})
 
-		It("should restore the database and the users from the repository when the backup PVC is gone", func() {
+		It("should restore the database and the users from the bucket when the backup PVC is gone", func() {
 			By("deleting the backup PVC too")
 			cmd := exec.Command("kubectl", "delete", "pvc", s3BackupPVC, "-n", namespace, "--timeout=2m")
 			_, err := utils.Run(cmd)
@@ -371,11 +390,11 @@ spec:
 			applyS3Manifest(manifest)
 			waitForS3Instance()
 
-			By("having restored the backup volume from the repository")
+			By("having restored the backup volume from the bucket")
 			cmd = exec.Command("kubectl", "logs", s3PodName, "-n", namespace, "-c", "backup-restore")
 			output, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(ContainSubstring("Restoring the backups from the S3 repository"))
+			Expect(output).To(ContainSubstring("Restoring the backups from S3"))
 
 			By("finding the marker row as the regular user, with its retained Secret's password")
 			password, err := getSecretField(s3UserSecret, "password")
@@ -424,10 +443,10 @@ func s3StreamingFileExists(file string) bool {
 
 // instanceS3StreamingBackupSpecs exercises an s3 destination without a
 // local one, against the same Silo as instanceS3BackupSpecs: no backup PVC
-// is ever created, a scheduled backup Job streams one snapshot per
-// database into the restic repository and forgets an expired one,
-// deleting the Instance streams the delete-time backup, and a recreated
-// Instance with another database restores the users from the repository;
+// is ever created, a scheduled backup Job streams one object per database
+// into the bucket and prunes an expired one, deleting the Instance streams
+// the delete-time backup, and a recreated Instance with another database
+// restores the users from the bucket;
 // adding the backed-up database back restarts the pod, which restores it,
 // and a later restart doesn't restore again.
 //
@@ -471,7 +490,6 @@ spec:
 	}
 	manifest := streamingManifest(s3Database)
 	userSecret := s3StreamingInstanceName + "-user-s3user"
-	hourBackup := "/var/lib/firebird/backup/hour/" + strings.TrimSuffix(s3DatabaseName, ".fdb") + ".fbk"
 
 	Context("Instance s3 destination without a local one", Ordered, func() {
 		BeforeAll(func() {
@@ -491,11 +509,11 @@ spec:
 			cmd = exec.Command("kubectl", "delete", "pvc", s3StreamingInstanceName+"-primary", "-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "secret", s3StreamingInstanceName+"-user-sysdba", userSecret,
-				s3StreamingInstanceName+"-restic", s3StreamingCredentials, "-n", namespace, "--ignore-not-found")
+				s3StreamingCredentials, "-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 		})
 
-		It("should stream a scheduled backup into the restic repository, without a backup PVC", func() {
+		It("should stream a scheduled backup into the bucket, without a backup PVC", func() {
 			By("applying the Instance CR")
 			applyS3Manifest(manifest)
 			waitForS3InstanceNamed(s3StreamingInstanceName)
@@ -507,7 +525,7 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(BeEmpty())
 
-			By("finding nothing to restore from the empty repository, then marking the primary volume restored")
+			By("finding nothing to restore from the empty bucket, then marking the primary volume restored")
 			Expect(s3StreamingLogs("backup-restore")).To(ContainSubstring("holds no backup to restore"))
 			Eventually(func() bool { return s3StreamingFileExists(s3RestoredMarker) }, time.Minute, 2*time.Second).Should(BeTrue())
 
@@ -518,10 +536,8 @@ spec:
 				"CREATE TABLE MARKER (ID INTEGER);\nCOMMIT;\nINSERT INTO MARKER VALUES (42);\nCOMMIT;")
 			Expect(err).NotTo(HaveOccurred())
 
-			By("planting a snapshot of the database's hourly backup older than the 2h retention")
-			_, err = s3ResticFor(s3StreamingInstanceName, "backup", "--host", s3StreamingInstanceName, "--tag", "hour",
-				"--time", "2000-01-01 00:00:00", "--stdin-filename", hourBackup, "--stdin-from-command", "--", "echo", "old")
-			Expect(err).NotTo(HaveOccurred())
+			By("planting an hourly backup of the database older than the 2h retention")
+			Expect(s3PlantFor(s3StreamingInstanceName, "hour/s3-20000101T000000Z.fbk")).To(Succeed())
 
 			By("running the hourly CronJob's streaming backup")
 			Eventually(func(g Gomega) {
@@ -529,7 +545,7 @@ spec:
 					"-o", "jsonpath={.spec.jobTemplate.spec.template.spec.initContainers[*].name}")
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("restic-install"))
+				g.Expect(output).To(Equal("aws-install"))
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 			const manualJob = s3StreamingCronJob + "-manual"
 			cmd = exec.Command("kubectl", "create", "job", manualJob, "--from=cronjob/"+s3StreamingCronJob, "-n", namespace)
@@ -546,26 +562,20 @@ spec:
 				g.Expect(output).To(Equal("1"))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
-			By("forgetting the expired snapshot, keeping only the new one of the database's backup")
-			snapshots, err := s3SnapshotsFor(s3StreamingInstanceName, "hour")
+			By("pruning the expired backup, keeping only the new gbak backup, with the Firebird version recorded")
+			objects, err := s3ObjectsFor(s3StreamingInstanceName, "hour")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(snapshots).To(HaveLen(1))
-			Expect(snapshots[0].Time).NotTo(HavePrefix("2000-"))
-			Expect(snapshots[0].Paths).To(Equal([]string{hourBackup}))
-			Expect(snapshots[0].Tags).To(ContainElements("hour", "firebird:"+firebirdVersion))
-			Expect(snapshots[0].Tags).To(ContainElement(MatchRegexp(`^run:[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$`)))
-
-			By("having streamed the gbak backup itself, not the planted one")
-			output, err = s3ResticFor(s3StreamingInstanceName, "dump", "latest", "--tag", "hour", hourBackup)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(len(output)).To(BeNumerically(">", 500))
+			Expect(objects).To(HaveLen(1))
+			Expect(objects[0].Key).To(MatchRegexp(`^hour/s3-[0-9]{8}T[0-9]{6}Z\.fbk$`))
+			Expect(objects[0].Size).To(BeNumerically(">", 500))
+			Expect(objects[0].Version).To(Equal(firebirdVersion))
 		})
 
-		It("should give the streaming container restic's CA bundle, for https:// endpoints", func() {
+		It("should give the streaming container the AWS CLI with its own CA bundle, for https:// endpoints", func() {
 			// Silo is plain http://, so the scheduled backup above never
 			// verifies a certificate: check instead that the Firebird
-			// image's container, which ships no CA certificates, gets the
-			// bundle restic-install copies from the restic image.
+			// image's container, which ships no CA certificates, runs the
+			// AWS CLI aws-install copied in, CA bundle included.
 			const caJob = s3StreamingCronJob + "-ca"
 			cmd := exec.Command("kubectl", "create", "job", caJob, "--from=cronjob/"+s3StreamingCronJob,
 				"-n", namespace, "--dry-run=client", "-o", "json")
@@ -575,7 +585,7 @@ spec:
 			Expect(json.Unmarshal([]byte(output), &job)).To(Succeed())
 			job.OwnerReferences = nil
 			job.Spec.Template.Spec.Containers[0].Command = []string{"sh", "-c",
-				`echo "SSL_CERT_FILE=$SSL_CERT_FILE" && [ -n "$SSL_CERT_FILE" ] && grep -c "BEGIN CERTIFICATE" "$SSL_CERT_FILE" && /kubebird/bin/restic version`}
+				`/kubebird/aws/aws --version && grep -c "BEGIN CERTIFICATE" /kubebird/aws/awscli/botocore/cacert.pem`}
 			manifest, err := json.Marshal(job)
 			Expect(err).NotTo(HaveOccurred())
 			cmd = exec.Command("kubectl", "create", "-f", "-")
@@ -597,7 +607,7 @@ spec:
 			cmd = exec.Command("kubectl", "logs", "job/"+caJob, "-n", namespace)
 			output, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(ContainSubstring("SSL_CERT_FILE=/kubebird/bin/ca-certificates.crt"))
+			Expect(output).To(ContainSubstring("aws-cli/"))
 		})
 
 		It("should stream the delete-time backup", func() {
@@ -606,25 +616,16 @@ spec:
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("finding a base snapshot of the database and one of the security database")
-			snapshots, err := s3SnapshotsFor(s3StreamingInstanceName, "base")
+			By("finding the database's and the security database's base backups, and no partial upload")
+			objects, err := s3ObjectsFor(s3StreamingInstanceName, "base")
 			Expect(err).NotTo(HaveOccurred())
-			var paths []string
-			runs := map[string]bool{}
-			for _, s := range snapshots {
-				paths = append(paths, s.Paths...)
-				Expect(s.Tags).To(ContainElements("base", "firebird:"+firebirdVersion))
-				for _, tag := range s.Tags {
-					if strings.HasPrefix(tag, "run:") {
-						runs[tag] = true
-					}
-				}
-			}
-			Expect(runs).To(HaveLen(1), "every base snapshot of the deletion shares its run tag")
-			Expect(paths).To(ConsistOf(
-				"/var/lib/firebird/backup/base/"+strings.TrimSuffix(s3DatabaseName, ".fdb")+".fbk",
-				"/var/lib/firebird/backup/base/"+securityDatabaseFile(".fbk"),
+			Expect(s3Keys(objects)).To(ConsistOf(
+				"base/"+strings.TrimSuffix(s3DatabaseName, ".fdb")+".fbk",
+				"base/"+securityDatabaseFile(".fbk"),
 			))
+			for _, o := range objects {
+				Expect(o.Version).To(Equal(firebirdVersion), "%s's Firebird version", o.Key)
+			}
 		})
 
 		It("should restore a database added after the first restore, restarting the pod once", func() {
@@ -639,7 +640,7 @@ spec:
 			By("re-applying the Instance CR with another database instead")
 			applyS3Manifest(streamingManifest(lateDatabase))
 			waitForS3InstanceDatabases(s3StreamingInstanceName, s3StreamingOtherDatabase)
-			Expect(s3StreamingLogs("backup-restore")).To(ContainSubstring("Restoring the backups from the S3 repository"))
+			Expect(s3StreamingLogs("backup-restore")).To(ContainSubstring("Restoring the backups from S3"))
 			cmd := exec.Command("kubectl", "get", "instance", s3StreamingInstanceName, "-n", namespace,
 				"-o", "jsonpath={.status.warning}")
 			output, err := utils.Run(cmd)
@@ -655,14 +656,14 @@ spec:
 			firstUID, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("adding the backed-up database back, which restarts the pod to restore it from the repository")
+			By("adding the backed-up database back, which restarts the pod to restore it from the bucket")
 			applyS3Manifest(streamingManifest(lateDatabase + s3Database))
 			waitForS3InstanceDatabases(s3StreamingInstanceName, s3StreamingOtherDatabase+" "+s3DatabaseName)
 			cmd = exec.Command("kubectl", "get", "pod", s3StreamingPodName, "-n", namespace, "-o", "jsonpath={.metadata.uid}")
 			output, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).NotTo(Equal(firstUID), "the pod was restarted")
-			Expect(s3StreamingLogs("backup-restore")).To(ContainSubstring("Restoring the backups from the S3 repository"))
+			Expect(s3StreamingLogs("backup-restore")).To(ContainSubstring("Restoring the backups from S3"))
 
 			By("finding the marker row as the regular user, with its retained Secret's password")
 			password, err := getSecretField(userSecret, "password")
