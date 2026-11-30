@@ -51,8 +51,11 @@
 - Surfaces `VERSION`, `STATUS`, `DATABASES`, `REPLICAS` and `MESSAGE` printer columns on
   `kubectl get instances` for at-a-glance visibility into each instance's state.
 - Declares read-only replicas (`spec.replicas`, `spec.replication`, Firebird 4.0+) in its API, with
-  the scale subresource (`kubectl scale instance`). Replication itself isn't implemented yet: these
-  fields have no effect for now.
+  the scale subresource (`kubectl scale instance`). No replica is created yet: `replicas > 0` only
+  prepares the primary for sync replication (it publishes the databases and the security database,
+  and mounts a generated `replication.conf`, restarting the pod once), and refuses `mode: async` and a
+  SYSDBA password containing any of `@#"{}` (or leading/trailing spaces), which `replication.conf`
+  can't hold.
 
 ## Installation
 

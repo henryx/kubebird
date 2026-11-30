@@ -19,6 +19,14 @@
   scale subresource (`kubectl scale instance <name> --replicas=<n>`) and a `REPLICAS` printer
   column (`status.replicas`, the number of streaming replicas, `0` until replication is
   implemented).
+- The primary side of sync replication. With `replicas` greater than 0, Kubebird publishes every
+  database (and, from the `security-database-init` init container, the security database) for
+  replication, recording them in `status.replication.publishedDatabases`, and mounts a generated
+  `replication.conf` from a `<name>-replication` Secret, restarting the pod whenever it changes. No
+  replica is created yet, so the file lists none. `mode: async` is refused for now, as is a SYSDBA
+  password containing any of `@#"{}` (or leading/trailing spaces), which `replication.conf` can't
+  hold. Scaling back to 0 removes the Secret and restarts the pod without it; the databases stay
+  published, which is harmless. The manager's Role can now update and delete Secrets.
 
 ## 0.5.0
 

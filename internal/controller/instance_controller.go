@@ -109,7 +109,7 @@ type InstanceReconciler struct {
 // +kubebuilder:rbac:groups=kubebird.github.io,namespace=kubebird-system,resources=instances/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,namespace=kubebird-system,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",namespace=kubebird-system,resources=services,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",namespace=kubebird-system,resources=secrets,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups="",namespace=kubebird-system,resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",namespace=kubebird-system,resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",namespace=kubebird-system,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",namespace=kubebird-system,resources=pods,verbs=get;list;watch;create;patch;delete
@@ -180,6 +180,19 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 		return err
 	}
 
+	// Refused before anything is touched, like a downgrade: replication
+	// the primary can't run must not reach its pod template.
+	password, err := r.sysdbaPassword(ctx, instance)
+	if err != nil {
+		return err
+	}
+	if err := checkReplicationSupported(instance, password); err != nil {
+		return err
+	}
+	if err := r.reconcileReplicationSecret(ctx, instance, password); err != nil {
+		return err
+	}
+
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: aliasesConfigMapName(instance), Namespace: instance.Namespace}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
 		return r.mutateAliasesConfigMap(cm, instance)
@@ -212,6 +225,9 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 	}
 
 	if err := r.reconcileDatabases(ctx, instance, sts); err != nil {
+		return err
+	}
+	if err := r.reconcilePublications(ctx, instance, sts); err != nil {
 		return err
 	}
 

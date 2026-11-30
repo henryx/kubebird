@@ -509,6 +509,10 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 		// image's stock default.
 		initVolumeMounts = append(initVolumeMounts, corev1.VolumeMount{Name: backupVolumeName, MountPath: backupDataMountPath})
 	}
+	initScript := securityDatabaseInitScript(instance)
+	if replicationEnabled(instance) {
+		initScript += securityDatabasePublishScript(instance)
+	}
 	sts.Spec.Template.Spec.InitContainers = []corev1.Container{
 		{
 			Name:  securityDatabaseInitContainerName,
@@ -517,7 +521,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 				AllowPrivilegeEscalation: ptr.To(false),
 				SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
-			Command:      []string{"sh", "-c", securityDatabaseInitScript(instance)},
+			Command:      []string{"sh", "-c", initScript},
 			VolumeMounts: initVolumeMounts,
 		},
 	}
@@ -560,6 +564,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 			},
 		})
 	}
+	addReplicationToPodTemplate(sts, instance, password)
 	// Copied as is: changing spec.affinity changes the pod template, so the
 	// pod is rescheduled under the new rules.
 	sts.Spec.Template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()

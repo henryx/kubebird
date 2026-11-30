@@ -340,6 +340,14 @@ var _ = Describe("Manager", Ordered, func() {
 		// applied without a pod restart, and a removed user deleted.
 		instanceUserSpecs()
 
+		// instanceReplicationSpecs
+		// (test/e2e/instance_replication_test.go) exercises the
+		// primary side of replication (spec.replicas) on Firebird 4.0+:
+		// the security database and the database published, the
+		// generated replication.conf mounted, and all of it removed
+		// once scaled to 0 with kubectl scale.
+		instanceReplicationSpecs()
+
 		// instanceScheduledBackupSpecs
 		// (test/e2e/instance_scheduled_backup_test.go) exercises
 		// spec.backup.retention's CronJob-driven scheduled backups:
