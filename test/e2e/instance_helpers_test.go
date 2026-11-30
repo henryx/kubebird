@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/henryx/kubebird/test/utils"
@@ -161,4 +162,33 @@ func expectFirebirdVersionLabel(instanceName, podName, version string, extraObje
 			g.Expect(output).To(Equal(version), "label on %s", obj)
 		}
 	}, 3*time.Minute, 2*time.Second).Should(Succeed())
+}
+
+// expectNoActiveJobs asserts that cronJob has no Job running. A real tick of
+// an hourly CronJob can fire while a spec runs (e.g. an Instance created at
+// 23:59:43 gets one at 00:00:00), so specs that count a frequency's backups
+// wait for it to finish, through this inside an Eventually, and then accept
+// its backup next to their own manual runs'.
+func expectNoActiveJobs(g Gomega, cronJob string) {
+	cmd := exec.Command("kubectl", "get", "cronjob", cronJob, "-n", namespace, "-o", "jsonpath={.status.active}")
+	output, err := utils.Run(cmd)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(strings.TrimSpace(output)).To(BeEmpty(), "a Job of %s is still running", cronJob)
+}
+
+// waitPastHourlyTick sleeps past the next full hour (UTC, when hourly
+// CronJobs fire) when it's less than window away, so specs whose assertions
+// depend on every backup run being their own (e.g. incremental pools) don't
+// share their hourly CronJob with a real tick. window must cover everything
+// from creating the CronJob to the last assertion.
+func waitPastHourlyTick(window time.Duration) {
+	now := time.Now().UTC()
+	next := now.Truncate(time.Hour).Add(time.Hour)
+	if next.Sub(now) >= window {
+		return
+	}
+	// A CronJob created after the tick doesn't run the missed schedule.
+	until := next.Add(30 * time.Second)
+	By(fmt.Sprintf("waiting until %s, past the hourly CronJob tick", until.Format(time.TimeOnly)))
+	time.Sleep(until.Sub(now))
 }

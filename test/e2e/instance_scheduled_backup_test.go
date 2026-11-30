@@ -92,11 +92,15 @@ spec:
 %s`, scheduledBackupInstanceName, namespace, scheduledBackupDatabaseName, retention)
 	}
 
-	listBackupFiles := func() []string {
+	// listBackupFiles lists the hourly backup directory once no Job of the
+	// CronJob is running, so it never sees a real tick's backup half-written
+	// (an uncompressed .fbk, before its gzip).
+	listBackupFiles := func(g Gomega) []string {
+		expectNoActiveJobs(g, scheduledBackupCronJob)
 		cmd := exec.Command("kubectl", "exec", scheduledBackupPodName, "-n", namespace, "-c", firebirdContainer,
 			"--", "sh", "-c", fmt.Sprintf("ls -1 %s", scheduledBackupDir))
 		output, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred())
+		g.Expect(err).NotTo(HaveOccurred())
 		return strings.Fields(output)
 	}
 
@@ -172,16 +176,19 @@ spec:
 				g.Expect(output).To(Equal("1"))
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 
-			By("writing one gzip-compressed backup file for the database via fbsvcmgr's remote gbak")
-			files := listBackupFiles()
-			Expect(files).To(HaveLen(1), "expected exactly one backup file, for scheduled.fdb")
-			Expect(files[0]).To(HavePrefix("scheduled-"))
-			Expect(files[0]).To(HaveSuffix(".fbk.gz"), "expected the Job itself to gzip the backup, since spec.backup.compress is true")
-
-			By("never attempting the security database, since the Services API refuses it while the server has it open")
-			for _, f := range files {
-				Expect(f).NotTo(HavePrefix("security"))
-			}
+			By("writing gzip-compressed backup files for the database only, never the security database")
+			// One per run: the manual one, plus the CronJob's own hourly tick
+			// if it ran meanwhile. The Services API refuses the security
+			// database while the server has it open, so no run attempts it.
+			Eventually(func(g Gomega) {
+				files := listBackupFiles(g)
+				g.Expect(files).NotTo(BeEmpty())
+				for _, f := range files {
+					g.Expect(f).To(HavePrefix("scheduled-"), "expected backups of scheduled.fdb only")
+					g.Expect(f).To(HaveSuffix(".fbk.gz"),
+						"expected the Job itself to gzip the backup, since spec.backup.compress is true")
+				}
+			}, 3*time.Minute, 5*time.Second).Should(Succeed())
 
 			By("not reporting any reconcile error")
 			cmd = exec.Command("kubectl", "get", "instance", scheduledBackupInstanceName, "-n", namespace,
@@ -193,6 +200,11 @@ spec:
 
 		It("should keep a second run alongside the first and prune backups older than the retention window", func() {
 			const expiredBackup = "scheduled-20000101T000000Z.fbk.gz"
+
+			var before []string
+			Eventually(func(g Gomega) {
+				before = listBackupFiles(g)
+			}, 3*time.Minute, 5*time.Second).Should(Succeed())
 
 			By("planting a backup file far older than the 2h retention window")
 			cmd := exec.Command("kubectl", "exec", scheduledBackupPodName, "-n", namespace, "-c", firebirdContainer,
@@ -220,10 +232,12 @@ spec:
 				g.Expect(output).To(Equal("1"))
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 
-			By("keeping both recent backups, compressed, while the Job itself deleted the expired one")
+			By("keeping the earlier backups next to the new one, compressed, while the Job itself deleted the expired one")
+			// Extra files are the CronJob's own hourly tick, if it ran meanwhile.
 			Eventually(func(g Gomega) {
-				files := listBackupFiles()
-				g.Expect(files).To(HaveLen(2))
+				files := listBackupFiles(g)
+				g.Expect(files).To(ContainElements(before))
+				g.Expect(len(files)).To(BeNumerically(">", len(before)))
 				g.Expect(files).NotTo(ContainElement(expiredBackup))
 				for _, f := range files {
 					g.Expect(f).To(HavePrefix("scheduled-"))

@@ -345,12 +345,19 @@ spec:
 				g.Expect(output).To(Equal("1"))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
-			By("pruning the expired backup, keeping only the new one, with the Firebird version recorded")
-			objects, err := s3ObjectsFor(s3InstanceName, "hour")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(objects).To(HaveLen(1))
-			Expect(objects[0].Key).To(MatchRegexp(`^hour/s3-[0-9]{8}T[0-9]{6}Z\.fbk$`))
-			Expect(objects[0].Version).To(Equal(firebirdVersion))
+			By("pruning the expired backup, keeping only new ones, with the Firebird version recorded")
+			// More than one when the CronJob's own hourly tick ran meanwhile.
+			Eventually(func(g Gomega) {
+				expectNoActiveJobs(g, s3CronJob)
+				objects, err := s3ObjectsFor(s3InstanceName, "hour")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(objects).NotTo(BeEmpty())
+				for _, object := range objects {
+					g.Expect(object.Key).To(MatchRegexp(`^hour/s3-[0-9]{8}T[0-9]{6}Z\.fbk$`))
+					g.Expect(object.Key).NotTo(Equal("hour/s3-20000101T000000Z.fbk"))
+					g.Expect(object.Version).To(Equal(firebirdVersion))
+				}
+			}, 3*time.Minute, 5*time.Second).Should(Succeed())
 		})
 
 		It("should upload the delete-time backup", func() {
@@ -562,13 +569,21 @@ spec:
 				g.Expect(output).To(Equal("1"))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
-			By("pruning the expired backup, keeping only the new gbak backup, with the Firebird version recorded")
-			objects, err := s3ObjectsFor(s3StreamingInstanceName, "hour")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(objects).To(HaveLen(1))
-			Expect(objects[0].Key).To(MatchRegexp(`^hour/s3-[0-9]{8}T[0-9]{6}Z\.fbk$`))
-			Expect(objects[0].Size).To(BeNumerically(">", 500))
-			Expect(objects[0].Version).To(Equal(firebirdVersion))
+			By("pruning the expired backup, keeping only new gbak backups, with the Firebird version recorded")
+			// More than one when the CronJob's own hourly tick ran meanwhile;
+			// waiting for it also keeps its in-flight .partial out.
+			Eventually(func(g Gomega) {
+				expectNoActiveJobs(g, s3StreamingCronJob)
+				objects, err := s3ObjectsFor(s3StreamingInstanceName, "hour")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(objects).NotTo(BeEmpty())
+				for _, object := range objects {
+					g.Expect(object.Key).To(MatchRegexp(`^hour/s3-[0-9]{8}T[0-9]{6}Z\.fbk$`))
+					g.Expect(object.Key).NotTo(Equal("hour/s3-20000101T000000Z.fbk"))
+					g.Expect(object.Size).To(BeNumerically(">", 500))
+					g.Expect(object.Version).To(Equal(firebirdVersion))
+				}
+			}, 3*time.Minute, 5*time.Second).Should(Succeed())
 		})
 
 		It("should give the streaming container the AWS CLI with its own CA bundle, for https:// endpoints", func() {

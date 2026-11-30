@@ -159,6 +159,13 @@ spec:
 	Context("Instance physical incremental scheduled backups (spec.backup.mode) on Firebird "+version, Ordered, func() {
 		var firstPool string
 
+		BeforeAll(func() {
+			// A real hourly tick would add a level 1 to the pool or start the
+			// new one in place of the manual runs below; the whole context
+			// normally takes well under a minute.
+			waitPastHourlyTick(5 * time.Minute)
+		})
+
 		AfterAll(func() {
 			By("deleting the " + incrementalBackupInstanceName + " Instance, if it still exists")
 			cmd := exec.Command("kubectl", "delete", "instance", incrementalBackupInstanceName,
