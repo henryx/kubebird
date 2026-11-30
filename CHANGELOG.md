@@ -13,12 +13,13 @@
 - The API for read-only replicas, kept up to date by Firebird's own replication (Firebird 4.0+):
   `spec.replicas` (0 to 8, not counting the primary) and `spec.replication` (`mode` `sync` or
   `async`, each replica's `storage`, the `<name>-ro` `service`, and `async`'s archive timeout and
-  ReadWriteMany volume). **Not reconciled yet**: setting them has no effect for now. The CRD
+  ReadWriteMany volume). Only sync mode is implemented so far, and replicas aren't seeded yet (see
+  below). The CRD
   refuses `replicas` on a `3.x` version, requires `replication.async` exactly when `mode` is
   `async`, and refuses changing `mode` while `replicas` is greater than 0. `Instance` gains the
   scale subresource (`kubectl scale instance <name> --replicas=<n>`) and a `REPLICAS` printer
-  column (`status.replicas`, the number of streaming replicas, `0` until replication is
-  implemented).
+  column (`status.replicas`, the number of streaming replicas, `0` until replicas can be
+  seeded).
 - The primary side of sync replication. With `replicas` greater than 0, Kubebird publishes every
   database (and, from the `security-database-init` init container, the security database) for
   replication, recording them in `status.replication.publishedDatabases`, and mounts a generated
@@ -27,6 +28,14 @@
   password containing any of `@#"{}` (or leading/trailing spaces), which `replication.conf` can't
   hold. Scaling back to 0 removes the Secret and restarts the pod without it; the databases stay
   published, which is harmless. The manager's Role can now update and delete Secrets.
+- The replica pods: with `replicas` greater than 0, a `<name>-replica` StatefulSet runs that many
+  read-only Firebird servers, each with its own data PVC (sized by `replication.storage`, else
+  `storage.primary`, and deleted along with its replica), `spec.affinity`, a headless `<name>-replica`
+  Service the primary reaches them through, and a `<name>-ro` Service for clients
+  (`replication.service`). They don't set `FIREBIRD_ROOT_PASSWORD`, since SYSDBA's password will reach
+  them through the replicated security database. Seeding isn't implemented yet, so they stay unready
+  (their readiness probe waits for the seed) and out of `<name>-ro`; `status.replication.replicas`
+  lists them as `Pending`. Scaling back to 0 deletes them and their PVCs.
 
 ## 0.5.0
 

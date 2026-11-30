@@ -38,7 +38,28 @@ const (
 	replicationSysdbaSecret = replicationInstanceName + "-user-sysdba"
 	replicationPrimaryPVC   = replicationInstanceName + "-primary"
 	replicationDatabase     = "repl.fdb"
+	replicationReplicaSTS   = replicationInstanceName + "-replica"
+	replicationROService    = replicationInstanceName + "-ro"
 )
+
+// replicaPVC returns the data PVC of the n-th replica.
+func replicaPVC(n int) string {
+	return fmt.Sprintf("data-%s-%d", replicationReplicaSTS, n)
+}
+
+// replicaServerAnswers reports whether the n-th replica's Firebird server
+// answers on its port: with the image's default security database and no
+// FIREBIRD_ROOT_PASSWORD, SYSDBA has no password a client could know, so a
+// refused login ("not defined") proves the server is up as well as a
+// successful one would.
+func replicaServerAnswers(g Gomega, n int) {
+	cmd := exec.Command("kubectl", "exec", fmt.Sprintf("%s-%d", replicationReplicaSTS, n), "-n", namespace,
+		"-c", firebirdContainer, "--", "fbsvcmgr", "localhost:service_mgr",
+		"-user", "SYSDBA", "-password", "unknown", "-info_server_version")
+	output, _ := utils.Run(cmd)
+	g.Expect(output).NotTo(ContainSubstring("refused"))
+	g.Expect(output).To(Or(ContainSubstring("not defined"), ContainSubstring("Server version")))
+}
 
 // replicationFirebirdVersion is firebirdVersion when it has replication
 // (Firebird 4.0 and later), else 4.0.3.
@@ -114,7 +135,8 @@ spec:
 			cmd := exec.Command("kubectl", "delete", "instance", replicationInstanceName,
 				"-n", namespace, "--ignore-not-found", "--timeout=2m")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "pvc", replicationPrimaryPVC, "-n", namespace, "--ignore-not-found")
+			cmd = exec.Command("kubectl", "delete", "pvc", replicationPrimaryPVC, replicaPVC(0), replicaPVC(1),
+				"-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "secret", replicationSysdbaSecret, "-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
@@ -158,6 +180,68 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 		})
 
+		It("should run an unseeded replica, out of the read-only Service", func() {
+			replicaPod := replicationReplicaSTS + "-0"
+
+			By("running the replica pod, with its server up, but not ready until seeded")
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "pod", replicaPod, "-n", namespace,
+					"-o", "jsonpath={.status.phase} {.status.containerStatuses[0].ready}")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(Equal("Running false"))
+				replicaServerAnswers(g, 0)
+			}, 5*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("not setting FIREBIRD_ROOT_PASSWORD, and labelling it as a replica")
+			cmd := exec.Command("kubectl", "get", "pod", replicaPod, "-n", namespace,
+				"-o", "jsonpath={.spec.containers[0].env[*].name} {.metadata.labels.app\\.kubernetes\\.io/component}")
+			output, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).NotTo(ContainSubstring("FIREBIRD_ROOT_PASSWORD"))
+			Expect(output).To(HaveSuffix("firebird-replica"))
+
+			By("letting the primary reach its security database remotely")
+			cmd = exec.Command("kubectl", "exec", replicaPod, "-n", namespace, "-c", firebirdContainer,
+				"--", "cat", "/opt/firebird/databases.conf")
+			output, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(ContainSubstring("RemoteAccess = true"))
+
+			By("giving it its own data PVC, and the headless and read-only Services")
+			cmd = exec.Command("kubectl", "get", "pvc", replicaPVC(0), "-n", namespace, "-o", "jsonpath={.status.phase}")
+			output, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(Equal("Bound"))
+			cmd = exec.Command("kubectl", "get", "service", replicationReplicaSTS, "-n", namespace, "-o", "jsonpath={.spec.clusterIP}")
+			output, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(Equal("None"))
+			cmd = exec.Command("kubectl", "get", "endpointslices", "-n", namespace,
+				"-l", "kubernetes.io/service-name="+replicationROService, "-o", "jsonpath={.items[*].endpoints[*].conditions.ready}")
+			output, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).NotTo(ContainSubstring("true"), "an unseeded replica must not serve clients")
+
+			By("reporting it Pending, with no replica streaming")
+			Eventually(func(g Gomega) {
+				g.Expect(replicationJSONPath(g, "{.status.replication.replicas[*].name} {.status.replication.replicas[*].state}")).
+					To(Equal(replicaPod + " Pending"))
+				g.Expect(replicationJSONPath(g, "{.status.replicas}")).To(Equal("0"))
+			}, time.Minute, 2*time.Second).Should(Succeed())
+		})
+
+		It("should add a replica when scaled to 2", func() {
+			cmd := exec.Command("kubectl", "scale", "instance", replicationInstanceName, "-n", namespace, "--replicas=2")
+			_, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				replicaServerAnswers(g, 1)
+				g.Expect(strings.Fields(replicationJSONPath(g, "{.status.replication.replicas[*].state}"))).
+					To(Equal([]string{"Pending", "Pending"}))
+			}, 5*time.Minute, 2*time.Second).Should(Succeed())
+		})
+
 		It("should drop the replication setup once scaled to 0", func() {
 			startTime := replicationPodField(Default, "{.status.startTime}")
 
@@ -177,6 +261,19 @@ spec:
 				g.Expect(replicationJSONPath(g, "{.status.phase}")).To(Equal("Ready"))
 				g.Expect(replicationJSONPath(g, "{.status.error}")).To(BeEmpty())
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("deleting the replicas' StatefulSet, Services, ConfigMap and PVCs")
+			Eventually(func(g Gomega) {
+				for _, object := range []string{
+					"statefulset/" + replicationReplicaSTS, "service/" + replicationReplicaSTS,
+					"service/" + replicationROService, "configmap/" + replicationReplicaSTS + "-aliases",
+					"pvc/" + replicaPVC(0), "pvc/" + replicaPVC(1),
+				} {
+					cmd := exec.Command("kubectl", "get", object, "-n", namespace)
+					_, err := utils.Run(cmd)
+					g.Expect(err).To(HaveOccurred(), "%s should be gone", object)
+				}
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 		})
 	})
 }

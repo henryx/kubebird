@@ -230,6 +230,9 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 	if err := r.reconcilePublications(ctx, instance, sts); err != nil {
 		return err
 	}
+	if err := r.reconcileReplicas(ctx, instance); err != nil {
+		return err
+	}
 
 	if sts.Status.ReadyReplicas > 0 {
 		if err := r.reconcileScheduledBackups(ctx, instance); err != nil {

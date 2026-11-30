@@ -389,7 +389,15 @@ func generateRandomPassword() (string, error) {
 // tied to the image's install root and doesn't follow that override.
 func (r *InstanceReconciler) mutateAliasesConfigMap(cm *corev1.ConfigMap, instance *kubebirdv1.Instance) error {
 	cm.Labels = withFirebirdVersionLabel(instance, labelsForInstance(instance.Name))
+	cm.Data = map[string]string{aliasesConfigMapKey: aliasesConfig(instance, false)}
+	return controllerutil.SetControllerReference(instance, cm, r.Scheme)
+}
 
+// aliasesConfig renders databases.conf: one alias per spec.databases entry,
+// plus the security.db alias, reachable remotely only when
+// securityRemoteAccess is true (a replica's, which the primary's
+// sync_replica connects to remotely).
+func aliasesConfig(instance *kubebirdv1.Instance, securityRemoteAccess bool) string {
 	var b strings.Builder
 	for _, db := range instance.Spec.Databases {
 		alias := db.Name
@@ -398,11 +406,9 @@ func (r *InstanceReconciler) mutateAliasesConfigMap(cm *corev1.ConfigMap, instan
 		}
 		fmt.Fprintf(&b, "%s = %s\n", alias, path.Join(primaryDataMountPath, db.Name))
 	}
-	fmt.Fprintf(&b, "security.db = %s\n{\n\tRemoteAccess = false\n\tDefaultDbCachePages = 50\n}\n",
-		securityDatabasePath(instance))
-	cm.Data = map[string]string{aliasesConfigMapKey: b.String()}
-
-	return controllerutil.SetControllerReference(instance, cm, r.Scheme)
+	fmt.Fprintf(&b, "security.db = %s\n{\n\tRemoteAccess = %t\n\tDefaultDbCachePages = 50\n}\n",
+		securityDatabasePath(instance), securityRemoteAccess)
+	return b.String()
 }
 
 // mutateService applies the desired spec to a Service exposing the
