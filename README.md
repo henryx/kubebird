@@ -199,6 +199,16 @@ spec:
       storage: # the "<name>-replication" PVC; its storage class must support ReadWriteMany
         class: ""
         size: 5Gi
+  affinity: # optional corev1.Affinity, copied as is into the Firebird pods; changing it restarts them
+    podAntiAffinity: # e.g. keep the primary and the replicas on different nodes
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels: # select on both labels: the instance label alone also matches the scheduled backup Jobs' pods
+                kubebird.github.io/instance: test
+                app.kubernetes.io/component: firebird
   authentication:
     sysdba:
       secretRef: "" # if empty, password is generated randomically
@@ -237,6 +247,7 @@ spec:
 
 With this CR, Kubebird can:
 - Deploy an instance of Firebird, in a StatefulSet mode using `image` and `version` specified, in whichever namespace the `Instance` itself is created in. The `firebird` container sets `allowPrivilegeEscalation: false` and a `RuntimeDefault` seccomp profile, satisfying the `baseline` Pod Security Standard; it does **not** run as non-root or drop capabilities, since the `firebirdsql/firebird` image's entrypoint needs root's full DAC override (e.g. to manage files owned by its own `firebird` user) whenever `FIREBIRD_ROOT_PASSWORD` is set, which Kubebird always does — so `Instance` pods can't satisfy the stricter `restricted` standard, and the namespace they run in must enforce `baseline` or looser.
+- Schedule the Firebird pods with `affinity` (a standard Kubernetes `Affinity`, copied as is into their pod spec; changing it restarts them), e.g. a pod anti-affinity spreading the primary and its replicas across nodes. Select on both `kubebird.github.io/instance: <name>` and `app.kubernetes.io/component: firebird`: the scheduled backup Jobs' pods carry the instance label too and, with a `local` backup destination, must run on the Firebird pod's node, so a *required* anti-affinity term selecting on the instance label alone leaves them `Pending`. The backup Jobs and the delete-time backup Pod don't get `affinity` themselves: they follow the Firebird pod's volumes.
 - Create a service for the instance. Default service type is `ClusterIP`, exposed on `service.port` (defaults to `3050`); the pod's container port is always `3050` regardless of this setting.
 - Define the PVC used for the instance's primary data (`storage.primary`), named `<instance-name>-primary`, with specified size and storage class. If storage class isn't specified, it uses the default storage class. Size must be a valid Kubernetes quantity (e.g. `3Gi`, `500Mi`); the CRD rejects anything else. This PVC isn't owned by the `Instance` (so it isn't garbage-collected alongside it), but Kubebird always deletes it itself when the `Instance` is deleted — see "Deleting an Instance" below.
 - Optionally define a `<instance-name>-backup` PVC, mounted into the pod at `/var/lib/firebird/backup`, sized via `backup.destinations[].local.storage` — created only when `backup.enabled` is `true` *and* `backup.destinations` has a `local` entry (an `s3` entry adds a copy of every backup in an S3 bucket, or, without a `local` entry, takes its place; see "Copying backups to S3" below). `backup.backupOnDelete` (defaults to `true`) controls whether deleting the `Instance` runs one last backup into it first; setting it to `false` skips that final backup, but never affects whether the PVC itself is created or retained. `backup.compress` (defaults to `false`) gzips every scheduled `backup.retention` backup right after it's taken (or, when streamed to S3, on the fly); the delete-time `gbak` backups are never compressed. `backup.mode` picks how the scheduled backups are taken: `gbak` (`type: logical`, the default) or `nbackup` (`type: physical`), the latter optionally `incremental`. See "Backups" and "Restoring an Instance" below for what Kubebird does with it.

@@ -50,6 +50,16 @@ spec:
       storage: # the "<name>-replication" PVC; its storage class must support ReadWriteMany
         class: ""
         size: 5Gi
+  affinity: # optional corev1.Affinity, copied as is into the Firebird pods; changing it restarts them
+    podAntiAffinity: # e.g. keep the primary and the replicas on different nodes
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels: # select on both labels: the instance label alone also matches the scheduled backup Jobs' pods
+                kubebird.github.io/instance: test
+                app.kubernetes.io/component: firebird
   authentication: # optional; if omitted, a "<name>-user-sysdba" secret is generated
     sysdba:
       secretRef: "" # if empty, defaults to "<name>-user-sysdba"
@@ -272,6 +282,10 @@ A `kubebird.github.io/finalizer` finalizer lets Reconcile observe deletion, log 
   - `hasBackupDestination` replaces `backupVolumeSpec != nil` for deletion, `startMajorUpgrade`, `reconcileScheduledBackups`, restores, orphan warnings and the security database init. CEL on `BackupSpec`: `mode.type: physical` with an `s3` entry needs a `local` one (`nbackup`/`-action_nbak` only write server-side files). Confirmed against 3.0.14, 4.0.3 and 5.0.4: `fbsvcmgr -action_nbak -nbk_file stdout` exits 0 and records a level 0 in `RDB$BACKUP_HISTORY`, but the data goes to the server process's own stdout and is lost; a remote `nbackup -B 0 host:<db> stdout` fails with "nbackup needs local access to database file"; only a local `nbackup` run inside the Firebird container writes the backup to stdout (not restore-tested).
 - Every script was also run for real (rendered, against Silo, with the AWS CLI 2.42.6 and 5.0.4 images): the staged upload with prune of planted expired objects/partials/claims/pools, base upload, both bootstraps, both streaming scripts (three concurrent runs, a wrong password) and their restores. Not testable here: the ambient credential chain, and real regions (Silo ignores them).
 - Testing: `instance_backup_s3_script_test.go` runs every rendered script under `sh` with a stub `aws` on `PATH` (`awsStub`: objects are files under `$STUB_S3`, `put-object --if-none-match` is atomic through noclobber, `list-objects-v2` prints tab-separated keys or `None`, `sync` honours `--exclude` with `*` matching `/`, `STUB_FAIL_<OPERATION>` fails one: HEAD, PUT, LIST, MB, CP, MV, RM, SYNC) and a stub `gbak` (`gbakStub`, failing on `STUB_GBAK_FAIL` after printing part of a backup), the volumes and `/tmp` moved into temp dirs (`s3ScriptRun`), asserting the resulting objects: the staged upload (sync, in-flight run excluded, prune of expired objects, pools, partials and claims, foreign names kept; no prune after a failed sync or listing), the base upload (replaces, keeps others, fails on sync/mb), the bootstrap in both modes (restores without `.partial`, nothing to restore, no partial `base/` after a failed download, fails on a failed listing, skips a non-empty `base/` or the marker), `s3ClaimTimestampScript` (skips taken/claimed timestamps, drops its claim, fails on other errors, three concurrent runs get distinct timestamps), and both streaming scripts (content, gzip, version metadata, no object and no prune after a failed gbak, failed rename, missing security database). `instance_backup_s3_stream_test.go` (plain) covers `s3Streaming`/`hasBackupDestination`, `reconcileS3Restore`'s paths that don't exec, `awsInstallScript` (follows the symlink, copies the distribution with its CA bundle), and the StatefulSet (`emptyDir`, primary mounted read-only into `backup-restore`), CronJob (no affinity, no PVC) and backup Pod builders (`checkStreamingPod`: `aws-install`, the copied CLI used). `instance_backup_s3_test.go` (plain, fake client) covers `s3Destination`, `s3EndpointURL`/`s3URI`/`s3KeyPrefix`, `s3SetupScript`/`awsCommand`, `backupFirebirdVersion`, `awsEnv`, the StatefulSet/CronJob/backup Pod container splits, `podFailureReason` on an initContainer and `reconcileS3Secrets`. envtest `Context("When validating an s3 backup destination", ...)` covers the CEL rules (an `s3` entry alone accepted, physical mode with it refused) and bucket pattern. e2e: `instanceS3BackupSpecs` and `instanceS3StreamingBackupSpecs`.
+
+#### 10a. Pod affinity (`spec.affinity`)
+
+`spec.affinity` (a `corev1.Affinity`, user decision: a full passthrough rather than a simplified anti-affinity field) is copied as is into the StatefulSet's pod template by `mutateStatefulSet` (a `DeepCopy`; nil clears it), so changing it restarts the pod; the replica StatefulSet will take it too. Kubebird adds no terms of its own. It isn't applied to the scheduled backup Jobs (their required pod affinity to the Firebird pod's node stays) or the delete-time backup Pod. A *required* pod anti-affinity term selecting only `kubebird.github.io/instance` would also match the backup Jobs' pods, and the scheduler applies a running pod's required anti-affinity to incoming pods, so with a `local` destination they'd stay `Pending`: the docs (field comment, README) say to select on `app.kubernetes.io/component: firebird` too. Tests: `TestMutateStatefulSetAffinity` (`instance_affinity_test.go`) and the envtest round-trip `It("keeps spec.affinity as given", ...)`.
 
 #### 11. Read-only replicas (`spec.replicas`, `spec.replication`): API only
 

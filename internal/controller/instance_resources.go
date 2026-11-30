@@ -560,6 +560,9 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 			},
 		})
 	}
+	// Copied as is: changing spec.affinity changes the pod template, so the
+	// pod is rescheduled under the new rules.
+	sts.Spec.Template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()
 	return controllerutil.SetControllerReference(instance, sts, r.Scheme)
 }
 

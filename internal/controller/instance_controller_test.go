@@ -1165,6 +1165,19 @@ var _ = Describe("Instance Controller", func() {
 			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
 		})
 
+		It("keeps spec.affinity as given", func() {
+			instance := instanceWithReplicas("test-affinity", replicationVersion, 1, kubebirdv1.ReplicationSpec{})
+			instance.Spec.Affinity = testAntiAffinity(instance.Name)
+			want := instance.Spec.Affinity.DeepCopy()
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+
+			fetched := &kubebirdv1.Instance{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), fetched)).To(Succeed())
+			Expect(fetched.Spec.Affinity).To(Equal(want))
+
+			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
+		})
+
 		It("scales spec.replicas through the scale subresource", func() {
 			instance := instanceWithReplicas("test-replicas-scale", replicationVersion, 1, kubebirdv1.ReplicationSpec{})
 			Expect(k8sClient.Create(ctx, instance)).To(Succeed())

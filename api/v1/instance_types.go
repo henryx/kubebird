@@ -79,6 +79,20 @@ type InstanceSpec struct {
 	// ReplicationSpec. Only takes effect when replicas is greater than 0.
 	// +optional
 	Replication ReplicationSpec `json:"replication,omitzero"`
+
+	// affinity is copied as is into the Firebird pods' spec.affinity, e.g.
+	// a pod anti-affinity keeping the primary and the replicas on different
+	// nodes. Changing it restarts the pods. Kubebird's Firebird pods carry
+	// the labels kubebird.github.io/instance: <name> and
+	// app.kubernetes.io/component: firebird; select on both in a required
+	// pod anti-affinity term: the scheduled backup Jobs' pods carry
+	// kubebird.github.io/instance too and, with a local backup destination,
+	// have to run on the Firebird pod's node, so a term selecting on that
+	// label alone would leave them Pending (the scheduler applies a running
+	// pod's required anti-affinity to the pods coming after it too). The scheduled backup Jobs and the delete-time backup Pod
+	// don't get this affinity: they follow the Firebird pod's volumes.
+	// +optional
+	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 }
 
 // ReplicationMode is how the primary sends its changes to the replicas.
