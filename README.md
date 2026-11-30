@@ -46,8 +46,13 @@
   stop the pod and the databases stay writable throughout; the result is then gzip-compressed when `spec.backup.compress` is `true`. The security database is deliberately excluded from
   these scheduled backups, since Firebird refuses to back it up remotely while the server has it open;
   it stays covered by the `backupOnDelete` backup instead.
-- Surfaces `VERSION`, `STATUS`, `DATABASES`, and `MESSAGE` printer columns on `kubectl get instances`
-  for at-a-glance visibility into each instance's state.
+- Schedules the Firebird pod with the `spec.affinity` you give it (a standard Kubernetes
+  `Affinity`), e.g. to keep an instance's pods on different nodes.
+- Surfaces `VERSION`, `STATUS`, `DATABASES`, `REPLICAS` and `MESSAGE` printer columns on
+  `kubectl get instances` for at-a-glance visibility into each instance's state.
+- Declares read-only replicas (`spec.replicas`, `spec.replication`, Firebird 4.0+) in its API, with
+  the scale subresource (`kubectl scale instance`). Replication itself isn't implemented yet: these
+  fields have no effect for now.
 
 ## Installation
 

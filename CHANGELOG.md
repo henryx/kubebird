@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `spec.affinity`, a standard Kubernetes `Affinity` copied as is into the Firebird pod (e.g. a pod
+  anti-affinity spreading an instance's pods across nodes). Changing it restarts the pod. The
+  scheduled backup Jobs and the delete-time backup Pod don't get it. In a *required* pod
+  anti-affinity term, select on `app.kubernetes.io/component: firebird` as well as
+  `kubebird.github.io/instance`: the backup Jobs' pods carry the instance label too and, with a
+  `local` destination, must run on the Firebird pod's node, so they'd otherwise stay `Pending`.
+- The API for read-only replicas, kept up to date by Firebird's own replication (Firebird 4.0+):
+  `spec.replicas` (0 to 8, not counting the primary) and `spec.replication` (`mode` `sync` or
+  `async`, each replica's `storage`, the `<name>-ro` `service`, and `async`'s archive timeout and
+  ReadWriteMany volume). **Not reconciled yet**: setting them has no effect for now. The CRD
+  refuses `replicas` on a `3.x` version, requires `replication.async` exactly when `mode` is
+  `async`, and refuses changing `mode` while `replicas` is greater than 0. `Instance` gains the
+  scale subresource (`kubectl scale instance <name> --replicas=<n>`) and a `REPLICAS` printer
+  column (`status.replicas`, the number of streaming replicas, `0` until replication is
+  implemented).
+
 ## 0.5.0
 
 ### Added
