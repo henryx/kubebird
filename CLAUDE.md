@@ -36,6 +36,20 @@ spec:
     shadow: # can be omitted if no database below has "shadow: true"
       class: ""
       size: 3Gi
+  replicas: 1 # read-only replicas, not counting the primary; 0 or omitted disables replication. needs Firebird 4.0+, up to 8 (not reconciled yet)
+  replication: # optional; only used when replicas > 0
+    mode: sync # sync (primary pushes every change to each replica, default) or async (journal shipping over an RWX volume). can't change while replicas > 0
+    storage: # each replica's data PVC; defaults to storage.primary
+      class: ""
+      size: 3Gi
+    service: # the "<name>-ro" Service, load-balancing across the replicas
+      type: ClusterIP
+      port: 3050
+    async: # required with mode: async, refused otherwise
+      archiveTimeoutSeconds: 60 # seconds before a partial journal segment is archived; defaults to 60
+      storage: # the "<name>-replication" PVC; its storage class must support ReadWriteMany
+        class: ""
+        size: 5Gi
   authentication: # optional; if omitted, a "<name>-user-sysdba" secret is generated
     sysdba:
       secretRef: "" # if empty, defaults to "<name>-user-sysdba"
@@ -258,6 +272,10 @@ A `kubebird.github.io/finalizer` finalizer lets Reconcile observe deletion, log 
   - `hasBackupDestination` replaces `backupVolumeSpec != nil` for deletion, `startMajorUpgrade`, `reconcileScheduledBackups`, restores, orphan warnings and the security database init. CEL on `BackupSpec`: `mode.type: physical` with an `s3` entry needs a `local` one (`nbackup`/`-action_nbak` only write server-side files). Confirmed against 3.0.14, 4.0.3 and 5.0.4: `fbsvcmgr -action_nbak -nbk_file stdout` exits 0 and records a level 0 in `RDB$BACKUP_HISTORY`, but the data goes to the server process's own stdout and is lost; a remote `nbackup -B 0 host:<db> stdout` fails with "nbackup needs local access to database file"; only a local `nbackup` run inside the Firebird container writes the backup to stdout (not restore-tested).
 - Every script was also run for real (rendered, against Silo, with the AWS CLI 2.42.6 and 5.0.4 images): the staged upload with prune of planted expired objects/partials/claims/pools, base upload, both bootstraps, both streaming scripts (three concurrent runs, a wrong password) and their restores. Not testable here: the ambient credential chain, and real regions (Silo ignores them).
 - Testing: `instance_backup_s3_script_test.go` runs every rendered script under `sh` with a stub `aws` on `PATH` (`awsStub`: objects are files under `$STUB_S3`, `put-object --if-none-match` is atomic through noclobber, `list-objects-v2` prints tab-separated keys or `None`, `sync` honours `--exclude` with `*` matching `/`, `STUB_FAIL_<OPERATION>` fails one: HEAD, PUT, LIST, MB, CP, MV, RM, SYNC) and a stub `gbak` (`gbakStub`, failing on `STUB_GBAK_FAIL` after printing part of a backup), the volumes and `/tmp` moved into temp dirs (`s3ScriptRun`), asserting the resulting objects: the staged upload (sync, in-flight run excluded, prune of expired objects, pools, partials and claims, foreign names kept; no prune after a failed sync or listing), the base upload (replaces, keeps others, fails on sync/mb), the bootstrap in both modes (restores without `.partial`, nothing to restore, no partial `base/` after a failed download, fails on a failed listing, skips a non-empty `base/` or the marker), `s3ClaimTimestampScript` (skips taken/claimed timestamps, drops its claim, fails on other errors, three concurrent runs get distinct timestamps), and both streaming scripts (content, gzip, version metadata, no object and no prune after a failed gbak, failed rename, missing security database). `instance_backup_s3_stream_test.go` (plain) covers `s3Streaming`/`hasBackupDestination`, `reconcileS3Restore`'s paths that don't exec, `awsInstallScript` (follows the symlink, copies the distribution with its CA bundle), and the StatefulSet (`emptyDir`, primary mounted read-only into `backup-restore`), CronJob (no affinity, no PVC) and backup Pod builders (`checkStreamingPod`: `aws-install`, the copied CLI used). `instance_backup_s3_test.go` (plain, fake client) covers `s3Destination`, `s3EndpointURL`/`s3URI`/`s3KeyPrefix`, `s3SetupScript`/`awsCommand`, `backupFirebirdVersion`, `awsEnv`, the StatefulSet/CronJob/backup Pod container splits, `podFailureReason` on an initContainer and `reconcileS3Secrets`. envtest `Context("When validating an s3 backup destination", ...)` covers the CEL rules (an `s3` entry alone accepted, physical mode with it refused) and bucket pattern. e2e: `instanceS3BackupSpecs` and `instanceS3StreamingBackupSpecs`.
+
+#### 11. Read-only replicas (`spec.replicas`, `spec.replication`): API only
+
+The API for read-only replicas through Firebird's own replication (4.0+) is in place, but nothing reconciles it yet: the plan is in `TODO.md`. Agreed with the user: `spec.replicas` (0-8, not counting the primary; `+kubebuilder:subresource:scale`, so `kubectl scale instance` works) and `spec.replication` (`mode` sync/async, default sync; `storage`, defaulting to `storage.primary`; `service` for `<name>-ro`; `async.archiveTimeoutSeconds`/`async.storage`, an RWX volume). CEL: `replicas > 0` refused when `version` starts with `3.` (a reconcile-time check from `status.firebirdVersion` is still to come, for tags like `latest`); `async` set exactly when `mode: async`; the effective mode (unset = sync) can't change while `oldSelf.replicas > 0`, a transition rule on `InstanceSpec`, since one on `ReplicationSpec` wouldn't run when `replication` was omitted before. `status.replicas` is the count of streaming replicas (the scale subresource's status path, and a printer column), per-replica details in `status.replication.replicas[]` (`Pending`/`Seeding`/`Streaming`/`Failed`), plus `status.replication.publishedDatabases`. Like `spec.service`, an omitted `replication.service` gets no CRD defaults (`omitzero`), so the controller must default it. envtest: `Context("When validating spec.replicas and spec.replication", ...)`.
 
 ### e2e coverage
 

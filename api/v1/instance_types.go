@@ -27,6 +27,8 @@ import (
 // +kubebuilder:validation:XValidation:rule="!self.databases.exists(d, d.shadow) || has(self.storage.shadow)",message="storage.shadow is required when any database has shadow enabled"
 // +kubebuilder:validation:XValidation:rule="!has(self.backup) || !self.backup.enabled || size(self.backup.destinations) > 0",message="backup.destinations must contain at least one entry when backup.enabled is true"
 // +kubebuilder:validation:XValidation:rule="self.databases.all(d, !has(d.owner) || d.owner == 'sysdba' || d.owner == 'SYSDBA' || (has(self.authentication) && d.owner in self.authentication))",message="databases[].owner must be sysdba or a user declared in authentication"
+// +kubebuilder:validation:XValidation:rule="!has(self.replicas) || self.replicas == 0 || !self.version.startsWith('3.')",message="replicas needs Firebird 4.0 or later: Firebird 3 has no replication"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.replicas) || oldSelf.replicas == 0 || (has(self.replication) && has(self.replication.mode) ? self.replication.mode : 'sync') == (has(oldSelf.replication) && has(oldSelf.replication.mode) ? oldSelf.replication.mode : 'sync')",message="replication.mode can't change while replicas is greater than 0: scale the replicas to 0 first"
 type InstanceSpec struct {
 	// image is the container image used to run the Firebird instance.
 	// +kubebuilder:validation:Required
@@ -63,6 +65,82 @@ type InstanceSpec struct {
 	// backup configures backing up the instance's databases.
 	// +optional
 	Backup BackupSpec `json:"backup,omitzero"`
+
+	// replicas is the number of read-only replicas of the instance, not
+	// counting the primary, kept up to date by Firebird's own replication
+	// (see replication). Needs Firebird 4.0 or later. 0 (the default)
+	// disables replication.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=8
+	// +optional
+	Replicas int32 `json:"replicas,omitempty"`
+
+	// replication configures how the replicas are kept up to date; see
+	// ReplicationSpec. Only takes effect when replicas is greater than 0.
+	// +optional
+	Replication ReplicationSpec `json:"replication,omitzero"`
+}
+
+// ReplicationMode is how the primary sends its changes to the replicas.
+// +kubebuilder:validation:Enum=sync;async
+type ReplicationMode string
+
+const (
+	// ReplicationModeSync has the primary push every change to each replica
+	// over the network, a commit waiting until every replica has it.
+	ReplicationModeSync ReplicationMode = "sync"
+	// ReplicationModeAsync has the primary archive its replication journal
+	// on a shared ReadWriteMany volume, which the replicas apply from.
+	ReplicationModeAsync ReplicationMode = "async"
+)
+
+// ReplicationSpec configures how an instance's read-only replicas are kept
+// up to date with the primary, through Firebird's own replication.
+// +kubebuilder:validation:XValidation:rule="(has(self.mode) && self.mode == 'async') == has(self.async)",message="replication.async must be set exactly when replication.mode is async"
+type ReplicationSpec struct {
+	// mode is sync (the default: the primary pushes every change to each
+	// replica, so every commit waits on the replicas, and needs nothing
+	// else) or async (journal shipping through the volume configured in
+	// async, which needs a StorageClass supporting ReadWriteMany). Can't
+	// change while replicas is greater than 0: scale the replicas to 0
+	// first.
+	// +kubebuilder:default=sync
+	// +optional
+	Mode ReplicationMode `json:"mode,omitempty"`
+
+	// storage is each replica's own data volume. Defaults to the class and
+	// size of storage.primary.
+	// +optional
+	Storage *StorageVolumeSpec `json:"storage,omitempty"`
+
+	// service configures the "<name>-ro" Service, load-balancing across the
+	// replicas.
+	// +optional
+	Service ServiceSpec `json:"service,omitzero"`
+
+	// async configures async replication. Required when mode is async,
+	// refused otherwise.
+	// +optional
+	Async *AsyncReplicationSpec `json:"async,omitempty"`
+}
+
+// AsyncReplicationSpec configures async replication: the primary archives
+// its replication journal segments on a shared volume, and every replica
+// applies them from it.
+type AsyncReplicationSpec struct {
+	// archiveTimeoutSeconds is how long the primary waits before archiving
+	// a journal segment that isn't full yet, and so how far behind the
+	// replicas can fall when there's little traffic.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=60
+	// +optional
+	ArchiveTimeoutSeconds int32 `json:"archiveTimeoutSeconds,omitempty"`
+
+	// storage is the "<name>-replication" volume holding the archived
+	// journal segments and the replicas' seeds, mounted by the primary and
+	// every replica. Its StorageClass must support ReadWriteMany.
+	// +kubebuilder:validation:Required
+	Storage StorageVolumeSpec `json:"storage"`
 }
 
 // DatabaseSpec defines a single database to create on the instance.
@@ -564,6 +642,63 @@ type InstanceStatus struct {
 	// +listMapKey=name
 	// +optional
 	Users []UserStatus `json:"users,omitempty"`
+
+	// replicas is the number of replicas currently streaming, i.e. up to
+	// date with the primary. It's the scale subresource's status replicas.
+	// +optional
+	Replicas int32 `json:"replicas"`
+
+	// replication tracks the replicas while spec.replicas is greater than
+	// 0, or while there are replicas left to remove.
+	// +optional
+	Replication *ReplicationStatus `json:"replication,omitempty"`
+}
+
+// ReplicationStatus describes the replication of an instance.
+type ReplicationStatus struct {
+	// publishedDatabases lists the databases (the security database
+	// included) already published for replication on the primary, so each
+	// is only published once.
+	// +optional
+	PublishedDatabases []string `json:"publishedDatabases,omitempty"`
+
+	// replicas lists every replica and how far it is in following the
+	// primary.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Replicas []ReplicaStatus `json:"replicas,omitempty"`
+}
+
+// ReplicaState is how far a replica is in following the primary.
+// +kubebuilder:validation:Enum=Pending;Seeding;Streaming;Failed
+type ReplicaState string
+
+const (
+	// ReplicaStatePending waits for the replica's pod to be ready.
+	ReplicaStatePending ReplicaState = "Pending"
+	// ReplicaStateSeeding copies the primary's databases onto the replica.
+	ReplicaStateSeeding ReplicaState = "Seeding"
+	// ReplicaStateStreaming applies the primary's changes as they happen.
+	ReplicaStateStreaming ReplicaState = "Streaming"
+	// ReplicaStateFailed lost the primary's changes and has to be seeded
+	// again.
+	ReplicaStateFailed ReplicaState = "Failed"
+)
+
+// ReplicaStatus describes one replica.
+type ReplicaStatus struct {
+	// name is the replica's pod name, e.g. "test-replica-0".
+	Name string `json:"name"`
+	// state is how far the replica is in following the primary.
+	State ReplicaState `json:"state"`
+	// databases lists the databases already seeded on the replica.
+	// +optional
+	Databases []string `json:"databases,omitempty"`
+	// message is a human-readable detail of the state, e.g. why the replica
+	// failed.
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // UserStatus records a regular user Kubebird manages in the security
@@ -610,9 +745,11 @@ type UpgradeStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.replicas
 // +kubebuilder:printcolumn:name="Version",type=string,JSONPath=".spec.version"
 // +kubebuilder:printcolumn:name="Status",type=string,JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="Databases",type=integer,JSONPath=".status.databaseCount"
+// +kubebuilder:printcolumn:name="Replicas",type=integer,JSONPath=".status.replicas"
 // +kubebuilder:printcolumn:name="Message",type=string,JSONPath=".status.message"
 
 // Instance is the Schema for the instances API

@@ -27,6 +27,9 @@ spec:
     - jsonPath: .status.databaseCount
       name: Databases
       type: integer
+    - jsonPath: .status.replicas
+      name: Replicas
+      type: integer
     - jsonPath: .status.message
       name: Message
       type: string
@@ -416,6 +419,119 @@ spec:
                   instance.
                 minLength: 1
                 type: string
+              replicas:
+                description: |-
+                  replicas is the number of read-only replicas of the instance, not
+                  counting the primary, kept up to date by Firebird's own replication
+                  (see replication). Needs Firebird 4.0 or later. 0 (the default)
+                  disables replication.
+                format: int32
+                maximum: 8
+                minimum: 0
+                type: integer
+              replication:
+                description: |-
+                  replication configures how the replicas are kept up to date; see
+                  ReplicationSpec. Only takes effect when replicas is greater than 0.
+                properties:
+                  async:
+                    description: |-
+                      async configures async replication. Required when mode is async,
+                      refused otherwise.
+                    properties:
+                      archiveTimeoutSeconds:
+                        default: 60
+                        description: |-
+                          archiveTimeoutSeconds is how long the primary waits before archiving
+                          a journal segment that isn't full yet, and so how far behind the
+                          replicas can fall when there's little traffic.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      storage:
+                        description: |-
+                          storage is the "<name>-replication" volume holding the archived
+                          journal segments and the replicas' seeds, mounted by the primary and
+                          every replica. Its StorageClass must support ReadWriteMany.
+                        properties:
+                          class:
+                            description: |-
+                              class is the StorageClass name to use. If empty, the cluster's
+                              default StorageClass is used.
+                            type: string
+                          size:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: size is the requested volume size.
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                        required:
+                        - size
+                        type: object
+                    required:
+                    - storage
+                    type: object
+                  mode:
+                    default: sync
+                    description: |-
+                      mode is sync (the default: the primary pushes every change to each
+                      replica, so every commit waits on the replicas, and needs nothing
+                      else) or async (journal shipping through the volume configured in
+                      async, which needs a StorageClass supporting ReadWriteMany). Can't
+                      change while replicas is greater than 0: scale the replicas to 0
+                      first.
+                    enum:
+                    - sync
+                    - async
+                    type: string
+                  service:
+                    description: |-
+                      service configures the "<name>-ro" Service, load-balancing across the
+                      replicas.
+                    properties:
+                      port:
+                        default: 3050
+                        description: port is the port the Service exposes the instance
+                          on.
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                      type:
+                        default: ClusterIP
+                        description: type is the Service type.
+                        enum:
+                        - ClusterIP
+                        - NodePort
+                        - LoadBalancer
+                        type: string
+                    type: object
+                  storage:
+                    description: |-
+                      storage is each replica's own data volume. Defaults to the class and
+                      size of storage.primary.
+                    properties:
+                      class:
+                        description: |-
+                          class is the StorageClass name to use. If empty, the cluster's
+                          default StorageClass is used.
+                        type: string
+                      size:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: size is the requested volume size.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    required:
+                    - size
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: replication.async must be set exactly when replication.mode
+                    is async
+                  rule: (has(self.mode) && self.mode == 'async') == has(self.async)
               service:
                 description: service configures the Service exposing the instance.
                 properties:
@@ -503,6 +619,14 @@ spec:
             - message: databases[].owner must be sysdba or a user declared in authentication
               rule: self.databases.all(d, !has(d.owner) || d.owner == 'sysdba' ||
                 d.owner == 'SYSDBA' || (has(self.authentication) && d.owner in self.authentication))
+            - message: 'replicas needs Firebird 4.0 or later: Firebird 3 has no replication'
+              rule: '!has(self.replicas) || self.replicas == 0 || !self.version.startsWith(''3.'')'
+            - message: 'replication.mode can''t change while replicas is greater than
+                0: scale the replicas to 0 first'
+              rule: '!has(oldSelf.replicas) || oldSelf.replicas == 0 || (has(self.replication)
+                && has(self.replication.mode) ? self.replication.mode : ''sync'')
+                == (has(oldSelf.replication) && has(oldSelf.replication.mode) ? oldSelf.replication.mode
+                : ''sync'')'
           status:
             description: status defines the observed state of Instance
             properties:
@@ -618,6 +742,64 @@ spec:
                   being upgraded to a new Firebird major version (see upgrade), or
                   "Deleting" while owned resources are being garbage collected.
                 type: string
+              replicas:
+                description: |-
+                  replicas is the number of replicas currently streaming, i.e. up to
+                  date with the primary. It's the scale subresource's status replicas.
+                format: int32
+                type: integer
+              replication:
+                description: |-
+                  replication tracks the replicas while spec.replicas is greater than
+                  0, or while there are replicas left to remove.
+                properties:
+                  publishedDatabases:
+                    description: |-
+                      publishedDatabases lists the databases (the security database
+                      included) already published for replication on the primary, so each
+                      is only published once.
+                    items:
+                      type: string
+                    type: array
+                  replicas:
+                    description: |-
+                      replicas lists every replica and how far it is in following the
+                      primary.
+                    items:
+                      description: ReplicaStatus describes one replica.
+                      properties:
+                        databases:
+                          description: databases lists the databases already seeded
+                            on the replica.
+                          items:
+                            type: string
+                          type: array
+                        message:
+                          description: |-
+                            message is a human-readable detail of the state, e.g. why the replica
+                            failed.
+                          type: string
+                        name:
+                          description: name is the replica's pod name, e.g. "test-replica-0".
+                          type: string
+                        state:
+                          description: state is how far the replica is in following
+                            the primary.
+                          enum:
+                          - Pending
+                          - Seeding
+                          - Streaming
+                          - Failed
+                          type: string
+                      required:
+                      - name
+                      - state
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                type: object
               upgrade:
                 description: |-
                   upgrade tracks an upgrade of spec.version to a new Firebird major
@@ -689,5 +871,8 @@ spec:
     served: true
     storage: true
     subresources:
+      scale:
+        specReplicasPath: .spec.replicas
+        statusReplicasPath: .status.replicas
       status: {}
 {{- end }}

@@ -185,6 +185,20 @@ spec:
     shadow: # can be omitted if no database below has "shadow: true"
       class: ""
       size: 3Gi
+  replicas: 1 # read-only replicas, not counting the primary; 0 or omitted disables replication. needs Firebird 4.0+, up to 8 (not reconciled yet)
+  replication: # optional; only used when replicas > 0
+    mode: sync # sync (primary pushes every change to each replica, default) or async (journal shipping over an RWX volume). can't change while replicas > 0
+    storage: # each replica's data PVC; defaults to storage.primary
+      class: ""
+      size: 3Gi
+    service: # the "<name>-ro" Service, load-balancing across the replicas
+      type: ClusterIP
+      port: 3050
+    async: # required with mode: async, refused otherwise
+      archiveTimeoutSeconds: 60 # seconds before a partial journal segment is archived; defaults to 60
+      storage: # the "<name>-replication" PVC; its storage class must support ReadWriteMany
+        class: ""
+        size: 5Gi
   authentication:
     sysdba:
       secretRef: "" # if empty, password is generated randomically

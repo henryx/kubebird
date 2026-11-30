@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -1065,6 +1066,118 @@ var _ = Describe("Instance Controller", func() {
 				ForcePathStyle: true,
 			}})
 			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
+		})
+	})
+
+	Context("When validating spec.replicas and spec.replication", func() {
+		ctx := context.Background()
+
+		const replicationVersion = "4.0.3"
+
+		volume := kubebirdv1.StorageVolumeSpec{Size: apiresource.MustParse("1Gi")}
+		instanceWithReplicas := func(name, version string, replicas int32, replication kubebirdv1.ReplicationSpec) *kubebirdv1.Instance {
+			return &kubebirdv1.Instance{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resourceNamespace},
+				Spec: kubebirdv1.InstanceSpec{
+					Image:       testImage,
+					Version:     version,
+					Databases:   []kubebirdv1.DatabaseSpec{{Name: testDatabaseName}},
+					Storage:     kubebirdv1.StorageSpec{Primary: volume},
+					Replicas:    replicas,
+					Replication: replication,
+				},
+			}
+		}
+
+		It("rejects replicas on Firebird 3, and accepts none there", func() {
+			err := k8sClient.Create(ctx, instanceWithReplicas("test-replicas-fb3", testVersion, 1, kubebirdv1.ReplicationSpec{}))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("replicas needs Firebird 4.0 or later"))
+
+			instance := instanceWithReplicas("test-replicas-fb3-none", testVersion, 0, kubebirdv1.ReplicationSpec{})
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
+		})
+
+		It("rejects more than 8 replicas", func() {
+			err := k8sClient.Create(ctx, instanceWithReplicas("test-replicas-many", replicationVersion, 9, kubebirdv1.ReplicationSpec{}))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.replicas"))
+		})
+
+		It("requires replication.async exactly when replication.mode is async", func() {
+			err := k8sClient.Create(ctx, instanceWithReplicas("test-replicas-async-missing", replicationVersion, 1,
+				kubebirdv1.ReplicationSpec{Mode: kubebirdv1.ReplicationModeAsync}))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("replication.async must be set exactly when replication.mode is async"))
+
+			err = k8sClient.Create(ctx, instanceWithReplicas("test-replicas-sync-async", replicationVersion, 1,
+				kubebirdv1.ReplicationSpec{Async: &kubebirdv1.AsyncReplicationSpec{Storage: volume}}))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("replication.async must be set exactly when replication.mode is async"))
+		})
+
+		It("defaults replication.mode to sync and async.archiveTimeoutSeconds to 60", func() {
+			syncInstance := instanceWithReplicas("test-replicas-sync", replicationVersion, 2,
+				kubebirdv1.ReplicationSpec{Storage: &volume})
+			Expect(k8sClient.Create(ctx, syncInstance)).To(Succeed())
+			Expect(syncInstance.Spec.Replication.Mode).To(Equal(kubebirdv1.ReplicationModeSync))
+			Expect(k8sClient.Delete(ctx, syncInstance)).To(Succeed())
+
+			asyncInstance := instanceWithReplicas("test-replicas-async", replicationVersion, 1, kubebirdv1.ReplicationSpec{
+				Mode:  kubebirdv1.ReplicationModeAsync,
+				Async: &kubebirdv1.AsyncReplicationSpec{Storage: volume},
+			})
+			Expect(k8sClient.Create(ctx, asyncInstance)).To(Succeed())
+			Expect(asyncInstance.Spec.Replication.Async.ArchiveTimeoutSeconds).To(Equal(int32(60)))
+			Expect(k8sClient.Delete(ctx, asyncInstance)).To(Succeed())
+		})
+
+		It("refuses changing replication.mode while replicas is greater than 0, and allows it once scaled to 0", func() {
+			// No replication section at all: the mode is the implicit sync.
+			instance := instanceWithReplicas("test-replicas-mode-change", replicationVersion, 1, kubebirdv1.ReplicationSpec{})
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+
+			toAsync := func(instance *kubebirdv1.Instance) {
+				instance.Spec.Replication.Mode = kubebirdv1.ReplicationModeAsync
+				instance.Spec.Replication.Async = &kubebirdv1.AsyncReplicationSpec{Storage: volume}
+			}
+			changed := instance.DeepCopy()
+			toAsync(changed)
+			err := k8sClient.Update(ctx, changed)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("replication.mode can't change while replicas is greater than 0"))
+
+			// Scaling to 0 and switching in the same update is still refused.
+			changed = instance.DeepCopy()
+			changed.Spec.Replicas = 0
+			toAsync(changed)
+			Expect(k8sClient.Update(ctx, changed)).NotTo(Succeed())
+
+			instance.Spec.Replicas = 0
+			Expect(k8sClient.Update(ctx, instance)).To(Succeed())
+			toAsync(instance)
+			Expect(k8sClient.Update(ctx, instance)).To(Succeed())
+			instance.Spec.Replicas = 1
+			Expect(k8sClient.Update(ctx, instance)).To(Succeed())
+
+			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
+		})
+
+		It("scales spec.replicas through the scale subresource", func() {
+			instance := instanceWithReplicas("test-replicas-scale", replicationVersion, 1, kubebirdv1.ReplicationSpec{})
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+
+			scale := &autoscalingv1.Scale{}
+			Expect(k8sClient.SubResource("scale").Get(ctx, instance, scale)).To(Succeed())
+			Expect(scale.Spec.Replicas).To(Equal(int32(1)))
+
+			scale.Spec.Replicas = 3
+			Expect(k8sClient.SubResource("scale").Update(ctx, instance, client.WithSubResourceBody(scale))).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+			Expect(instance.Spec.Replicas).To(Equal(int32(3)))
+
 			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
 		})
 	})
