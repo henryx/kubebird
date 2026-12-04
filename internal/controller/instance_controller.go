@@ -102,6 +102,10 @@ type InstanceReconciler struct {
 	// pod to provision databases; see reconcileDatabases.
 	RestConfig *rest.Config
 	ClientSet  kubernetes.Interface
+
+	// newExecutor creates pod exec executors; nil means
+	// remotecommand.NewSPDYExecutor. Replaced by tests.
+	newExecutor executorFactory
 }
 
 // +kubebuilder:rbac:groups=kubebird.github.io,namespace=kubebird-system,resources=instances,verbs=get;list;watch;create;update;patch;delete

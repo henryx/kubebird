@@ -17,13 +17,11 @@ limitations under the License.
 package controller
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
 	"path"
 	"regexp"
 	"slices"
@@ -34,8 +32,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/tools/remotecommand"
 	utilexec "k8s.io/client-go/util/exec"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -465,99 +461,6 @@ if [ ! -f %[1]q ]; then
 fi
 `, dst, securityDatabaseImageDefaultPath(instance), instanceBackupDir(), major, binGbak,
 		migrated, source, binIsql, flagUser, sysdbaUsername, fmt.Sprintf(securityMigrationScript, source))
-}
-
-// execInPod runs command inside the firebird container of podName, with
-// no stdin, and discards its stdout. Never put a password in command: use
-// execInPodWithSecrets instead.
-func (r *InstanceReconciler) execInPod(ctx context.Context, namespace, podName string, command []string) error {
-	_, err := r.execInPodOutput(ctx, namespace, podName, command, "")
-	return err
-}
-
-// execInPodOutput behaves like execInPod, but pipes stdin in as the
-// command's stdin and returns its stdout instead of discarding it.
-func (r *InstanceReconciler) execInPodOutput(ctx context.Context, namespace, podName string, command []string, stdin string) (string, error) {
-	req := r.ClientSet.CoreV1().RESTClient().Post().
-		Resource("pods").
-		Namespace(namespace).
-		Name(podName).
-		SubResource("exec")
-	req.VersionedParams(&corev1.PodExecOptions{
-		Container: containerName,
-		Command:   command,
-		Stdin:     true,
-		Stdout:    true,
-		Stderr:    true,
-	}, scheme.ParameterCodec)
-
-	executor, err := remotecommand.NewSPDYExecutor(r.RestConfig, http.MethodPost, req.URL())
-	if err != nil {
-		return "", fmt.Errorf("failed to create exec executor: %w", err)
-	}
-
-	var stdout, stderr bytes.Buffer
-	if err := executor.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdin:  strings.NewReader(stdin),
-		Stdout: &stdout,
-		Stderr: &stderr,
-	}); err != nil {
-		return "", fmt.Errorf("exec failed: %w (stderr: %s)", err, stderr.String())
-	}
-	return stdout.String(), nil
-}
-
-// secret is an exec argument, such as a password, that must not be sent as
-// part of the exec request (see secretCommand).
-type secret string
-
-// secretCommand renders args, each a string or a secret, as the command
-// and stdin prefix to exec. A pod exec's command travels in the request
-// URL's query string, which API server audit logs record from the Metadata
-// level up, so a password passed as a plain argument would end up there.
-// Each secret is instead written to stdin, one per line, read back by a
-// wrapping sh and passed on to the program as an argument from there. The
-// program's own stdin (e.g. an isql script) follows the secrets: sh's read
-// takes a pipe one byte at a time, so it stops right after the last
-// secret's line and leaves the rest to the program it execs.
-func secretCommand(args ...any) ([]string, string, error) {
-	var script, stdin strings.Builder
-	argv := make([]string, 0, len(args))
-	n := 0
-	for _, arg := range args {
-		switch v := arg.(type) {
-		case string:
-			argv = append(argv, shellQuote(v))
-		case secret:
-			if strings.ContainsAny(string(v), "\r\n") {
-				return nil, "", errors.New("a password can't contain a line break")
-			}
-			n++
-			fmt.Fprintf(&script, "IFS= read -r S%d || { echo 'failed to read a secret from stdin' >&2; exit 1; }\n", n)
-			stdin.WriteString(string(v) + "\n")
-			argv = append(argv, fmt.Sprintf(`"$S%d"`, n))
-		default:
-			return nil, "", fmt.Errorf("unsupported exec argument type %T", arg)
-		}
-	}
-	script.WriteString("exec " + strings.Join(argv, " ") + "\n")
-	return []string{"sh", "-c", script.String()}, stdin.String(), nil
-}
-
-// shellQuote single-quotes s for sh.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-// execInPodWithSecrets runs args (see secretCommand) inside the firebird
-// container of podName, with stdin as the program's own stdin, and returns
-// its stdout.
-func (r *InstanceReconciler) execInPodWithSecrets(ctx context.Context, namespace, podName, stdin string, args ...any) (string, error) {
-	command, secrets, err := secretCommand(args...)
-	if err != nil {
-		return "", err
-	}
-	return r.execInPodOutput(ctx, namespace, podName, command, secrets+stdin)
 }
 
 // orphanedBackups lists the databases whose backup file sits in the
