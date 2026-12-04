@@ -1692,8 +1692,10 @@ spec:
                       description: ReplicaStatus describes one replica.
                       properties:
                         databases:
-                          description: databases lists the databases already seeded
-                            on the replica.
+                          description: |-
+                            databases lists the databases (the security database included)
+                            already seeded on the replica, by file name. The primary only
+                            replicates these to it, plus those of a seed in progress.
                           items:
                             type: string
                           type: array
@@ -1722,6 +1724,47 @@ spec:
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                  seed:
+                    description: |-
+                      seed is the seed in progress, if any: the databases being copied to
+                      each replica while the primary's server is stopped.
+                    properties:
+                      replicas:
+                        description: |-
+                          replicas lists every replica being seeded, with the databases copied
+                          to it.
+                        items:
+                          description: ReplicaSeedTarget is one replica being seeded.
+                          properties:
+                            databases:
+                              description: |-
+                                databases lists the databases (the security database included)
+                                copied to the replica by this seed, by file name.
+                              items:
+                                type: string
+                              type: array
+                            name:
+                              description: name is the replica's pod name, e.g. "test-replica-0".
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                    required:
+                    - replicas
+                    type: object
+                  seedID:
+                    description: |-
+                      seedID identifies the latest seed of replicas from the primary, in
+                      progress or finished. The primary's pod template carries it, so
+                      starting a seed restarts the primary into a copy window, while
+                      finishing one doesn't restart it again. Random rather than a counter,
+                      so it never matches a marker left on the primary's volume by an
+                      earlier seed.
+                    type: string
                 type: object
               upgrade:
                 description: |-

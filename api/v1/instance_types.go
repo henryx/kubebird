@@ -682,6 +682,39 @@ type ReplicationStatus struct {
 	// +listMapKey=name
 	// +optional
 	Replicas []ReplicaStatus `json:"replicas,omitempty"`
+
+	// seedID identifies the latest seed of replicas from the primary, in
+	// progress or finished. The primary's pod template carries it, so
+	// starting a seed restarts the primary into a copy window, while
+	// finishing one doesn't restart it again. Random rather than a counter,
+	// so it never matches a marker left on the primary's volume by an
+	// earlier seed.
+	// +optional
+	SeedID string `json:"seedID,omitempty"`
+
+	// seed is the seed in progress, if any: the databases being copied to
+	// each replica while the primary's server is stopped.
+	// +optional
+	Seed *ReplicaSeed `json:"seed,omitempty"`
+}
+
+// ReplicaSeed is a seed of replicas in progress.
+type ReplicaSeed struct {
+	// replicas lists every replica being seeded, with the databases copied
+	// to it.
+	// +listType=map
+	// +listMapKey=name
+	Replicas []ReplicaSeedTarget `json:"replicas"`
+}
+
+// ReplicaSeedTarget is one replica being seeded.
+type ReplicaSeedTarget struct {
+	// name is the replica's pod name, e.g. "test-replica-0".
+	Name string `json:"name"`
+	// databases lists the databases (the security database included)
+	// copied to the replica by this seed, by file name.
+	// +optional
+	Databases []string `json:"databases,omitempty"`
 }
 
 // ReplicaState is how far a replica is in following the primary.
@@ -692,6 +725,8 @@ const (
 	// ReplicaStatePending waits for the replica's pod to be ready.
 	ReplicaStatePending ReplicaState = "Pending"
 	// ReplicaStateSeeding copies the primary's databases onto the replica.
+	// The primary's replication.conf already lists it for them, so it
+	// streams as soon as the primary's server starts again.
 	ReplicaStateSeeding ReplicaState = "Seeding"
 	// ReplicaStateStreaming applies the primary's changes as they happen.
 	ReplicaStateStreaming ReplicaState = "Streaming"
@@ -706,7 +741,9 @@ type ReplicaStatus struct {
 	Name string `json:"name"`
 	// state is how far the replica is in following the primary.
 	State ReplicaState `json:"state"`
-	// databases lists the databases already seeded on the replica.
+	// databases lists the databases (the security database included)
+	// already seeded on the replica, by file name. The primary only
+	// replicates these to it, plus those of a seed in progress.
 	// +optional
 	Databases []string `json:"databases,omitempty"`
 	// message is a human-readable detail of the state, e.g. why the replica

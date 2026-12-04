@@ -197,7 +197,7 @@ func TestReconcileReplicas(t *testing.T) {
 		t.Errorf("headless Service: %v", err)
 	}
 	replicas := instance.Status.Replication.Replicas
-	if len(replicas) != 2 || replicas[0].Name != testReplica0 || replicas[1].Name != "test-replica-1" ||
+	if len(replicas) != 2 || replicas[0].Name != testReplica0 || replicas[1].Name != testReplica1 ||
 		replicas[0].State != kubebirdv1.ReplicaStatePending {
 		t.Errorf("status.replication.replicas = %+v, want test-replica-0 and -1 Pending", replicas)
 	}
