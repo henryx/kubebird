@@ -84,7 +84,8 @@ func statefulSetFirebirdVersion(sts *appsv1.StatefulSet) string {
 //     subdirectory. Like the deletion flow, every step is driven by the
 //     cluster's state, waiting (see waitingError) until it's done.
 //  2. Releasing: status.databases is cleared, then the primary and shadow
-//     PVCs are deleted and waited for.
+//     PVCs are deleted and waited for. Moving on to Restoring also clears
+//     status.replication.seedID (forgetReplicaSeed).
 //  3. Restoring: reconcileInstance carries on as for a new Instance on
 //     spec.version: it recreates the PVCs and moves the StatefulSet to the
 //     new version, whose security-database-init restores the security
@@ -146,6 +147,10 @@ func (r *InstanceReconciler) reconcileMajorUpgrade(ctx context.Context, instance
 		}
 		logf.FromContext(ctx).Info("Starting the upgraded Firebird version on fresh storage",
 			"from", upgrade.FromVersion, "to", upgrade.ToVersion)
+		// The fresh primary PVC holds no replica seed's done marker, so
+		// the seed ID goes in the same write, before the StatefulSet
+		// starts on it.
+		forgetReplicaSeed(instance)
 		if err := r.setUpgradeStage(ctx, instance, kubebirdv1.UpgradeStageRestoring); err != nil {
 			return true, err
 		}
