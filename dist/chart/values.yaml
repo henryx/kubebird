@@ -35,6 +35,9 @@ manager:
   ##
   args:
     - --leader-elect
+    # How often an Instance with replicas is checked for replicas that
+    # missed the primary's changes (default 30s, at least 1s):
+    # - --replication-log-poll-interval=30s
 
   ## Environment variables. WATCH_NAMESPACE is always set, from
   ## watchNamespaces above: don't set it here.

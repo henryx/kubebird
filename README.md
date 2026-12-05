@@ -402,7 +402,9 @@ With sync replication (confirmed against Firebird 4.0.3 and 5.0.4), a replica th
 reach (e.g. restarted by a node drain or an eviction) never fails the primary's commits, but misses
 whatever changed meanwhile. The primary logs it in its `replication.log`, which Kubebird keeps on
 the primary's PVC (`.kubebird-replication.log`, mounted at `/opt/firebird/replication.log`) and
-reads every 30 seconds while there are replicas. A replica it names is set `Failed` (with the error
+reads every 30 seconds while there are replicas (the manager's `--replication-log-poll-interval`
+flag, at least `1s`; with the Helm chart, add it to `manager.args`, e.g.
+`--replication-log-poll-interval=2m`). A replica it names is set `Failed` (with the error
 in its message), taken out of `<name>-ro` and of the primary's `replication.conf` (restarting the
 primary), and seeded again with every database once its pod is back. A seed's target named there
 before the primary stopped for its copy gets every database copied too.

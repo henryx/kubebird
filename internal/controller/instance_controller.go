@@ -114,6 +114,12 @@ type InstanceReconciler struct {
 	// returns; nil (outside a manager) means none is triggered.
 	seeds      seedRuns
 	seedEvents chan event.GenericEvent
+
+	// ReplicationLogPollInterval is how often an Instance with replicas is
+	// reconciled to read the primary's replication.log (see
+	// reconcileReplicationLog); zero means
+	// DefaultReplicationLogPollInterval.
+	ReplicationLogPollInterval time.Duration
 }
 
 // +kubebuilder:rbac:groups=kubebird.github.io,namespace=kubebird-system,resources=instances,verbs=get;list;watch;create;update;patch;delete
@@ -169,7 +175,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if reconcileErr != nil {
 		return ctrl.Result{}, reconcileErr
 	}
-	return ctrl.Result{RequeueAfter: replicationLogPoll(instance)}, nil
+	return ctrl.Result{RequeueAfter: r.replicationLogPoll(instance)}, nil
 }
 
 // reconcileInstance drives the cluster state for a non-deleted Instance

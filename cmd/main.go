@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -91,6 +92,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
+	var replicationLogPollInterval time.Duration
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -109,6 +111,10 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.DurationVar(&replicationLogPollInterval, "replication-log-poll-interval",
+		controller.DefaultReplicationLogPollInterval,
+		"How often an Instance with replicas is reconciled to read the primary's replication.log, which reports "+
+			"the replicas that missed its changes. At least 1s.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -116,6 +122,12 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if replicationLogPollInterval < time.Second {
+		setupLog.Error(nil, "Invalid --replication-log-poll-interval: must be at least 1s",
+			"interval", replicationLogPollInterval)
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -235,6 +247,8 @@ func main() {
 		Scheme:     mgr.GetScheme(),
 		RestConfig: mgr.GetConfig(),
 		ClientSet:  clientSet,
+
+		ReplicationLogPollInterval: replicationLogPollInterval,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "instance")
 		os.Exit(1)

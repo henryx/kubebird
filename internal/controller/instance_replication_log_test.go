@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -337,11 +338,19 @@ func TestPrimaryReplicationLogMount(t *testing.T) {
 }
 
 func TestReplicationLogPoll(t *testing.T) {
-	if got := replicationLogPoll(replicationTestInstance(1)); got != replicationLogPollInterval {
-		t.Fatalf("with replicas: %v, want %v", got, replicationLogPollInterval)
+	r := &InstanceReconciler{}
+	if got := r.replicationLogPoll(replicationTestInstance(1)); got != DefaultReplicationLogPollInterval {
+		t.Fatalf("with replicas: %v, want %v", got, DefaultReplicationLogPollInterval)
 	}
-	if got := replicationLogPoll(replicationTestInstance(0)); got != 0 {
+	if got := r.replicationLogPoll(replicationTestInstance(0)); got != 0 {
 		t.Fatalf("without replicas: %v, want 0", got)
+	}
+	r.ReplicationLogPollInterval = 5 * time.Minute
+	if got := r.replicationLogPoll(replicationTestInstance(1)); got != 5*time.Minute {
+		t.Fatalf("configured: %v, want 5m", got)
+	}
+	if got := r.replicationLogPoll(replicationTestInstance(0)); got != 0 {
+		t.Fatalf("configured, without replicas: %v, want 0", got)
 	}
 }
 

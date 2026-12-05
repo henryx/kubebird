@@ -52,7 +52,8 @@
   once the replica is ready.
 - Detecting a replica that missed the primary's changes. The primary's `replication.log` is kept on
   its PVC (`.kubebird-replication.log`, mounted at `/opt/firebird/replication.log`) and read every 30
-  seconds while there are replicas, recording how far in `status.replication.logOffset`. A replica
+  seconds while there are replicas (the manager's new `--replication-log-poll-interval` flag, at
+  least `1s`), recording how far in `status.replication.logOffset`. A replica
   it reports unreachable is set `Failed`, taken out of `<name>-ro` and of the primary's
   `replication.conf` (restarting the primary), and seeded again with every database once its pod is
   back. Adding the log's mount restarts the primary of an Instance that already has replicas.

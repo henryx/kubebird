@@ -64,9 +64,11 @@ const (
 	// reads.
 	replicationLogReadLimit = 1 << 20
 
-	// replicationLogPollInterval is how often Reconcile runs while the
-	// Instance has replicas, to read new entries of the log.
-	replicationLogPollInterval = 30 * time.Second
+	// DefaultReplicationLogPollInterval is how often Reconcile runs while
+	// the Instance has replicas, to read new entries of the log, unless
+	// InstanceReconciler.ReplicationLogPollInterval says otherwise (the
+	// manager's --replication-log-poll-interval flag).
+	DefaultReplicationLogPollInterval = 30 * time.Second
 
 	// replicationLogMessageLimit caps the log's error quoted in a
 	// replica's status message.
@@ -329,11 +331,15 @@ func (r *InstanceReconciler) fenceFailedReplicas(ctx context.Context, instance *
 
 // replicationLogPoll is how soon Reconcile runs again after a successful
 // reconcile: while the Instance has replicas, it runs again after
-// replicationLogPollInterval, since nothing else signals a new entry in
-// the primary's replication.log.
-func replicationLogPoll(instance *kubebirdv1.Instance) time.Duration {
-	if replicationEnabled(instance) {
-		return replicationLogPollInterval
+// r.ReplicationLogPollInterval (DefaultReplicationLogPollInterval when
+// unset), since nothing else signals a new entry in the primary's
+// replication.log.
+func (r *InstanceReconciler) replicationLogPoll(instance *kubebirdv1.Instance) time.Duration {
+	if !replicationEnabled(instance) {
+		return 0
 	}
-	return 0
+	if r.ReplicationLogPollInterval > 0 {
+		return r.ReplicationLogPollInterval
+	}
+	return DefaultReplicationLogPollInterval
 }
