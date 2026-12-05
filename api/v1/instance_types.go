@@ -69,7 +69,10 @@ type InstanceSpec struct {
 	// replicas is the number of read-only replicas of the instance, not
 	// counting the primary, kept up to date by Firebird's own replication
 	// (see replication). Needs Firebird 4.0 or later. 0 (the default)
-	// disables replication.
+	// disables replication. Each replica is seeded with a copy of the
+	// primary's database files, taken while the primary's server is
+	// stopped: adding replicas, or a database while there are some,
+	// restarts the primary, which serves nothing until the copy is done.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=8
 	// +optional
@@ -722,7 +725,8 @@ type ReplicaSeedTarget struct {
 type ReplicaState string
 
 const (
-	// ReplicaStatePending waits for the replica's pod to be ready.
+	// ReplicaStatePending waits to be seeded: for its pod to start, or for
+	// the primary to be ready with every database published.
 	ReplicaStatePending ReplicaState = "Pending"
 	// ReplicaStateSeeding copies the primary's databases onto the replica.
 	// The primary's replication.conf already lists it for them, so it
@@ -730,8 +734,8 @@ const (
 	ReplicaStateSeeding ReplicaState = "Seeding"
 	// ReplicaStateStreaming applies the primary's changes as they happen.
 	ReplicaStateStreaming ReplicaState = "Streaming"
-	// ReplicaStateFailed lost the primary's changes and has to be seeded
-	// again.
+	// ReplicaStateFailed lost the primary's changes, or wasn't seeded by
+	// the seed that targeted it, and is seeded again.
 	ReplicaStateFailed ReplicaState = "Failed"
 )
 

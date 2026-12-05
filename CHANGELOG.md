@@ -13,18 +13,16 @@
 - The API for read-only replicas, kept up to date by Firebird's own replication (Firebird 4.0+):
   `spec.replicas` (0 to 8, not counting the primary) and `spec.replication` (`mode` `sync` or
   `async`, each replica's `storage`, the `<name>-ro` `service`, and `async`'s archive timeout and
-  ReadWriteMany volume). Only sync mode is implemented so far, and replicas aren't seeded yet (see
-  below). The CRD
+  ReadWriteMany volume). Only sync mode is implemented so far (see below). The CRD
   refuses `replicas` on a `3.x` version, requires `replication.async` exactly when `mode` is
   `async`, and refuses changing `mode` while `replicas` is greater than 0. `Instance` gains the
   scale subresource (`kubectl scale instance <name> --replicas=<n>`) and a `REPLICAS` printer
-  column (`status.replicas`, the number of streaming replicas, `0` until replicas can be
-  seeded).
+  column (`status.replicas`, the number of streaming replicas).
 - The primary side of sync replication. With `replicas` greater than 0, Kubebird publishes every
   database (and, from the `security-database-init` init container, the security database) for
   replication, recording them in `status.replication.publishedDatabases`, and mounts a generated
-  `replication.conf` from a `<name>-replication` Secret, restarting the pod whenever it changes. No
-  replica is created yet, so the file lists none. `mode: async` is refused for now, as is a SYSDBA
+  `replication.conf` from a `<name>-replication` Secret, listing every replica for the databases it
+  holds, and restarting the pod whenever it changes. `mode: async` is refused for now, as is a SYSDBA
   password containing any of `@#"{}` (or leading/trailing spaces), which `replication.conf` can't
   hold. Scaling back to 0 removes the Secret and restarts the pod without it; the databases stay
   published, which is harmless. The manager's Role can now update and delete Secrets.
@@ -33,9 +31,27 @@
   `storage.primary`, and deleted along with its replica), `spec.affinity`, a headless `<name>-replica`
   Service the primary reaches them through, and a `<name>-ro` Service for clients
   (`replication.service`). They don't set `FIREBIRD_ROOT_PASSWORD`, since SYSDBA's password will reach
-  them through the replicated security database. Seeding isn't implemented yet, so they stay unready
-  (their readiness probe waits for the seed) and out of `<name>-ro`; `status.replication.replicas`
-  lists them as `Pending`. Scaling back to 0 deletes them and their PVCs.
+  them through the replicated security database. Each becomes ready, and joins `<name>-ro`, once
+  seeded; `status.replication.replicas` lists every replica with its state (`Pending`, `Seeding`,
+  `Streaming` or `Failed`), the databases it holds and a message. Scaling back to 0 deletes them and
+  their PVCs.
+- Seeding the replicas from the primary. Once the primary is ready with every database published,
+  the replicas waiting for a seed whose pod is up are copied the primary's database files, the
+  security database included (so users and passwords replicate too), which keeps each database's
+  identity: the primary restarts into a `replica-seed` init container, serving nothing (reads
+  included) until the copy is done, each target replica restarts into its own, and the operator
+  copies every file to it through the API server's exec, checking each copy's sha256. Once every
+  target has installed its copies as a read-only replica and is ready, the primary's server starts,
+  already streaming to them. A replica added by scaling up gets every database, and a database added
+  while there are replicas is copied to each (only that one), restarting the primary and those
+  replicas. A seed survives a restart of the operator, reusing the copies it already verified;
+  scaling a replica away drops it from the seed. Copying is bound by the API server's exec streams
+  (about 75 MB/s on a single-node Kind cluster).
+- A database removed from `spec.databases` is dropped from every replica too, through the replica's
+  server (`gfix -shut single -force 0` first, disconnecting clients and the primary's replication),
+  once the replica is ready.
+- The manager now watches the Firebird and replica pods, reconciling an `Instance` as soon as one of
+  its pods changes (e.g. a replica reaching its seed init container).
 
 ## 0.5.0
 

@@ -1344,7 +1344,10 @@ spec:
                   replicas is the number of read-only replicas of the instance, not
                   counting the primary, kept up to date by Firebird's own replication
                   (see replication). Needs Firebird 4.0 or later. 0 (the default)
-                  disables replication.
+                  disables replication. Each replica is seeded with a copy of the
+                  primary's database files, taken while the primary's server is
+                  stopped: adding replicas, or a database while there are some,
+                  restarts the primary, which serves nothing until the copy is done.
                 format: int32
                 maximum: 8
                 minimum: 0

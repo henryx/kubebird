@@ -50,14 +50,11 @@
   `Affinity`), e.g. to keep an instance's pods on different nodes.
 - Surfaces `VERSION`, `STATUS`, `DATABASES`, `REPLICAS` and `MESSAGE` printer columns on
   `kubectl get instances` for at-a-glance visibility into each instance's state.
-- Declares read-only replicas (`spec.replicas`, `spec.replication`, Firebird 4.0+) in its API, with
-  the scale subresource (`kubectl scale instance`). Replicas aren't seeded yet, so they don't serve
-  anything: `replicas > 0` prepares the primary for sync replication (it publishes the databases and
-  the security database, and mounts a generated `replication.conf`, restarting the pod once) and runs
-  the replica pods (a `<name>-replica` StatefulSet, one data PVC each, deleted with them), which stay
-  unready, and so out of the read-only `<name>-ro` Service, until seeded. It refuses `mode: async` and
-  a SYSDBA password containing any of `@#"{}` (or leading/trailing spaces), which `replication.conf`
-  can't hold.
+- Runs read-only replicas (`spec.replicas`, Firebird 4.0+) kept up to date by Firebird's own sync
+  replication, with the scale subresource (`kubectl scale instance`): each replica is seeded with a
+  copy of the primary's databases (the security database included, so users and passwords follow),
+  then streams every change, and clients read from it through the `<name>-ro` Service. Only
+  `mode: sync` is implemented so far.
 
 ## Installation
 
@@ -195,7 +192,7 @@ spec:
     shadow: # can be omitted if no database below has "shadow: true"
       class: ""
       size: 3Gi
-  replicas: 1 # read-only replicas, not counting the primary; 0 or omitted disables replication. needs Firebird 4.0+, up to 8. replicas run but aren't seeded yet, so they serve nothing
+  replicas: 1 # read-only replicas, not counting the primary; 0 or omitted disables replication. needs Firebird 4.0+, up to 8. each is seeded from the primary, which restarts and serves nothing while its databases are copied
   replication: # optional; only used when replicas > 0
     mode: sync # sync (primary pushes every change to each replica, default) or async (journal shipping over an RWX volume; refused for now). can't change while replicas > 0
     storage: # each replica's data PVC; defaults to storage.primary
@@ -350,9 +347,9 @@ Kubebird also reacts to updates on an existing `Instance`:
 
 ### Read-only replicas (`replicas`, `replication`)
 
-Work in progress: Kubebird creates the replicas, but doesn't seed them from the primary yet, so they
-don't serve anything. Only `replication.mode: sync` (the default) is accepted; `async` is refused
-in `status.error`. Replicas need Firebird 4.0 or later.
+Replicas need Firebird 4.0 or later. Only `replication.mode: sync` (the default) is implemented:
+the primary pushes every change to each replica as it commits. `async` is refused in
+`status.error`.
 
 With `replicas` greater than 0, Kubebird:
 - Prepares the primary: publishes every database for replication (and, from the
@@ -365,13 +362,35 @@ With `replicas` greater than 0, Kubebird:
   `<name>-replica-0`, `-1`, ...), each with its own data PVC `data-<name>-replica-<n>` (sized by
   `replication.storage`, else like `storage.primary`), deleted along with its replica. Their pods
   get `spec.affinity` too, don't set `FIREBIRD_ROOT_PASSWORD` (SYSDBA's password reaches them through
-  the replicated security database), and only become ready once seeded.
+  the replicated security database), and only become ready once seeded (see below).
 - Creates a headless `<name>-replica` Service, through which the primary reaches each replica, and
   a `<name>-ro` Service (`replication.service`, defaulting like `service`) load-balancing clients
   across the ready replicas.
 - Lists every replica pod in `status.replication.replicas` with its state (`Pending` until it's
-  seeded, then `Seeding`, `Streaming` or `Failed`), and counts the streaming ones in
-  `status.replicas`, shown in the `REPLICAS` column of `kubectl get instances`.
+  seeded, then `Seeding`, `Streaming` or `Failed`), the databases it holds, and a message (e.g. the
+  seed's progress), and counts the streaming ones in `status.replicas`, shown in the `REPLICAS`
+  column of `kubectl get instances`.
+
+Seeding copies the primary's database files to the replicas, which keeps every database's identity,
+so the replicas can apply the primary's changes from then on. It needs the primary's server stopped,
+so the copy is consistent and no change is missed:
+- Once the primary is ready with every database published, the replicas waiting for a seed whose
+  pod is up become its targets (`Seeding`), and the primary restarts into a `replica-seed` init
+  container, serving nothing (reads included) until the copy is done.
+- Each target restarts into its own `replica-seed` init container, and the operator copies every
+  database (the security database included) to it through the API server's exec, checking each
+  copy's sha256 against the primary's. Throughput is bound by the API server's exec streams (about
+  75 MB/s on a single-node Kind cluster), so plan for the time a large database takes.
+- Each target installs its copies as read-only replicas and becomes ready; then the primary's server
+  starts, already sending its changes to every target, which becomes `Streaming`.
+
+A replica added by scaling up gets every database, and a database added to `databases` while there
+are replicas is copied to each of them (only that one): either way, the primary restarts, as does
+every replica receiving a copy. A database removed from `databases` is dropped from every replica
+too, through its server (disconnecting whatever is attached to it there), once the replica is
+ready. The operator resumes a seed after a restart of its own, reusing the copies it already
+verified. To abandon a seed that can't finish (e.g. a replica that never becomes ready), scale
+`replicas` down to drop that replica, or to 0.
 
 The SYSDBA password can't contain any of `@ # " { }`, nor start or end with a space, while
 `replicas` is greater than 0: `replication.conf` can't hold it (refused in `status.error`). Generated
@@ -381,8 +400,9 @@ Services and the `<name>-replication` Secret, and restarts the primary without
 
 With sync replication (confirmed against Firebird 4.0.3 and 5.0.4), a replica the primary can't
 reach never fails the primary's commits, but stops replication of that database until it's next
-opened, and the replica misses whatever changed meanwhile. Kubebird will reseed such a replica, and
-seeding pauses writes on the primary while each database is copied.
+opened, and the replica misses whatever changed meanwhile. Kubebird doesn't detect that yet: a
+replica restarted outside a seed (a node drain, an eviction) can silently miss changes until it's
+seeded again, e.g. by scaling it away and back.
 
 ### Upgrading an Instance
 
