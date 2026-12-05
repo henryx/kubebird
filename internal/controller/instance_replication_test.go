@@ -203,15 +203,18 @@ func TestCheckReplicationSupported(t *testing.T) {
 		replicas int32
 		mode     kubebirdv1.ReplicationMode
 		version  string
+		spec     string
 		password string
 		wantErr  string
 	}{
-		{name: "no replicas, anything goes", replicas: 0, mode: kubebirdv1.ReplicationModeAsync, version: "3.0.14", password: "a@b"},
+		{name: "no replicas, anything goes", replicas: 0, mode: kubebirdv1.ReplicationModeAsync, version: testVersion, password: "a@b"},
 		{name: "sync, version not detected yet", replicas: 1, password: generated},
 		{name: "sync on 4.0.3", replicas: 1, mode: kubebirdv1.ReplicationModeSync, version: "4.0.3", password: generated},
 		{name: "sync on 5.0.4", replicas: 1, version: "5.0.4", password: "with:colon/slash space$"},
 		{name: "async", replicas: 1, mode: kubebirdv1.ReplicationModeAsync, password: generated, wantErr: "async isn't implemented yet"},
-		{name: "detected Firebird 3", replicas: 1, version: "3.0.14", password: generated, wantErr: "needs Firebird 4.0 or later, but the server runs 3.0.14"},
+		{name: "detected Firebird 3", replicas: 1, version: testVersion, spec: "latest", password: generated,
+			wantErr: "needs Firebird 4.0 or later, but the server runs 3.0.14"},
+		{name: "detected Firebird 3 before an upgrade to 4.0", replicas: 1, version: testVersion, password: generated},
 		{name: "@ in password", replicas: 1, password: "a@b", wantErr: errSysdbaPassword},
 		{name: "# in password", replicas: 1, password: "a#b", wantErr: errSysdbaPassword},
 		{name: `" in password`, replicas: 1, password: `a"b`, wantErr: errSysdbaPassword},
@@ -224,6 +227,9 @@ func TestCheckReplicationSupported(t *testing.T) {
 			instance := replicationTestInstance(tc.replicas)
 			instance.Spec.Replication.Mode = tc.mode
 			instance.Status.FirebirdVersion = tc.version
+			if tc.spec != "" {
+				instance.Spec.Version = tc.spec
+			}
 			err := checkReplicationSupported(instance, tc.password)
 			switch {
 			case tc.wantErr == "" && err != nil:

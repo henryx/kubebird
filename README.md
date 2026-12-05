@@ -436,6 +436,12 @@ does depends on how the version changes, compared with the version the `Stateful
   migrated into the new version's default security database (see "Restoring an Instance" below).
   Keep `spec.version` at the new version until the upgrade finishes; changing it meanwhile is
   refused.
+
+  With **replicas**, they keep the old version and serve reads through `<name>-ro` (of what the
+  primary held when it stopped) during `BackingUp` and `Releasing`. Once `Restoring` starts, the
+  restored databases are new files the replicas' copies can't follow: every replica is set `Failed`,
+  restarts on the new version, leaves `<name>-ro`, and is seeded again with every database once the
+  upgrade is done (the primary restarting once more for that seed).
 - **To an older major version** (e.g. `4.0.3` to `3.0.14`): refused, since a database, or a backup,
   written by a newer major version can't be read by an older one. Kubebird reports it in
   `status.error` and leaves the running server alone; set `spec.version` back to clear it.

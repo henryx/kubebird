@@ -190,7 +190,10 @@ func replicationConfig(instance *kubebirdv1.Instance, password string) string {
 // async mode (not implemented yet), a server older than Firebird 4.0
 // (once its version is known: CEL already refuses a spec.version starting
 // with "3.", but not a tag like "latest"), and a SYSDBA password
-// replication.conf can't hold.
+// replication.conf can't hold. A detected version of another major than
+// spec.version's (e.g. a 3.0 server being upgraded to 4.0, with replicas
+// added at the same time) is stale: refusing on it would keep the
+// StatefulSet from ever running the new version to detect.
 func checkReplicationSupported(instance *kubebirdv1.Instance, password string) error {
 	if !replicationEnabled(instance) {
 		return nil
@@ -198,7 +201,8 @@ func checkReplicationSupported(instance *kubebirdv1.Instance, password string) e
 	if replicationMode(instance) == kubebirdv1.ReplicationModeAsync {
 		return errors.New("replication.mode async isn't implemented yet: use sync")
 	}
-	if major, ok := firebirdMajorVersion(instance.Status.FirebirdVersion); ok && major < replicationMinMajorVersion {
+	if major, ok := firebirdMajorVersion(instance.Status.FirebirdVersion); ok && major < replicationMinMajorVersion &&
+		!detectedVersionStale(instance) {
 		return fmt.Errorf("replicas needs Firebird %d.0 or later, but the server runs %s",
 			replicationMinMajorVersion, instance.Status.FirebirdVersion)
 	}
@@ -207,6 +211,16 @@ func checkReplicationSupported(instance *kubebirdv1.Instance, password string) e
 			"replication.conf can't hold it", replicationPasswordUnsupportedChars)
 	}
 	return nil
+}
+
+// detectedVersionStale reports whether status.firebirdVersion is of another
+// major version than spec.version, i.e. from before a version change the
+// server hasn't been detected on yet. A spec.version with no major version
+// to tell (e.g. "latest") never makes it stale.
+func detectedVersionStale(instance *kubebirdv1.Instance) bool {
+	detected, okDetected := firebirdMajorVersion(instance.Status.FirebirdVersion)
+	wanted, okWanted := firebirdMajorVersion(instance.Spec.Version)
+	return okDetected && okWanted && detected != wanted
 }
 
 // reconcileReplicationSecret keeps the Secret holding the primary's

@@ -298,9 +298,14 @@ func TestMajorUpgradeForgetsReplicaSeed(t *testing.T) {
 	instance.Spec.Version = testFirebird5Version
 	instance.Status.Upgrade = &kubebirdv1.UpgradeStatus{FromVersion: testFirebird4Version, ToVersion: testFirebird5Version,
 		Stage: kubebirdv1.UpgradeStageReleasing}
+	instance.Status.Replicas = 1
 	instance.Status.Replication = &kubebirdv1.ReplicationStatus{
-		Replicas: []kubebirdv1.ReplicaStatus{{Name: testReplica0, State: kubebirdv1.ReplicaStateSeeding}},
-		SeedID:   seedTestID,
+		PublishedDatabases: []string{testSecurityDatabase4},
+		Replicas: []kubebirdv1.ReplicaStatus{
+			{Name: testReplica0, State: kubebirdv1.ReplicaStateSeeding},
+			{Name: testReplica1, State: kubebirdv1.ReplicaStateStreaming, Databases: []string{testSecurityDatabase4}},
+		},
+		SeedID: seedTestID,
 		Seed: &kubebirdv1.ReplicaSeed{Replicas: []kubebirdv1.ReplicaSeedTarget{
 			{Name: testReplica0, Databases: []string{testSecurityDatabase4}},
 		}},
@@ -329,8 +334,23 @@ func TestMajorUpgradeForgetsReplicaSeed(t *testing.T) {
 	if stored.Status.Replication.SeedID != "" || stored.Status.Replication.Seed != nil {
 		t.Errorf("replica seed kept: seedID %q, seed %+v", stored.Status.Replication.SeedID, stored.Status.Replication.Seed)
 	}
-	if len(stored.Status.Replication.Replicas) != 1 {
-		t.Errorf("replica statuses = %+v, want them kept", stored.Status.Replication.Replicas)
+	// Every replica's copies predate the restore: Failed, holding nothing,
+	// to be seeded in full once the upgrade is done.
+	if got := stored.Status.Replication.Replicas; len(got) != 2 {
+		t.Fatalf("replica statuses = %+v, want both kept", got)
+	}
+	for _, replica := range stored.Status.Replication.Replicas {
+		if replica.State != kubebirdv1.ReplicaStateFailed || len(replica.Databases) != 0 ||
+			!strings.Contains(replica.Message, "Holds copies from Firebird "+testFirebird4Version) {
+			t.Errorf("replica = %+v, want Failed with no database, saying why", replica)
+		}
+	}
+	if stored.Status.Replicas != 0 || len(stored.Status.Replication.PublishedDatabases) != 0 {
+		t.Errorf("status.replicas = %d, published = %v; want 0 and none",
+			stored.Status.Replicas, stored.Status.Replication.PublishedDatabases)
+	}
+	if replicaTargets(stored) != nil && len(replicaTargets(stored)) != 0 {
+		t.Errorf("replication.conf still lists replicas: %v", replicaTargets(stored))
 	}
 }
 

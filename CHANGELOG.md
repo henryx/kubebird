@@ -57,6 +57,11 @@
   it reports unreachable is set `Failed`, taken out of `<name>-ro` and of the primary's
   `replication.conf` (restarting the primary), and seeded again with every database once its pod is
   back. Adding the log's mount restarts the primary of an Instance that already has replicas.
+- Major upgrades with replicas: the replicas keep the old version and serve reads while the primary
+  is backed up, then, once the new version restores onto fresh storage, are set `Failed` (their
+  copies can't follow the restored databases), restart on the new version and are seeded again in
+  full once the upgrade is done. A `3.x` Instance can be upgraded to `4.x` with `replicas` added at
+  once: the old server's detected version no longer refuses them.
 - The manager now watches the Firebird and replica pods, reconciling an `Instance` as soon as one of
   its pods changes (e.g. a replica reaching its seed init container).
 

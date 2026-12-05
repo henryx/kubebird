@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
@@ -85,7 +86,8 @@ func statefulSetFirebirdVersion(sts *appsv1.StatefulSet) string {
 //     cluster's state, waiting (see waitingError) until it's done.
 //  2. Releasing: status.databases is cleared, then the primary and shadow
 //     PVCs are deleted and waited for. Moving on to Restoring also clears
-//     status.replication.seedID (forgetReplicaSeed).
+//     status.replication.seedID (forgetReplicaSeed) and sets every replica
+//     Failed (failReplicasForUpgrade).
 //  3. Restoring: reconcileInstance carries on as for a new Instance on
 //     spec.version: it recreates the PVCs and moves the StatefulSet to the
 //     new version, whose security-database-init restores the security
@@ -149,8 +151,11 @@ func (r *InstanceReconciler) reconcileMajorUpgrade(ctx context.Context, instance
 			"from", upgrade.FromVersion, "to", upgrade.ToVersion)
 		// The fresh primary PVC holds no replica seed's done marker, so
 		// the seed ID goes in the same write, before the StatefulSet
-		// starts on it.
+		// starts on it, and so do the replicas' copies, which the
+		// restored databases no longer match.
 		forgetReplicaSeed(instance)
+		failReplicasForUpgrade(instance)
+		r.stopSeedRun(client.ObjectKeyFromObject(instance), "")
 		if err := r.setUpgradeStage(ctx, instance, kubebirdv1.UpgradeStageRestoring); err != nil {
 			return true, err
 		}
@@ -225,6 +230,35 @@ func (r *InstanceReconciler) startMajorUpgrade(ctx context.Context, instance *ku
 		return false, fmt.Errorf("failed to record the Firebird upgrade: %w", err)
 	}
 	return true, nil
+}
+
+// failReplicasForUpgrade sets every replica Failed, holding no database,
+// once a major upgrade moves on to Restoring: gbak's restore gives every
+// database a new identity (and the new version's on-disk structure), so
+// the replicas' copies can't follow the restored primary, and each is
+// seeded again in full on the new version once the upgrade is done
+// (startReplicaSeed waits for status.upgrade to be cleared). Until
+// Restoring, reconcileInstance stops at the upgrade, so the replicas'
+// StatefulSet keeps the old version and they keep serving reads of what
+// the primary held when it stopped; from then on, they restart on the new
+// version and fenceFailedReplicas takes them out of the read-only Service.
+// No database is still to be dropped from them either: a full seed
+// replaces their data. The databases published on the old primary PVC are
+// forgotten too.
+func failReplicasForUpgrade(instance *kubebirdv1.Instance) {
+	status := instance.Status.Replication
+	if status == nil {
+		return
+	}
+	upgrade := instance.Status.Upgrade
+	for i := range status.Replicas {
+		status.Replicas[i].State = kubebirdv1.ReplicaStateFailed
+		status.Replicas[i].Databases = nil
+		status.Replicas[i].Message = fmt.Sprintf("Holds copies from Firebird %s: seeded again once the upgrade to %s is done",
+			upgrade.FromVersion, upgrade.ToVersion)
+	}
+	status.PublishedDatabases = nil
+	instance.Status.Replicas = 0
 }
 
 // finishMajorUpgrade clears status.upgrade, if any, once reconcileInstance

@@ -38,14 +38,17 @@ const (
 	replicationSecret       = replicationInstanceName + "-replication"
 	replicationSysdbaSecret = replicationInstanceName + "-user-sysdba"
 	replicationPrimaryPVC   = replicationInstanceName + "-primary"
-	replicationDatabase     = "repl.fdb"
-	replicationAddedDB      = "added.fdb"
-	replicationReader       = "reader"
-	replicationReaderSecret = replicationInstanceName + "-user-" + replicationReader
-	replicationReplicaSTS   = replicationInstanceName + "-replica"
-	replicationROService    = replicationInstanceName + "-ro"
-	replicationDataPath     = "/var/lib/firebird/data/"
-	replicationSeedTimeout  = 8 * time.Minute
+	replicationBackupPVC    = replicationInstanceName + "-backup"
+	// replicationUpgradeVersion is the version a 4.x Instance is upgraded to.
+	replicationUpgradeVersion = "5.0.4"
+	replicationDatabase       = "repl.fdb"
+	replicationAddedDB        = "added.fdb"
+	replicationReader         = "reader"
+	replicationReaderSecret   = replicationInstanceName + "-user-" + replicationReader
+	replicationReplicaSTS     = replicationInstanceName + "-replica"
+	replicationROService      = replicationInstanceName + "-ro"
+	replicationDataPath       = "/var/lib/firebird/data/"
+	replicationSeedTimeout    = 8 * time.Minute
 )
 
 // replicaPVC returns the data PVC of the n-th replica.
@@ -160,7 +163,8 @@ func replicaHasFile(n int, name string) bool {
 // seeded to both and, once removed from spec.databases, dropped from both,
 // a replica whose pod was deleted while the primary took writes marked
 // Failed (the primary's commits carrying on) and seeded again with every
-// row, and everything removed again once scaled to 0 through the scale
+// row, both replicas serving reads during a major upgrade to 5.0.4 (from
+// 4.x only) and seeded again on it, and everything removed again once scaled to 0 through the scale
 // subresource.
 //
 // It must be called from inside the "Manager" Ordered Describe in
@@ -182,6 +186,13 @@ spec:
       size: 1Gi
   authentication:
     %s: {}
+  backup: # a major upgrade needs it
+    enabled: true
+    backupOnDelete: false
+    destinations:
+      - local:
+          storage:
+            size: 1Gi
   replicas: 1
 `, replicationInstanceName, namespace, replicationFirebirdVersion, replicationDatabase, replicationReader)
 	major, _, _ := strings.Cut(replicationFirebirdVersion, ".")
@@ -193,7 +204,7 @@ spec:
 			cmd := exec.Command("kubectl", "delete", "instance", replicationInstanceName,
 				"-n", namespace, "--ignore-not-found", "--timeout=2m")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "pvc", replicationPrimaryPVC, replicaPVC(0), replicaPVC(1),
+			cmd = exec.Command("kubectl", "delete", "pvc", replicationPrimaryPVC, replicationBackupPVC, replicaPVC(0), replicaPVC(1),
 				"-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "secret", replicationSysdbaSecret, replicationReaderSecret,
@@ -408,6 +419,67 @@ spec:
 				for n := range 2 {
 					g.Expect(replicationSQL(g, replicaHost(n), replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")).
 						To(Equal(count), "replica %d", n)
+				}
+			}, time.Minute, 2*time.Second).Should(Succeed())
+		})
+
+		It("should reseed every replica on the new version after a major upgrade", func() {
+			if major != "4" {
+				Skip("needs a Firebird 4 Instance to upgrade to " + replicationUpgradeVersion)
+			}
+			count := replicationSQL(Default, "localhost", replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")
+			cmd := exec.Command("kubectl", "patch", "instance", replicationInstanceName, "-n", namespace, "--type=merge",
+				"-p", fmt.Sprintf(`{"spec":{"version":%q}}`, replicationUpgradeVersion))
+			_, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("serving reads from the replicas while the primary is stopped for the upgrade")
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "pod", replicationPodName, "-n", namespace)
+				_, err := utils.Run(cmd)
+				g.Expect(err).To(HaveOccurred(), "the primary's pod should be stopped for the backup")
+			}, 3*time.Minute, time.Second).Should(Succeed())
+			password, err := getSecretField(replicationSysdbaSecret, "password")
+			Expect(err).NotTo(HaveOccurred())
+			cmd = exec.Command("kubectl", "exec", "-i", replicaPodName(0), "-n", namespace, "-c", firebirdContainer,
+				"--", "isql", "-q", "-user", "SYSDBA", "-password", password, "localhost:"+replicationDataPath+replicationDatabase)
+			cmd.Stdin = strings.NewReader("SET LIST ON;\nSELECT COUNT(*) AS N FROM MARKER;\nQUIT;\n")
+			output, err := utils.Run(cmd)
+			// Only until the upgrade restores onto the new version, which
+			// restarts the replicas on it too.
+			stage := replicationJSONPath(Default, "{.status.upgrade.stage}")
+			_, _ = fmt.Fprintf(GinkgoWriter, "Upgrade stage while reading from a replica: %q\n", stage)
+			if stage == "BackingUp" || stage == "Releasing" {
+				Expect(err).NotTo(HaveOccurred())
+				Expect(output).To(Equal(count))
+			}
+
+			By("seeding every replica again on the new version once the upgrade is done")
+			Eventually(func(g Gomega) {
+				g.Expect(replicationJSONPath(g, "{.status.upgrade}")).To(BeEmpty())
+				g.Expect(replicationJSONPath(g, "{.status.phase}")).To(Equal("Ready"))
+				expectReplicasStreaming(g, 2, "security5.fdb", replicationDatabase)
+				for n := range 2 {
+					cmd := exec.Command("kubectl", "get", "pod", replicaPodName(n), "-n", namespace,
+						"-o", "jsonpath={.spec.containers[0].image}")
+					image, err := utils.Run(cmd)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(image).To(HaveSuffix(":"+replicationUpgradeVersion), "replica %d", n)
+				}
+			}, replicationSeedTimeout+5*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("holding the restored rows, streaming new ones, and running the new version")
+			waitForPrimaryServing()
+			replicationSQL(Default, "localhost", replicationDatabase, "INSERT INTO MARKER VALUES (1000);\nCOMMIT;")
+			want := replicationSQL(Default, "localhost", replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")
+			Expect(want).NotTo(Equal(count))
+			Eventually(func(g Gomega) {
+				for n := range 2 {
+					g.Expect(replicationSQL(g, replicaHost(n), replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")).
+						To(Equal(want), "replica %d", n)
+					g.Expect(replicationSQL(g, replicaHost(n), replicationDatabase,
+						"SELECT RDB$GET_CONTEXT('SYSTEM', 'ENGINE_VERSION') AS V FROM RDB$DATABASE;")).
+						To(MatchRegexp(`V\s+5\.0\.`), "replica %d", n)
 				}
 			}, time.Minute, 2*time.Second).Should(Succeed())
 		})
