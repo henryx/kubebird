@@ -747,6 +747,35 @@ func TestReplicaCopiesOfRecreatedDatabases(t *testing.T) {
 	}
 }
 
+func TestFindInstanceForPod(t *testing.T) {
+	pod := func(labels map[string]string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: resourceNamespace, Labels: labels}}
+	}
+	for name, tc := range map[string]struct {
+		pod  *corev1.Pod
+		want bool
+	}{
+		"firebird":    {pod: pod(firebirdPodSelector(testScheduleInstanceName)), want: true},
+		"replica":     {pod: pod(replicaPodSelector(testScheduleInstanceName)), want: true},
+		"backup job":  {pod: pod(labelsForInstance(testScheduleInstanceName))},
+		"unlabelled":  {pod: pod(nil)},
+		"other owner": {pod: pod(map[string]string{firebirdComponentLabelKey: firebirdComponentValue})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requests := findInstanceForPod(context.Background(), tc.pod)
+			if !tc.want {
+				if len(requests) != 0 {
+					t.Fatalf("requests = %v, want none", requests)
+				}
+				return
+			}
+			if len(requests) != 1 || requests[0].Name != testScheduleInstanceName || requests[0].Namespace != resourceNamespace {
+				t.Fatalf("requests = %v, want default/test", requests)
+			}
+		})
+	}
+}
+
 func TestFormatBytes(t *testing.T) {
 	for n, want := range map[int64]string{0: "0 B", 1023: "1023 B", 1536: "1.5 KiB", 3 << 20: "3.0 MiB", 5 << 30: "5.0 GiB"} {
 		if got := formatBytes(n); got != want {

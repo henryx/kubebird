@@ -341,11 +341,14 @@ var _ = Describe("Manager", Ordered, func() {
 		instanceUserSpecs()
 
 		// instanceReplicationSpecs
-		// (test/e2e/instance_replication_test.go) exercises the
-		// primary side of replication (spec.replicas) on Firebird 4.0+:
-		// the security database and the database published, the
-		// generated replication.conf mounted, and all of it removed
-		// once scaled to 0 with kubectl scale.
+		// (test/e2e/instance_replication_test.go) exercises sync
+		// replication (spec.replicas) on Firebird 4.0+: a replica
+		// seeded from the primary, streaming rows and DDL through
+		// "<name>-ro" and refusing writes, a regular user logging in
+		// on it, a second replica seeded when scaled to 2, a database
+		// added later seeded to both and dropped from both once
+		// removed, and all of it removed once scaled to 0 with
+		// kubectl scale.
 		instanceReplicationSpecs()
 
 		// instanceScheduledBackupSpecs

@@ -22,6 +22,7 @@ package e2e
 import (
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,8 +39,13 @@ const (
 	replicationSysdbaSecret = replicationInstanceName + "-user-sysdba"
 	replicationPrimaryPVC   = replicationInstanceName + "-primary"
 	replicationDatabase     = "repl.fdb"
+	replicationAddedDB      = "added.fdb"
+	replicationReader       = "reader"
+	replicationReaderSecret = replicationInstanceName + "-user-" + replicationReader
 	replicationReplicaSTS   = replicationInstanceName + "-replica"
 	replicationROService    = replicationInstanceName + "-ro"
+	replicationDataPath     = "/var/lib/firebird/data/"
+	replicationSeedTimeout  = 8 * time.Minute
 )
 
 // replicaPVC returns the data PVC of the n-th replica.
@@ -47,19 +53,19 @@ func replicaPVC(n int) string {
 	return fmt.Sprintf("data-%s-%d", replicationReplicaSTS, n)
 }
 
-// replicaServerAnswers reports whether the n-th replica's Firebird server
-// answers on its port: with the image's default security database and no
-// FIREBIRD_ROOT_PASSWORD, SYSDBA has no password a client could know, so a
-// refused login ("not defined") proves the server is up as well as a
-// successful one would.
-func replicaServerAnswers(g Gomega, n int) {
-	cmd := exec.Command("kubectl", "exec", fmt.Sprintf("%s-%d", replicationReplicaSTS, n), "-n", namespace,
-		"-c", firebirdContainer, "--", "fbsvcmgr", "localhost:service_mgr",
-		"-user", "SYSDBA", "-password", "unknown", "-info_server_version")
-	output, _ := utils.Run(cmd)
-	g.Expect(output).NotTo(ContainSubstring("refused"))
-	g.Expect(output).To(Or(ContainSubstring("not defined"), ContainSubstring("Server version")))
+// replicaPodName returns the n-th replica's pod name.
+func replicaPodName(n int) string {
+	return fmt.Sprintf("%s-%d", replicationReplicaSTS, n)
 }
+
+// replicaHost returns the host/port the n-th replica is reached on, through
+// the headless Service.
+func replicaHost(n int) string {
+	return fmt.Sprintf("%s.%s.%s.svc/3050", replicaPodName(n), replicationReplicaSTS, namespace)
+}
+
+// replicationROHost is the host/port of the replicas' read-only Service.
+var replicationROHost = fmt.Sprintf("%s.%s.svc/3050", replicationROService, namespace)
 
 // replicationFirebirdVersion is firebirdVersion when it has replication
 // (Firebird 4.0 and later), else 4.0.3.
@@ -79,15 +85,22 @@ func replicationJSONPath(g Gomega, jsonPath string) string {
 	return output
 }
 
-// replicationSQL runs sql as SYSDBA against the replicated database
-// through the instance's own server.
-func replicationSQL(g Gomega, sql string) string {
-	password, err := getSecretField(replicationSysdbaSecret, "password")
+// replicationRunSQL runs sql with isql in the primary's pod as user,
+// connected to target ("<host>/<port>:<path>", or "localhost:<path>" for
+// the primary itself), returning its output and error.
+func replicationRunSQL(g Gomega, user, secretName, target, sql string) (string, error) {
+	password, err := getSecretField(secretName, "password")
 	g.Expect(err).NotTo(HaveOccurred())
 	cmd := exec.Command("kubectl", "exec", "-i", replicationPodName, "-n", namespace, "-c", firebirdContainer,
-		"--", "isql", "-q", "-user", "SYSDBA", "-password", password, "localhost:/var/lib/firebird/data/"+replicationDatabase)
+		"--", "isql", "-q", "-user", user, "-password", password, target)
 	cmd.Stdin = strings.NewReader("SET BAIL ON;\nSET LIST ON;\n" + sql + "\nQUIT;\n")
-	output, err := utils.Run(cmd)
+	return utils.Run(cmd)
+}
+
+// replicationSQL runs sql as SYSDBA against database on target (see
+// replicationRunSQL), which must succeed.
+func replicationSQL(g Gomega, host, database, sql string) string {
+	output, err := replicationRunSQL(g, "SYSDBA", replicationSysdbaSecret, host+":"+replicationDataPath+database, sql)
 	g.Expect(err).NotTo(HaveOccurred())
 	return output
 }
@@ -100,12 +113,53 @@ func replicationPodField(g Gomega, jsonPath string) string {
 	return output
 }
 
-// instanceReplicationSpecs exercises the primary side of replication
-// (spec.replicas) on a real Firebird 4.0+ server, before the replicas
-// themselves exist: the security database published by
-// security-database-init, the database published through the server, the
-// generated replication.conf mounted from its Secret, and everything
-// removed again once scaled to 0 through the scale subresource.
+// expectReplicasStreaming checks every replica streams the given
+// databases (the security database included), and is ready.
+func expectReplicasStreaming(g Gomega, replicas int, databases ...string) {
+	g.Expect(replicationJSONPath(g, "{.status.error}")).To(BeEmpty())
+	g.Expect(replicationJSONPath(g, "{.status.replicas}")).To(Equal(strconv.Itoa(replicas)))
+	g.Expect(replicationJSONPath(g, "{.status.replication.seed}")).To(BeEmpty())
+	states := strings.Fields(replicationJSONPath(g, "{.status.replication.replicas[*].state}"))
+	g.Expect(states).To(HaveLen(replicas))
+	for n := range replicas {
+		g.Expect(states[n]).To(Equal("Streaming"), "replica %d", n)
+		g.Expect(strings.Fields(replicationJSONPath(g,
+			fmt.Sprintf("{.status.replication.replicas[%d].databases[*]}", n)))).To(ConsistOf(databases))
+		cmd := exec.Command("kubectl", "get", "pod", replicaPodName(n), "-n", namespace,
+			"-o", "jsonpath={.status.containerStatuses[0].ready}")
+		output, err := utils.Run(cmd)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(output).To(Equal("true"), "replica %d ready", n)
+	}
+}
+
+// waitForPrimaryServing waits for the primary to answer queries again: a
+// seed restarts it, and the replicas are reported streaming as the primary's
+// replica-seed init container lets its server start, just before it does.
+func waitForPrimaryServing() {
+	Eventually(func(g Gomega) {
+		g.Expect(replicationSQL(g, "localhost", replicationDatabase, "SELECT 1 AS UP FROM RDB$DATABASE;")).
+			To(MatchRegexp(`UP\s+1`))
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+}
+
+// replicaHasFile reports whether the n-th replica holds a file in its data
+// directory.
+func replicaHasFile(n int, name string) bool {
+	cmd := exec.Command("kubectl", "exec", replicaPodName(n), "-n", namespace, "-c", firebirdContainer,
+		"--", "test", "-f", replicationDataPath+name)
+	_, err := utils.Run(cmd)
+	return err == nil
+}
+
+// instanceReplicationSpecs exercises sync replication (spec.replicas) on a
+// real Firebird 4.0+ server: the security database and the databases
+// published, a replica seeded from the primary and streaming rows and DDL
+// through "<name>-ro", writes refused there, a regular user logging in on
+// it, a second replica seeded when scaled to 2, a database added later
+// seeded to both and, once removed from spec.databases, dropped from both,
+// and everything removed again once scaled to 0 through the scale
+// subresource.
 //
 // It must be called from inside the "Manager" Ordered Describe in
 // e2e_test.go, before that Describe's AfterAll tears down the manager.
@@ -124,12 +178,14 @@ spec:
   storage:
     primary:
       size: 1Gi
+  authentication:
+    %s: {}
   replicas: 1
-`, replicationInstanceName, namespace, replicationFirebirdVersion, replicationDatabase)
+`, replicationInstanceName, namespace, replicationFirebirdVersion, replicationDatabase, replicationReader)
 	major, _, _ := strings.Cut(replicationFirebirdVersion, ".")
 	securityDatabase := "security" + major + ".fdb"
 
-	Context("Instance replication, primary side", Ordered, func() {
+	Context("Instance replication", Ordered, func() {
 		AfterAll(func() {
 			By("deleting the e2e-replication Instance")
 			cmd := exec.Command("kubectl", "delete", "instance", replicationInstanceName,
@@ -138,77 +194,63 @@ spec:
 			cmd = exec.Command("kubectl", "delete", "pvc", replicationPrimaryPVC, replicaPVC(0), replicaPVC(1),
 				"-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "secret", replicationSysdbaSecret, "-n", namespace, "--ignore-not-found")
+			cmd = exec.Command("kubectl", "delete", "secret", replicationSysdbaSecret, replicationReaderSecret,
+				"-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 		})
 
-		It("should publish the security database and the database", func() {
+		It("should publish the databases and seed the replica", func() {
 			By("applying an Instance with one replica")
 			cmd := exec.Command("kubectl", "apply", "-f", "-")
 			cmd.Stdin = strings.NewReader(manifest)
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("recording both as published, with no error")
+			By("recording both databases as published")
 			Eventually(func(g Gomega) {
-				g.Expect(replicationJSONPath(g, "{.status.phase}")).To(Equal("Ready"))
 				g.Expect(replicationJSONPath(g, "{.status.error}")).To(BeEmpty())
 				g.Expect(strings.Fields(replicationJSONPath(g, "{.status.replication.publishedDatabases[*]}"))).
 					To(ConsistOf(replicationDatabase, securityDatabase))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
-			By("having published the database, new tables included")
+			By("seeding the replica, which then streams and is ready")
 			Eventually(func(g Gomega) {
-				g.Expect(replicationSQL(g, "SELECT RDB$ACTIVE_FLAG AS ACTIVE, RDB$AUTO_ENABLE AS AUTO FROM RDB$PUBLICATIONS;")).
-					To(MatchRegexp(`ACTIVE\s+1\s+AUTO\s+1`))
-			}, time.Minute, 2*time.Second).Should(Succeed())
-			replicationSQL(Default, "CREATE TABLE MARKER (ID INTEGER);\nCOMMIT;")
-			Expect(replicationSQL(Default, "SELECT TRIM(RDB$TABLE_NAME) AS T FROM RDB$PUBLICATION_TABLES;")).
-				To(ContainSubstring("MARKER"))
+				expectReplicasStreaming(g, 1, securityDatabase, replicationDatabase)
+				g.Expect(replicationJSONPath(g, "{.status.phase}")).To(Equal("Ready"))
+			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
 
-			By("mounting the generated replication.conf, with no block while no replica streams")
+			By("listing the replica in the primary's replication.conf for both databases")
 			Eventually(func(g Gomega) {
 				cmd := exec.Command("kubectl", "exec", replicationPodName, "-n", namespace, "-c", firebirdContainer,
 					"--", "cat", "/opt/firebird/replication.conf")
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring("Generated by Kubebird"))
-				g.Expect(output).NotTo(ContainSubstring("database"))
+				g.Expect(output).To(ContainSubstring("database = " + replicationDataPath + replicationDatabase))
+				g.Expect(output).To(ContainSubstring("database = " + replicationDataPath + securityDatabase))
+				g.Expect(strings.Count(output, "@"+replicaHost(0)+":")).To(Equal(2))
 			}, time.Minute, 2*time.Second).Should(Succeed())
-			cmd = exec.Command("kubectl", "get", "secret", replicationSecret, "-n", namespace)
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-		})
 
-		It("should run an unseeded replica, out of the read-only Service", func() {
-			replicaPod := replicationReplicaSTS + "-0"
+			By("having published the database")
+			Expect(replicationSQL(Default, "localhost", replicationDatabase,
+				"SELECT RDB$ACTIVE_FLAG AS ACTIVE, RDB$AUTO_ENABLE AS AUTO FROM RDB$PUBLICATIONS;")).
+				To(MatchRegexp(`ACTIVE\s+1\s+AUTO\s+1`))
 
-			By("running the replica pod, with its server up, but not ready until seeded")
-			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pod", replicaPod, "-n", namespace,
-					"-o", "jsonpath={.status.phase} {.status.containerStatuses[0].ready}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Running false"))
-				replicaServerAnswers(g, 0)
-			}, 5*time.Minute, 2*time.Second).Should(Succeed())
-
-			By("not setting FIREBIRD_ROOT_PASSWORD, and labelling it as a replica")
-			cmd := exec.Command("kubectl", "get", "pod", replicaPod, "-n", namespace,
+			By("not setting FIREBIRD_ROOT_PASSWORD on the replica, and labelling it as one")
+			cmd = exec.Command("kubectl", "get", "pod", replicaPodName(0), "-n", namespace,
 				"-o", "jsonpath={.spec.containers[0].env[*].name} {.metadata.labels.app\\.kubernetes\\.io/component}")
 			output, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).NotTo(ContainSubstring("FIREBIRD_ROOT_PASSWORD"))
 			Expect(output).To(HaveSuffix("firebird-replica"))
 
-			By("letting the primary reach its security database remotely")
-			cmd = exec.Command("kubectl", "exec", replicaPod, "-n", namespace, "-c", firebirdContainer,
+			By("letting the primary reach the replica's security database remotely")
+			cmd = exec.Command("kubectl", "exec", replicaPodName(0), "-n", namespace, "-c", firebirdContainer,
 				"--", "cat", "/opt/firebird/databases.conf")
 			output, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(ContainSubstring("RemoteAccess = true"))
 
-			By("giving it its own data PVC, and the headless and read-only Services")
+			By("giving it its own data PVC, and the headless and read-only Services, the latter routing to it")
 			cmd = exec.Command("kubectl", "get", "pvc", replicaPVC(0), "-n", namespace, "-o", "jsonpath={.status.phase}")
 			output, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
@@ -217,29 +259,95 @@ spec:
 			output, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(Equal("None"))
-			cmd = exec.Command("kubectl", "get", "endpointslices", "-n", namespace,
-				"-l", "kubernetes.io/service-name="+replicationROService, "-o", "jsonpath={.items[*].endpoints[*].conditions.ready}")
-			output, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).NotTo(ContainSubstring("true"), "an unseeded replica must not serve clients")
-
-			By("reporting it Pending, with no replica streaming")
 			Eventually(func(g Gomega) {
-				g.Expect(replicationJSONPath(g, "{.status.replication.replicas[*].name} {.status.replication.replicas[*].state}")).
-					To(Equal(replicaPod + " Pending"))
-				g.Expect(replicationJSONPath(g, "{.status.replicas}")).To(Equal("0"))
+				cmd := exec.Command("kubectl", "get", "endpointslices", "-n", namespace,
+					"-l", "kubernetes.io/service-name="+replicationROService,
+					"-o", "jsonpath={.items[*].endpoints[*].conditions.ready}")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(ContainSubstring("true"))
 			}, time.Minute, 2*time.Second).Should(Succeed())
 		})
 
-		It("should add a replica when scaled to 2", func() {
+		It("should replicate rows and DDL to the replica, refusing writes there", func() {
+			By("creating a table and a row on the primary")
+			waitForPrimaryServing()
+			replicationSQL(Default, "localhost", replicationDatabase,
+				"CREATE TABLE MARKER (ID INTEGER);\nCOMMIT;\nINSERT INTO MARKER VALUES (1);\nCOMMIT;")
+
+			By("reading them through the read-only Service")
+			Eventually(func(g Gomega) {
+				g.Expect(replicationSQL(g, replicationROHost, replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")).
+					To(MatchRegexp(`N\s+1`))
+			}, time.Minute, 2*time.Second).Should(Succeed())
+
+			By("refusing a write on the replica")
+			output, err := replicationRunSQL(Default, "SYSDBA", replicationSysdbaSecret,
+				replicationROHost+":"+replicationDataPath+replicationDatabase, "INSERT INTO MARKER VALUES (2);\nCOMMIT;")
+			Expect(err).To(HaveOccurred())
+			Expect(output).To(ContainSubstring("read-only"))
+		})
+
+		It("should let a regular user log in on the replica", func() {
+			Eventually(func(g Gomega) {
+				output, err := replicationRunSQL(g, replicationReader, replicationReaderSecret,
+					replicationROHost+":"+replicationDataPath+replicationDatabase, "SELECT CURRENT_USER AS U FROM RDB$DATABASE;")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(MatchRegexp(`U\s+` + strings.ToUpper(replicationReader)))
+			}, time.Minute, 2*time.Second).Should(Succeed())
+		})
+
+		It("should seed a second replica when scaled to 2", func() {
 			cmd := exec.Command("kubectl", "scale", "instance", replicationInstanceName, "-n", namespace, "--replicas=2")
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			Eventually(func(g Gomega) {
-				replicaServerAnswers(g, 1)
-				g.Expect(strings.Fields(replicationJSONPath(g, "{.status.replication.replicas[*].state}"))).
-					To(Equal([]string{"Pending", "Pending"}))
-			}, 5*time.Minute, 2*time.Second).Should(Succeed())
+				expectReplicasStreaming(g, 2, securityDatabase, replicationDatabase)
+			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+
+			By("holding the rows copied, and streaming new ones")
+			waitForPrimaryServing()
+			replicationSQL(Default, "localhost", replicationDatabase, "INSERT INTO MARKER VALUES (2);\nCOMMIT;")
+			Eventually(func(g Gomega) {
+				for n := range 2 {
+					g.Expect(replicationSQL(g, replicaHost(n), replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")).
+						To(MatchRegexp(`N\s+2`), "replica %d", n)
+				}
+			}, time.Minute, 2*time.Second).Should(Succeed())
+		})
+
+		It("should seed a database added later to every replica", func() {
+			cmd := exec.Command("kubectl", "patch", "instance", replicationInstanceName, "-n", namespace, "--type=json",
+				"-p", fmt.Sprintf(`[{"op":"add","path":"/spec/databases/-","value":{"name":%q}}]`, replicationAddedDB))
+			_, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				expectReplicasStreaming(g, 2, securityDatabase, replicationDatabase, replicationAddedDB)
+			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+
+			waitForPrimaryServing()
+			replicationSQL(Default, "localhost", replicationAddedDB,
+				"CREATE TABLE ADDED (ID INTEGER);\nCOMMIT;\nINSERT INTO ADDED VALUES (1);\nCOMMIT;")
+			Eventually(func(g Gomega) {
+				for n := range 2 {
+					g.Expect(replicationSQL(g, replicaHost(n), replicationAddedDB, "SELECT COUNT(*) AS N FROM ADDED;")).
+						To(MatchRegexp(`N\s+1`), "replica %d", n)
+				}
+			}, time.Minute, 2*time.Second).Should(Succeed())
+		})
+
+		It("should drop a database removed from spec.databases from every replica", func() {
+			cmd := exec.Command("kubectl", "patch", "instance", replicationInstanceName, "-n", namespace, "--type=json",
+				"-p", `[{"op":"remove","path":"/spec/databases/1"}]`)
+			_, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				expectReplicasStreaming(g, 2, securityDatabase, replicationDatabase)
+				for n := range 2 {
+					g.Expect(replicaHasFile(n, replicationAddedDB)).To(BeFalse(), "replica %d", n)
+					g.Expect(replicaHasFile(n, replicationDatabase)).To(BeTrue(), "replica %d", n)
+				}
+			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
 		})
 
 		It("should drop the replication setup once scaled to 0", func() {
@@ -250,7 +358,7 @@ spec:
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("deleting the replication Secret and status, and restarting the pod without replication.conf")
+			By("deleting the replication Secret and status, and restarting the pod without replication.conf or replica-seed")
 			Eventually(func(g Gomega) {
 				cmd := exec.Command("kubectl", "get", "secret", replicationSecret, "-n", namespace)
 				_, err := utils.Run(cmd)
@@ -258,6 +366,7 @@ spec:
 				g.Expect(replicationJSONPath(g, "{.status.replication}")).To(BeEmpty())
 				g.Expect(replicationPodField(g, "{.status.startTime}")).NotTo(Equal(startTime))
 				g.Expect(replicationPodField(g, "{.spec.volumes[*].name}")).NotTo(ContainSubstring("replication"))
+				g.Expect(replicationPodField(g, "{.spec.initContainers[*].name}")).NotTo(ContainSubstring("replica-seed"))
 				g.Expect(replicationJSONPath(g, "{.status.phase}")).To(Equal("Ready"))
 				g.Expect(replicationJSONPath(g, "{.status.error}")).To(BeEmpty())
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())

@@ -549,6 +549,21 @@ func (r *InstanceReconciler) findInstancesForSecret(ctx context.Context, secret 
 	return requests
 }
 
+// findInstanceForPod maps an Instance's Firebird or replica pod to the
+// Instance, so a replica seed moves on as soon as a pod it waits for gets
+// there (e.g. into its replica-seed init container): neither the pod's
+// StatefulSet status nor anything else changes then. Other pods carrying
+// the instance label (backup Jobs, the delete-time backup Pod) are ignored.
+func findInstanceForPod(_ context.Context, pod client.Object) []reconcile.Request {
+	labels := pod.GetLabels()
+	name := labels[instanceLabelKey]
+	component := labels[firebirdComponentLabelKey]
+	if name == "" || (component != firebirdComponentValue && component != replicaComponentValue) {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name, Namespace: pod.GetNamespace()}}}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *InstanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &kubebirdv1.Instance{}, secretRefIndexField,
@@ -570,6 +585,7 @@ func (r *InstanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}).
 		Owns(&batchv1.CronJob{}).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.findInstancesForSecret)).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(findInstanceForPod)).
 		WatchesRawSource(source.Channel(r.seedEvents, &handler.EnqueueRequestForObject{})).
 		Named("instance").
 		Complete(r)
