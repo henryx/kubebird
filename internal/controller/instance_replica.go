@@ -268,8 +268,9 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 // replicas' StatefulSet, Services and aliases ConfigMap while it's greater
 // than 0 (deleted once it's not, the StatefulSet taking its PVCs along),
 // and one status.replication.replicas entry per replica pod, Pending until
-// seeded, then seeds them (reconcileReplicaSeed). primary is the primary's
-// StatefulSet.
+// seeded, then drops the databases dropped on the primary from them
+// (dropReplicaDatabases) and seeds them (reconcileReplicaSeed). primary is
+// the primary's StatefulSet.
 func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *kubebirdv1.Instance, primary *appsv1.StatefulSet) error {
 	if !replicationEnabled(instance) {
 		r.stopSeedRun(client.ObjectKeyFromObject(instance), "")
@@ -304,6 +305,9 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 	if err := r.syncReplicaStatuses(ctx, instance); err != nil {
 		return err
 	}
+	if err := r.dropReplicaDatabases(ctx, instance); err != nil {
+		return err
+	}
 	return r.reconcileReplicaSeed(ctx, instance, primary)
 }
 
@@ -319,7 +323,6 @@ func (r *InstanceReconciler) syncReplicaStatuses(ctx context.Context, instance *
 	for _, replica := range status.Replicas {
 		existing[replica.Name] = replica
 	}
-	replicated := replicatedDatabases(instance)
 	replicas := make([]kubebirdv1.ReplicaStatus, 0, instance.Spec.Replicas)
 	for n := range instance.Spec.Replicas {
 		name := replicaPodName(instance, n)
@@ -327,13 +330,6 @@ func (r *InstanceReconciler) syncReplicaStatuses(ctx context.Context, instance *
 		if !ok {
 			replica = kubebirdv1.ReplicaStatus{Name: name, State: kubebirdv1.ReplicaStatePending,
 				Message: "Waiting to be seeded from the primary"}
-		}
-		// A dropped database leaves the replicas' too (and with it
-		// replication.conf), so one created again under the same name is
-		// seeded again. Its copy stays on the replica's volume.
-		if slices.ContainsFunc(replica.Databases, func(db string) bool { return !slices.Contains(replicated, db) }) {
-			replica.Databases = slices.DeleteFunc(slices.Clone(replica.Databases),
-				func(db string) bool { return !slices.Contains(replicated, db) })
 		}
 		replicas = append(replicas, replica)
 	}
@@ -379,4 +375,91 @@ func (r *InstanceReconciler) deleteReplicaResources(ctx context.Context, instanc
 		return r.Status().Update(ctx, instance)
 	}
 	return nil
+}
+
+// replicaDropScript drops the database $1 from a replica, through its
+// server, as SYSDBA (password $2): gfix -shut single -force 0 first
+// disconnects whatever is attached (clients of "<name>-ro", the primary's
+// replication), since DROP DATABASE fails with "object ... is in use"
+// otherwise. A read-only replica needs no gfix -replica none to be dropped.
+// Confirmed against 4.0.3 and 5.0.4. A missing file is already dropped;
+// gfix's failure is ignored, since it also fails ("Target shutdown mode is
+// invalid") on a database a failed earlier attempt left shut down, and
+// DROP DATABASE tells anyway.
+const replicaDropScript = `set -e
+if [ ! -f "$1" ]; then
+	exit 0
+fi
+` + binGfix + ` -shut single -force 0 ` + flagUser + ` ` + sysdbaUsername + ` ` + flagPassword + ` "$2" "localhost:$1" || true
+echo 'DROP DATABASE;' | ` + binIsql + ` -q ` + flagUser + ` ` + sysdbaUsername + ` ` + flagPassword + ` "$2" "localhost:$1"
+`
+
+// droppedReplicaDatabases returns the databases replica holds that the
+// primary no longer replicates, i.e. dropped from spec.databases.
+func droppedReplicaDatabases(instance *kubebirdv1.Instance, databases []string) []string {
+	replicated := replicatedDatabases(instance)
+	return slices.DeleteFunc(slices.Clone(databases), func(name string) bool { return slices.Contains(replicated, name) })
+}
+
+// dropReplicaDatabases drops, from every replica whose pod is ready, the
+// databases dropped on the primary (still in its
+// status.replication.replicas[].databases), and then forgets them. A
+// replica whose pod isn't ready keeps them listed until it is: the primary
+// no longer replicates them, since replication.conf only has blocks for
+// status.databases.
+func (r *InstanceReconciler) dropReplicaDatabases(ctx context.Context, instance *kubebirdv1.Instance) error {
+	status := instance.Status.Replication
+	if status == nil {
+		return nil
+	}
+	changed := false
+	var password string
+	for i := range status.Replicas {
+		replica := &status.Replicas[i]
+		dropped := droppedReplicaDatabases(instance, replica.Databases)
+		if len(dropped) == 0 {
+			continue
+		}
+		pod, err := r.getPod(ctx, instance, replica.Name)
+		if err != nil {
+			return err
+		}
+		if seedPodStateOf(pod) != seedPodServing || !podReady(pod) {
+			logf.FromContext(ctx).Info("Waiting for the replica pod to be ready to drop databases",
+				"pod", replica.Name, "databases", dropped)
+			continue
+		}
+		if password == "" {
+			if password, err = r.sysdbaPassword(ctx, instance); err != nil {
+				return err
+			}
+		}
+		for _, name := range dropped {
+			if _, err := r.execInPodWithSecrets(ctx, instance.Namespace, pod.Name, "",
+				"sh", "-c", replicaDropScript, "sh", path.Join(primaryDataMountPath, name), secret(password)); err != nil {
+				return fmt.Errorf("failed to drop database %q from replica %s: %w", name, pod.Name, err)
+			}
+			logf.FromContext(ctx).Info("Dropped database from replica", "pod", pod.Name, "database", name)
+			replica.Databases = slices.DeleteFunc(replica.Databases, func(db string) bool { return db == name })
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return r.Status().Update(ctx, instance)
+}
+
+// forgetReplicaCopies drops names from every replica's databases, for
+// databases created or restored on the primary: a copy a replica holds
+// under that name is of an older file, replaced when the replica is seeded
+// with the new one.
+func forgetReplicaCopies(instance *kubebirdv1.Instance, names ...string) {
+	if instance.Status.Replication == nil || len(names) == 0 {
+		return
+	}
+	for i := range instance.Status.Replication.Replicas {
+		replica := &instance.Status.Replication.Replicas[i]
+		replica.Databases = slices.DeleteFunc(replica.Databases, func(db string) bool { return slices.Contains(names, db) })
+	}
 }

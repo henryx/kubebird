@@ -190,7 +190,11 @@ func (r *InstanceReconciler) reconcileDatabases(ctx context.Context, instance *k
 	instance.Status.DatabaseCount = int32(len(databases))
 	// A dropped database is no longer published, and a created or restored
 	// one is a new file: publish it (again) if replication is enabled.
-	forgetPublications(instance, append(removed, databases[len(databases)-len(pending):]...)...)
+	newFiles := databases[len(databases)-len(pending):]
+	forgetPublications(instance, append(slices.Clone(removed), newFiles...)...)
+	// A removed database stays in the replicas' databases until
+	// dropReplicaDatabases drops it from them.
+	forgetReplicaCopies(instance, newFiles...)
 	instance.Status.Warning = warning
 
 	return r.Status().Update(ctx, instance)

@@ -467,8 +467,9 @@ func (r *InstanceReconciler) startReplicaSeed(ctx context.Context, instance *kub
 		}
 		targets = append(targets, kubebirdv1.ReplicaSeedTarget{Name: replica.Name, Databases: databases})
 		if replica.State != kubebirdv1.ReplicaStateStreaming {
-			// Its whole data is replaced.
-			replica.Databases = nil
+			// Its whole data is replaced, except databases dropped on the
+			// primary, still to be dropped from it (dropReplicaDatabases).
+			replica.Databases = droppedReplicaDatabases(instance, replica.Databases)
 		}
 		replica.State = kubebirdv1.ReplicaStateSeeding
 		replica.Message = "Seeding from the primary"
@@ -524,17 +525,26 @@ func (r *InstanceReconciler) driveReplicaSeed(ctx context.Context, instance *kub
 	status := instance.Status.Replication
 	seed := status.Seed
 
-	// Targets scaled away are dropped; their copy, if running, is stopped
-	// by stopSeedRun on the next reconcile, as the targets changed.
+	// Targets scaled away leave the seed, and so do databases dropped on
+	// the primary between the seed's start and the primary's restart; a
+	// copy running for them fails and is retried without them.
 	kept := slices.DeleteFunc(slices.Clone(seed.Replicas), func(target kubebirdv1.ReplicaSeedTarget) bool {
 		return !slices.ContainsFunc(status.Replicas, func(replica kubebirdv1.ReplicaStatus) bool { return replica.Name == target.Name })
 	})
-	if len(kept) != len(seed.Replicas) {
+	pruned := len(kept) != len(seed.Replicas)
+	for i := range kept {
+		if dropped := droppedReplicaDatabases(instance, kept[i].Databases); len(dropped) > 0 {
+			kept[i].Databases = slices.DeleteFunc(slices.Clone(kept[i].Databases),
+				func(name string) bool { return slices.Contains(dropped, name) })
+			pruned = true
+		}
+	}
+	if pruned {
 		seed.Replicas = kept
 		if err := r.Status().Update(ctx, instance); err != nil {
 			return err
 		}
-		return waiting("Dropped scaled-down replicas from the replica seed")
+		return waiting("Dropped scaled-down replicas and dropped databases from the replica seed")
 	}
 
 	primary, err := r.getPod(ctx, instance, firebirdPodName(instance))
@@ -640,7 +650,9 @@ func (r *InstanceReconciler) finishReplicaSeed(ctx context.Context, instance *ku
 			continue
 		}
 		held := append(slices.Clone(replica.Databases), databases...)
-		replica.Databases = slices.DeleteFunc(slices.Clone(order), func(name string) bool { return !slices.Contains(held, name) })
+		replica.Databases = append(slices.DeleteFunc(slices.Clone(order), func(name string) bool { return !slices.Contains(held, name) }),
+			// Dropped on the primary, still to be dropped from the replica.
+			droppedReplicaDatabases(instance, replica.Databases)...)
 		replica.State = kubebirdv1.ReplicaStateStreaming
 		replica.Message = "Streaming from the primary"
 	}

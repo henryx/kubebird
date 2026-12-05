@@ -608,21 +608,142 @@ func TestReplicaStatefulSetSeedInitContainer(t *testing.T) {
 	}
 }
 
-// TestSyncReplicaStatusesDropsDatabases checks a database dropped from
-// status.databases leaves the replicas' too.
-func TestSyncReplicaStatusesDropsDatabases(t *testing.T) {
-	instance := replicaTestInstance(1)
-	instance.Status.Databases = nil
-	instance.Status.Replication = &kubebirdv1.ReplicationStatus{Replicas: []kubebirdv1.ReplicaStatus{{
-		Name: testReplica0, State: kubebirdv1.ReplicaStateStreaming,
-		Databases: []string{testSecurityDatabase4, streamingTestDatabaseA},
-	}}}
-	r := replicationTestReconciler(t, instance, instance)
-	if err := r.syncReplicaStatuses(context.Background(), instance); err != nil {
+// dropTestStubs writes stub gfix and isql into a new directory and
+// returns it: gfix logs its arguments to $STUB_DIR/gfix.log, isql logs its
+// arguments and stdin to $STUB_DIR/isql.log, then removes the database
+// file named by its last argument ("localhost:<path>"), or fails when
+// STUB_FAIL_ISQL is set.
+func dropTestStubs(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	stubs := map[string]string{
+		binGfix: `echo "$@" >> "$STUB_DIR/gfix.log"
+exit 1
+`,
+		binIsql: `echo "$@" >> "$STUB_DIR/isql.log"
+cat >> "$STUB_DIR/isql.log"
+[ -z "$STUB_FAIL_ISQL" ] || { echo "object is in use" >&2; exit 1; }
+for last; do :; done
+rm "${last#localhost:}"
+`,
+	}
+	for name, body := range stubs {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return bin
+}
+
+// TestDropReplicaDatabases checks a database dropped on the primary is
+// dropped from every ready replica through its server, after disconnecting
+// whatever is attached, and stays listed on a replica that isn't ready.
+func TestDropReplicaDatabases(t *testing.T) {
+	ctx := context.Background()
+	held := []string{testSecurityDatabase4, seedTestDatabase, seedTestDatabaseB}
+	instance := seedTestInstance([]string{seedTestDatabase},
+		kubebirdv1.ReplicaStatus{Name: testReplica0, State: kubebirdv1.ReplicaStateStreaming, Databases: held},
+		kubebirdv1.ReplicaStatus{Name: testReplica1, State: kubebirdv1.ReplicaStateStreaming, Databases: held})
+	env := newSeedTestEnv(t, instance, []string{testReplica0, testReplica1},
+		seedTestPod(testReplica0, seedPodServing, true, ""),
+		seedTestPod(testReplica1, seedPodServing, false, ""))
+	stubDir := t.TempDir()
+	t.Setenv("PATH", dropTestStubs(t)+":"+os.Getenv("PATH"))
+	t.Setenv("STUB_DIR", stubDir)
+	dropped := filepath.Join(env.roots[testReplica0], seedTestDatabaseB)
+	writeFile(t, dropped, "b")
+	writeFile(t, filepath.Join(env.roots[testReplica0], seedTestDatabase), "a")
+
+	if err := env.r.dropReplicaDatabases(ctx, instance); err != nil {
 		t.Fatal(err)
 	}
-	if got := instance.Status.Replication.Replicas[0].Databases; !slices.Equal(got, []string{testSecurityDatabase4}) {
-		t.Errorf("replica databases = %v, want the security database only", got)
+	if exists(dropped) || !exists(filepath.Join(env.roots[testReplica0], seedTestDatabase)) {
+		t.Fatalf("b.fdb kept: %v, a.fdb kept: %v; want only b.fdb dropped", exists(dropped),
+			exists(filepath.Join(env.roots[testReplica0], seedTestDatabase)))
+	}
+	if got := readFile(t, filepath.Join(stubDir, "gfix.log")); got != "-shut single -force 0 -user SYSDBA -password "+
+		replicationTestPassword+" localhost:"+dropped+"\n" {
+		t.Errorf("gfix calls = %q, want one shutdown of b.fdb", got)
+	}
+	if got := readFile(t, filepath.Join(stubDir, "isql.log")); !strings.Contains(got, "DROP DATABASE;") {
+		t.Errorf("isql calls = %q, want a DROP DATABASE", got)
+	}
+	replicas := instance.Status.Replication.Replicas
+	if !slices.Equal(replicas[0].Databases, []string{testSecurityDatabase4, seedTestDatabase}) {
+		t.Errorf("ready replica's databases = %v, want b.fdb forgotten", replicas[0].Databases)
+	}
+	if !slices.Equal(replicas[1].Databases, held) {
+		t.Errorf("unready replica's databases = %v, want b.fdb kept until it's ready", replicas[1].Databases)
+	}
+
+	// Once ready: already gone from its volume, so only forgotten.
+	env.setPod(t, seedTestPod(testReplica1, seedPodServing, true, ""))
+	if err := env.r.dropReplicaDatabases(ctx, instance); err != nil {
+		t.Fatal(err)
+	}
+	if got := instance.Status.Replication.Replicas[1].Databases; slices.Contains(got, seedTestDatabaseB) {
+		t.Errorf("databases = %v, want b.fdb forgotten", got)
+	}
+	if got := readFile(t, filepath.Join(stubDir, "gfix.log")); strings.Count(got, "\n") != 1 {
+		t.Errorf("gfix ran for a database already gone: %q", got)
+	}
+}
+
+func TestDropReplicaDatabasesFails(t *testing.T) {
+	ctx := context.Background()
+	held := []string{testSecurityDatabase4, seedTestDatabaseB}
+	instance := seedTestInstance(nil,
+		kubebirdv1.ReplicaStatus{Name: testReplica0, State: kubebirdv1.ReplicaStateStreaming, Databases: held})
+	env := newSeedTestEnv(t, instance, []string{testReplica0}, seedTestPod(testReplica0, seedPodServing, true, ""))
+	t.Setenv("PATH", dropTestStubs(t)+":"+os.Getenv("PATH"))
+	t.Setenv("STUB_DIR", t.TempDir())
+	t.Setenv("STUB_FAIL_ISQL", "1")
+	writeFile(t, filepath.Join(env.roots[testReplica0], seedTestDatabaseB), "b")
+
+	err := env.r.dropReplicaDatabases(ctx, instance)
+	if err == nil || !strings.Contains(err.Error(), "object is in use") {
+		t.Fatalf("dropReplicaDatabases = %v, want isql's failure", err)
+	}
+	if !slices.Equal(instance.Status.Replication.Replicas[0].Databases, held) {
+		t.Errorf("databases = %v, want b.fdb kept for a retry", instance.Status.Replication.Replicas[0].Databases)
+	}
+}
+
+// TestReplicaCopiesOfRecreatedDatabases checks a database created again
+// under a dropped one's name is seeded again rather than taken for the
+// old copy, and a full reseed keeps the databases still to be dropped.
+func TestReplicaCopiesOfRecreatedDatabases(t *testing.T) {
+	instance := seedTestInstance([]string{seedTestDatabase},
+		kubebirdv1.ReplicaStatus{Name: testReplica0, State: kubebirdv1.ReplicaStateStreaming,
+			Databases: []string{testSecurityDatabase4, seedTestDatabase, seedTestDatabaseB}})
+	if got := droppedReplicaDatabases(instance, instance.Status.Replication.Replicas[0].Databases); !slices.Equal(got,
+		[]string{seedTestDatabaseB}) {
+		t.Errorf("dropped = %v, want b.fdb", got)
+	}
+	forgetReplicaCopies(instance, seedTestDatabase)
+	replica := instance.Status.Replication.Replicas[0]
+	if !slices.Equal(replica.Databases, []string{testSecurityDatabase4, seedTestDatabaseB}) {
+		t.Errorf("databases = %v, want a.fdb forgotten, b.fdb kept to be dropped", replica.Databases)
+	}
+	if got := replicaSeedDatabases(instance, replica); !slices.Equal(got, []string{seedTestDatabase}) {
+		t.Errorf("seed databases = %v, want a.fdb seeded again", got)
+	}
+
+	// A failed replica is seeded with everything, b.fdb still to drop.
+	ctx := context.Background()
+	instance.Status.Replication.Replicas[0].State = kubebirdv1.ReplicaStateFailed
+	env := newSeedTestEnv(t, instance, []string{testReplica0}, seedTestPod(testReplica0, seedPodHeld, false, ""))
+	wantWaiting(t, env.r.reconcileReplicaSeed(ctx, instance, rolledOutStatefulSet(true)), "starting the seed")
+	if got := instance.Status.Replication.Replicas[0].Databases; !slices.Equal(got, []string{seedTestDatabaseB}) {
+		t.Errorf("databases while reseeding = %v, want only b.fdb, still to drop", got)
+	}
+	seeded := map[string]bool{testReplica0: true}
+	if err := env.r.finishReplicaSeed(ctx, instance, seeded); err != nil {
+		t.Fatal(err)
+	}
+	if got := instance.Status.Replication.Replicas[0].Databases; !slices.Equal(got,
+		[]string{testSecurityDatabase4, seedTestDatabase, seedTestDatabaseB}) {
+		t.Errorf("databases after the seed = %v, want the seeded ones then b.fdb, still to drop", got)
 	}
 }
 
