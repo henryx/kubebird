@@ -1,0 +1,339 @@
+/*
+Copyright 2026 Enrico Bianchi.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	kubebirdv1 "github.com/henryx/kubebird/api/v1"
+)
+
+// Detecting a replica that missed the primary's changes (TODO.md, section
+// 5). Confirmed against the 4.0.3 and 5.0.4 images: when the primary
+// can't reach a sync replica (its name doesn't resolve, nothing listens,
+// or it went away while attached), the commit still succeeds, replication
+// of that database stops for the attachment, and the primary appends an
+// entry to its replication.log (always at /opt/firebird/replication.log,
+// replication.conf has no setting for it):
+//
+//	<host> (primary) Sat Dec  5 17:10:30 2026
+//		Database: /var/lib/firebird/data/test.fdb
+//		ERROR: Unable to complete network request to host "<replica host>".
+//		Failed to establish a connection.
+//
+// entries being separated by an empty line. The next attachment
+// replicates again, without what changed in between: the replica has a
+// gap. A conflict applying a change (e.g. a row missing on the replica) is
+// only a WARNING in the replica's own log, never an error on the primary.
+//
+// The log is kept on the primary's PVC (replicationLogFileName, mounted
+// over /opt/firebird/replication.log), so an entry survives the pod
+// restarting before the operator read it, and so it can be read from the
+// primary's replica-seed init container as well as from its server.
+const (
+	// replicationLogFileName is the primary's replication.log on its data
+	// PVC.
+	replicationLogFileName = ".kubebird-replication.log"
+	// replicationLogMountPath is where Firebird writes replication.log.
+	replicationLogMountPath = "/opt/firebird/replication.log"
+
+	// replicationLogReadLimit is the most bytes of the log one reconcile
+	// reads.
+	replicationLogReadLimit = 1 << 20
+
+	// replicationLogPollInterval is how often Reconcile runs while the
+	// Instance has replicas, to read new entries of the log.
+	replicationLogPollInterval = 30 * time.Second
+
+	// replicationLogMessageLimit caps the log's error quoted in a
+	// replica's status message.
+	replicationLogMessageLimit = 200
+)
+
+// replicationLogPath is replicationLogFileName's path in the primary's pod.
+var replicationLogPath = path.Join(primaryDataMountPath, replicationLogFileName)
+
+// replicationLogInitScript creates the log on the primary's PVC before
+// the server starts: a subPath mount of a missing file would be created as
+// a directory.
+func replicationLogInitScript() string {
+	return fmt.Sprintf("touch %[1]s\nchown %[2]s %[1]s\nchmod 660 %[1]s\n", shellQuote(replicationLogPath), fileOwner)
+}
+
+// replicationLogReadScript prints "<offset> <size>" on its first line,
+// then up to $3 bytes of the log $1 from offset $2, or from its start when
+// the log is shorter than that (a fresh PVC).
+const replicationLogReadScript = `if [ ! -f "$1" ]; then echo "0 0"; exit 0; fi
+size=$(wc -c < "$1" | tr -d ' ')
+off=$2
+if [ "$size" -lt "$off" ]; then off=0; fi
+echo "$off $size"
+tail -c +$((off + 1)) "$1" | head -c "$3"
+`
+
+// replicationLogError is an error entry of the primary's replication.log.
+type replicationLogError struct {
+	// database is the file name of the database, empty when the entry has
+	// none or it isn't in the primary's data directory.
+	database string
+	// host is the host the error names, if any.
+	host string
+	// message is the error, its lines joined.
+	message string
+}
+
+// replicationLogHostPattern finds the host a network error names.
+var replicationLogHostPattern = regexp.MustCompile(`host "([^"]+)"`)
+
+// parseReplicationLog returns the error entries of a piece of the
+// primary's replication.log, in order. Warnings are skipped.
+func parseReplicationLog(text string) []replicationLogError {
+	var errs []replicationLogError
+	var database string
+	var message []string
+	flush := func() {
+		if len(message) > 0 {
+			entry := replicationLogError{database: database, message: strings.Join(message, " ")}
+			if m := replicationLogHostPattern.FindStringSubmatch(entry.message); m != nil {
+				entry.host = m[1]
+			}
+			errs = append(errs, entry)
+		}
+		database, message = "", nil
+	}
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case trimmed == "":
+			flush()
+		case strings.HasPrefix(trimmed, "Database:"):
+			database = ""
+			if dir, file := path.Split(strings.TrimSpace(strings.TrimPrefix(trimmed, "Database:"))); path.Clean(dir) == primaryDataMountPath {
+				database = file
+			}
+		case strings.HasPrefix(trimmed, "ERROR:"):
+			message = append(message, strings.TrimSpace(strings.TrimPrefix(trimmed, "ERROR:")))
+		case strings.HasPrefix(trimmed, "WARNING:"):
+			// A warning's own lines aren't an error's.
+			if len(message) > 0 {
+				flush()
+			}
+		case len(message) > 0 && strings.HasPrefix(line, "\t"):
+			message = append(message, trimmed)
+		}
+	}
+	flush()
+	return errs
+}
+
+// replicasForLogError returns the names of the replicas an error of the
+// primary's log is about: the replica whose host it names, none when it
+// names another host (e.g. a replica scaled away), or every replica the
+// primary sends the database to when it names no host.
+func replicasForLogError(instance *kubebirdv1.Instance, entry replicationLogError) []string {
+	status := instance.Status.Replication
+	if entry.host != "" {
+		for _, replica := range status.Replicas {
+			host := strings.TrimSuffix(replicaHost(instance, replica.Name), fmt.Sprintf("/%d", firebirdPort))
+			if entry.host == host || strings.HasPrefix(entry.host, host+"/") || strings.HasPrefix(entry.host, host+":") {
+				return []string{replica.Name}
+			}
+		}
+		return nil
+	}
+	if entry.database == "" {
+		return nil
+	}
+	return replicaTargets(instance)[entry.database]
+}
+
+// applyReplicationLogErrors records what the errors mean for the replicas
+// they're about, reporting whether status changed:
+//   - a Streaming replica missed changes: it's Failed, which drops it from
+//     replication.conf, and the next seed copies every database to it;
+//   - a Seeding one missed changes to the databases it already held, before
+//     the primary stopped for the seed (the server isn't running during
+//     the copy, so it logs nothing then): its seed copies every database.
+//     The log is read before each step of a seed, so this happens before
+//     the copy starts;
+//   - a Pending or Failed one is seeded in full anyway.
+func applyReplicationLogErrors(instance *kubebirdv1.Instance, errs []replicationLogError) bool {
+	status := instance.Status.Replication
+	changed := false
+	for _, entry := range errs {
+		for _, name := range replicasForLogError(instance, entry) {
+			i := slices.IndexFunc(status.Replicas, func(replica kubebirdv1.ReplicaStatus) bool { return replica.Name == name })
+			if i < 0 {
+				continue
+			}
+			replica := &status.Replicas[i]
+			missed := truncate(fmt.Sprintf("Missed the primary's changes to %s: %s", entry.database, entry.message),
+				replicationLogMessageLimit)
+			switch replica.State {
+			case kubebirdv1.ReplicaStateStreaming:
+				replica.State = kubebirdv1.ReplicaStateFailed
+				replica.Message = missed
+				changed = true
+			case kubebirdv1.ReplicaStateSeeding:
+				if status.Seed == nil {
+					continue
+				}
+				j := slices.IndexFunc(status.Seed.Replicas, func(target kubebirdv1.ReplicaSeedTarget) bool { return target.Name == name })
+				if j < 0 {
+					continue
+				}
+				// Its whole data is replaced, as for a Failed replica.
+				status.Seed.Replicas[j].Databases = replicatedDatabases(instance)
+				replica.Databases = droppedReplicaDatabases(instance, replica.Databases)
+				replica.Message = missed
+				changed = true
+			default:
+			}
+		}
+	}
+	if changed {
+		instance.Status.Replicas = streamingReplicas(status.Replicas)
+	}
+	return changed
+}
+
+// truncate cuts s to at most n bytes, marking the cut.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n-3] + "..."
+}
+
+// reconcileReplicationLog reads the new entries of the primary's
+// replication.log, from its server or from its replica-seed init container
+// (the log is on the PVC both mount), and marks the replicas they name as
+// having missed changes (applyReplicationLogErrors), recording how far it
+// read in status.replication.logOffset. While the primary is in neither
+// state, the log is read later: the server doesn't run, so nothing is
+// added to it meanwhile. With more than replicationLogReadLimit bytes
+// left, it reads on before anything else happens. A line still being
+// written is read again next time.
+func (r *InstanceReconciler) reconcileReplicationLog(ctx context.Context, instance *kubebirdv1.Instance) error {
+	status := instance.Status.Replication
+	pod, err := r.getPod(ctx, instance, firebirdPodName(instance))
+	if err != nil {
+		return err
+	}
+	var container string
+	switch {
+	case podReady(pod):
+		container = containerName
+	case seedPodStateOf(pod) == seedPodHeld:
+		container = replicaSeedContainerName
+	default:
+		return nil
+	}
+	out, err := r.execScript(ctx, instance.Namespace, pod.Name, container, replicationLogReadScript,
+		replicationLogPath, strconv.FormatInt(status.LogOffset, 10), strconv.Itoa(replicationLogReadLimit))
+	if err != nil {
+		return fmt.Errorf("failed to read the primary's replication.log: %w", err)
+	}
+	offset, size, text, err := parseReplicationLogRead(out)
+	if err != nil {
+		return err
+	}
+	more := offset+int64(len(text)) < size && len(text) == replicationLogReadLimit
+	// Only whole lines: the rest is read again next time.
+	if end := strings.LastIndexByte(text, '\n'); end >= 0 || len(text) < replicationLogReadLimit {
+		text = text[:end+1]
+	}
+	next := offset + int64(len(text))
+
+	errs := parseReplicationLog(text)
+	changed := applyReplicationLogErrors(instance, errs)
+	if !changed && next == status.LogOffset {
+		return nil
+	}
+	status.LogOffset = next
+	if err := r.Status().Update(ctx, instance); err != nil {
+		return fmt.Errorf("failed to record the primary's replication.log errors: %w", err)
+	}
+	if changed {
+		logf.FromContext(ctx).Info("Found replicas that missed the primary's changes in its replication.log",
+			"errors", len(errs))
+	}
+	if more {
+		return waiting("Reading the primary's replication.log")
+	}
+	return nil
+}
+
+// parseReplicationLogRead splits replicationLogReadScript's output.
+func parseReplicationLogRead(out string) (offset, size int64, text string, err error) {
+	header, text, _ := strings.Cut(out, "\n")
+	fields := strings.Fields(header)
+	if len(fields) != 2 {
+		return 0, 0, "", fmt.Errorf("unexpected replication.log read header %q", header)
+	}
+	if offset, err = strconv.ParseInt(fields[0], 10, 64); err == nil {
+		size, err = strconv.ParseInt(fields[1], 10, 64)
+	}
+	if err != nil {
+		return 0, 0, "", fmt.Errorf("unexpected replication.log read header %q: %w", header, err)
+	}
+	return offset, size, text, nil
+}
+
+// fenceFailedReplicas removes the seeded marker from every Failed replica
+// whose pod is ready, so its readiness probe fails and the read-only
+// Service stops routing to it: it may lack the primary's latest changes.
+// Its next seed copies every database anyway (see replicaSeedDatabases).
+func (r *InstanceReconciler) fenceFailedReplicas(ctx context.Context, instance *kubebirdv1.Instance) error {
+	for _, replica := range instance.Status.Replication.Replicas {
+		if replica.State != kubebirdv1.ReplicaStateFailed {
+			continue
+		}
+		pod, err := r.getPod(ctx, instance, replica.Name)
+		if err != nil {
+			return err
+		}
+		if !podReady(pod) {
+			continue
+		}
+		if _, err := r.execScript(ctx, pod.Namespace, pod.Name, containerName, `rm -f "$1"`, replicaSeededMarker); err != nil {
+			return fmt.Errorf("failed to take failed replica %s out of the read-only Service: %w", pod.Name, err)
+		}
+		logf.FromContext(ctx).Info("Took a failed replica out of the read-only Service", "pod", pod.Name)
+	}
+	return nil
+}
+
+// replicationLogPoll is how soon Reconcile runs again after a successful
+// reconcile: while the Instance has replicas, it runs again after
+// replicationLogPollInterval, since nothing else signals a new entry in
+// the primary's replication.log.
+func replicationLogPoll(instance *kubebirdv1.Instance) time.Duration {
+	if replicationEnabled(instance) {
+		return replicationLogPollInterval
+	}
+	return 0
+}

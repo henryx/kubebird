@@ -158,7 +158,9 @@ func replicaHasFile(n int, name string) bool {
 // through "<name>-ro", writes refused there, a regular user logging in on
 // it, a second replica seeded when scaled to 2, a database added later
 // seeded to both and, once removed from spec.databases, dropped from both,
-// and everything removed again once scaled to 0 through the scale
+// a replica whose pod was deleted while the primary took writes marked
+// Failed (the primary's commits carrying on) and seeded again with every
+// row, and everything removed again once scaled to 0 through the scale
 // subresource.
 //
 // It must be called from inside the "Manager" Ordered Describe in
@@ -348,6 +350,66 @@ spec:
 					g.Expect(replicaHasFile(n, replicationDatabase)).To(BeTrue(), "replica %d", n)
 				}
 			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+		})
+
+		It("should reseed a replica that missed the primary's changes", func() {
+			By("waiting for the primary to finish rolling out, since dropping a database changed its replication.conf")
+			cmd := exec.Command("kubectl", "rollout", "status", "statefulset", replicationInstanceName,
+				"-n", namespace, "--timeout=5m")
+			_, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			waitForPrimaryServing()
+
+			By("deleting a replica's pod while the primary takes writes, every commit succeeding until it's Failed")
+			cmd = exec.Command("kubectl", "delete", "pod", replicaPodName(1), "-n", namespace, "--wait=false")
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			statePath := "{.status.replication.replicas[1].state}"
+			deadline := time.Now().Add(3 * time.Minute)
+			rows := 2
+			for {
+				_, insertErr := replicationRunSQL(Default, "SYSDBA", replicationSysdbaSecret,
+					"localhost:"+replicationDataPath+replicationDatabase,
+					fmt.Sprintf("INSERT INTO MARKER VALUES (%d);\nCOMMIT;", 100+rows))
+				// Failed, or already Seeding again: only a missed change
+				// takes a Streaming replica out of Streaming here. The
+				// primary may be restarting already, dropping the replica
+				// from its replication.conf.
+				if state := replicationJSONPath(Default, statePath); state != "Streaming" {
+					if state == "Failed" {
+						Expect(replicationJSONPath(Default, "{.status.replication.replicas[1].message}")).
+							To(ContainSubstring("Missed the primary's changes to"))
+					}
+					break
+				}
+				Expect(insertErr).NotTo(HaveOccurred(), "a commit failed while a replica was unreachable")
+				rows++
+				Expect(time.Now()).To(BeTemporally("<", deadline), "replica 1 never failed")
+				time.Sleep(500 * time.Millisecond)
+			}
+			Expect(replicationJSONPath(Default, "{.status.replication.replicas[0].state}")).To(Equal("Streaming"))
+
+			By("having logged it in the replication.log kept on the primary's PVC")
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "exec", replicationPodName, "-n", namespace, "-c", firebirdContainer,
+					"--", "cat", replicationDataPath+".kubebird-replication.log")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(ContainSubstring(replicaPodName(1) + "." + replicationReplicaSTS))
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("seeding it again, holding every row")
+			Eventually(func(g Gomega) {
+				expectReplicasStreaming(g, 2, securityDatabase, replicationDatabase)
+			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+			waitForPrimaryServing()
+			count := replicationSQL(Default, "localhost", replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")
+			Eventually(func(g Gomega) {
+				for n := range 2 {
+					g.Expect(replicationSQL(g, replicaHost(n), replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")).
+						To(Equal(count), "replica %d", n)
+				}
+			}, time.Minute, 2*time.Second).Should(Succeed())
 		})
 
 		It("should drop the replication setup once scaled to 0", func() {

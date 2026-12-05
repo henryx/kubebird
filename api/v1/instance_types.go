@@ -699,6 +699,14 @@ type ReplicationStatus struct {
 	// each replica while the primary's server is stopped.
 	// +optional
 	Seed *ReplicaSeed `json:"seed,omitempty"`
+
+	// logOffset is how far, in bytes, the operator has read the primary's
+	// replication.log, which records the replicas the primary couldn't
+	// reach. A replica it names lost the primary's changes and is seeded
+	// again.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	LogOffset int64 `json:"logOffset,omitempty"`
 }
 
 // ReplicaSeed is a seed of replicas in progress.

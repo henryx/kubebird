@@ -1684,6 +1684,15 @@ spec:
                   replication tracks the replicas while spec.replicas is greater than
                   0, or while there are replicas left to remove.
                 properties:
+                  logOffset:
+                    description: |-
+                      logOffset is how far, in bytes, the operator has read the primary's
+                      replication.log, which records the replicas the primary couldn't
+                      reach. A replica it names lost the primary's changes and is seeded
+                      again.
+                    format: int64
+                    minimum: 0
+                    type: integer
                   publishedDatabases:
                     description: |-
                       publishedDatabases lists the databases (the security database

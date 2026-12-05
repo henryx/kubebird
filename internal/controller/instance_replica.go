@@ -305,6 +305,14 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 	if err := r.syncReplicaStatuses(ctx, instance); err != nil {
 		return err
 	}
+	// Before the seed's step: a replica that missed changes is seeded in
+	// full (see applyReplicationLogErrors).
+	if err := r.reconcileReplicationLog(ctx, instance); err != nil {
+		return err
+	}
+	if err := r.fenceFailedReplicas(ctx, instance); err != nil {
+		return err
+	}
 	if err := r.dropReplicaDatabases(ctx, instance); err != nil {
 		return err
 	}

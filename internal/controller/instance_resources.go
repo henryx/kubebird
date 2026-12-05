@@ -520,7 +520,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	}
 	initScript := securityDatabaseInitScript(instance)
 	if replicationEnabled(instance) {
-		initScript += securityDatabasePublishScript(instance)
+		initScript += securityDatabasePublishScript(instance) + replicationLogInitScript()
 	}
 	sts.Spec.Template.Spec.InitContainers = []corev1.Container{
 		{

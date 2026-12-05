@@ -352,8 +352,11 @@ func (r *InstanceReconciler) reconcileS3Restore(ctx context.Context, instance *k
 	return waiting("Restarting the Firebird pod to restore new databases from S3")
 }
 
-// podReady reports whether pod's Ready condition is true.
+// podReady reports whether pod's Ready condition is true; false for no pod.
 func podReady(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
 	for _, c := range pod.Status.Conditions {
 		if c.Type == corev1.PodReady {
 			return c.Status == corev1.ConditionTrue

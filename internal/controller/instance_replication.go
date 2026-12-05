@@ -242,7 +242,8 @@ func (r *InstanceReconciler) reconcileReplicationSecret(ctx context.Context, ins
 // addReplicationToPodTemplate mounts the primary's replication.conf into
 // the firebird container and hashes it into the pod template, so a changed
 // configuration restarts the pod: Firebird only reads it when a database
-// is attached, which a running server may never do again.
+// is attached, which a running server may never do again. It also mounts
+// replication.log from the primary's PVC (replicationLogFileName).
 func addReplicationToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance, password string) {
 	if !replicationEnabled(instance) {
 		return
@@ -262,6 +263,11 @@ func addReplicationToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.I
 				MountPath: replicationMountPath,
 				SubPath:   replicationSecretKey,
 				ReadOnly:  true,
+			}, corev1.VolumeMount{
+				// Kept on the PVC (see reconcileReplicationLog).
+				Name:      primaryVolumeName,
+				MountPath: replicationLogMountPath,
+				SubPath:   replicationLogFileName,
 			})
 		}
 	}

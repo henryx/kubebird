@@ -194,13 +194,15 @@ echo "Replica seeded"
 // forgetReplicaSeed clears status.replication.seedID and seed, for a fresh
 // primary PVC (the major upgrade's Restoring stage): it holds no done
 // marker, so the primary's replica-seed init container would wait for one
-// forever, and the replicas need seeding anew anyway.
+// forever, and the replicas need seeding anew anyway. The fresh PVC's
+// replication.log starts empty too.
 func forgetReplicaSeed(instance *kubebirdv1.Instance) {
 	if instance.Status.Replication == nil {
 		return
 	}
 	instance.Status.Replication.SeedID = ""
 	instance.Status.Replication.Seed = nil
+	instance.Status.Replication.LogOffset = 0
 }
 
 // Driving a seed (reconcileReplicaSeed). The steps, each read back from the
@@ -460,7 +462,8 @@ func (r *InstanceReconciler) startReplicaSeed(ctx context.Context, instance *kub
 			return err
 		}
 		if seedPodStateOf(pod) == seedPodStarting {
-			if replica.State != kubebirdv1.ReplicaStateStreaming {
+			// A Failed replica keeps the reason it failed.
+			if replica.State == kubebirdv1.ReplicaStatePending {
 				changed = setReplicaMessage(replica, "Waiting for the replica pod to start before seeding it") || changed
 			}
 			continue

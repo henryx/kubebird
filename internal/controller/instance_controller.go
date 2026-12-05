@@ -166,7 +166,10 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err := r.setError(ctx, instance, reconcileErr); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{}, reconcileErr
+	if reconcileErr != nil {
+		return ctrl.Result{}, reconcileErr
+	}
+	return ctrl.Result{RequeueAfter: replicationLogPoll(instance)}, nil
 }
 
 // reconcileInstance drives the cluster state for a non-deleted Instance

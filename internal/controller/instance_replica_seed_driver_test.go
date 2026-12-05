@@ -485,6 +485,21 @@ func TestStartReplicaSeedWaits(t *testing.T) {
 	}
 }
 
+// TestStartReplicaSeedKeepsFailedReason checks a Failed replica waiting for
+// its pod keeps the reason it failed.
+func TestStartReplicaSeedKeepsFailedReason(t *testing.T) {
+	const reason = "Missed the primary's changes to a.fdb: lost"
+	instance := seedTestInstance([]string{seedTestDatabase},
+		kubebirdv1.ReplicaStatus{Name: testReplica0, State: kubebirdv1.ReplicaStateFailed, Message: reason})
+	env := newSeedTestEnv(t, instance, []string{testReplica0})
+	if err := env.r.reconcileReplicaSeed(context.Background(), instance, rolledOutStatefulSet(true)); err != nil {
+		t.Fatal(err)
+	}
+	if got := instance.Status.Replication.Replicas[0]; got.State != kubebirdv1.ReplicaStateFailed || got.Message != reason {
+		t.Fatalf("replica = %+v, want Failed with %q", got, reason)
+	}
+}
+
 // TestFinishReplicaSeedAfterWindow checks a seed whose done marker was
 // written, but not recorded, finishes from what the replicas hold: one
 // seeded by it streams, one that isn't fails, to be seeded again.

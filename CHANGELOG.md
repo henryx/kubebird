@@ -50,6 +50,12 @@
 - A database removed from `spec.databases` is dropped from every replica too, through the replica's
   server (`gfix -shut single -force 0` first, disconnecting clients and the primary's replication),
   once the replica is ready.
+- Detecting a replica that missed the primary's changes. The primary's `replication.log` is kept on
+  its PVC (`.kubebird-replication.log`, mounted at `/opt/firebird/replication.log`) and read every 30
+  seconds while there are replicas, recording how far in `status.replication.logOffset`. A replica
+  it reports unreachable is set `Failed`, taken out of `<name>-ro` and of the primary's
+  `replication.conf` (restarting the primary), and seeded again with every database once its pod is
+  back. Adding the log's mount restarts the primary of an Instance that already has replicas.
 - The manager now watches the Firebird and replica pods, reconciling an `Instance` as soon as one of
   its pods changes (e.g. a replica reaching its seed init container).
 

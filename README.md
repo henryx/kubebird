@@ -399,10 +399,13 @@ Services and the `<name>-replication` Secret, and restarts the primary without
 `replication.conf`; its databases stay published, which is harmless.
 
 With sync replication (confirmed against Firebird 4.0.3 and 5.0.4), a replica the primary can't
-reach never fails the primary's commits, but stops replication of that database until it's next
-opened, and the replica misses whatever changed meanwhile. Kubebird doesn't detect that yet: a
-replica restarted outside a seed (a node drain, an eviction) can silently miss changes until it's
-seeded again, e.g. by scaling it away and back.
+reach (e.g. restarted by a node drain or an eviction) never fails the primary's commits, but misses
+whatever changed meanwhile. The primary logs it in its `replication.log`, which Kubebird keeps on
+the primary's PVC (`.kubebird-replication.log`, mounted at `/opt/firebird/replication.log`) and
+reads every 30 seconds while there are replicas. A replica it names is set `Failed` (with the error
+in its message), taken out of `<name>-ro` and of the primary's `replication.conf` (restarting the
+primary), and seeded again with every database once its pod is back. A seed's target named there
+before the primary stopped for its copy gets every database copied too.
 
 ### Upgrading an Instance
 
