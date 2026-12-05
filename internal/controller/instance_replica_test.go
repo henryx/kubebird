@@ -181,7 +181,7 @@ func TestReconcileReplicas(t *testing.T) {
 	r := replicationTestReconciler(t, instance, instance)
 	key := func(name string) client.ObjectKey { return client.ObjectKey{Name: name, Namespace: instance.Namespace} }
 
-	if err := r.reconcileReplicas(ctx, instance); err != nil {
+	if err := r.reconcileReplicas(ctx, instance, &appsv1.StatefulSet{}); err != nil {
 		t.Fatal(err)
 	}
 	for name, obj := range map[string]client.Object{
@@ -214,7 +214,7 @@ func TestReconcileReplicas(t *testing.T) {
 	if err := r.Update(ctx, instance); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.reconcileReplicas(ctx, instance); err != nil {
+	if err := r.reconcileReplicas(ctx, instance, &appsv1.StatefulSet{}); err != nil {
 		t.Fatal(err)
 	}
 	replicas = instance.Status.Replication.Replicas
@@ -228,7 +228,7 @@ func TestReconcileReplicas(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := r.reconcileReplicas(ctx, instance); err != nil {
+		if err := r.reconcileReplicas(ctx, instance, &appsv1.StatefulSet{}); err != nil {
 			t.Fatal(err)
 		}
 	}

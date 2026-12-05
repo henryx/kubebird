@@ -35,9 +35,11 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
 )
@@ -106,6 +108,12 @@ type InstanceReconciler struct {
 	// newExecutor creates pod exec executors; nil means
 	// remotecommand.NewSPDYExecutor. Replaced by tests.
 	newExecutor executorFactory
+
+	// seeds tracks the replica seed copies running in the background (see
+	// startSeedRunIfNeeded), and seedEvents triggers a reconcile when one
+	// returns; nil (outside a manager) means none is triggered.
+	seeds      seedRuns
+	seedEvents chan event.GenericEvent
 }
 
 // +kubebuilder:rbac:groups=kubebird.github.io,namespace=kubebird-system,resources=instances,verbs=get;list;watch;create;update;patch;delete
@@ -222,6 +230,10 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 		return fmt.Errorf("failed to reconcile StatefulSet: %w", err)
 	}
 
+	if err := r.releaseStaleSeedHold(ctx, instance); err != nil {
+		return err
+	}
+
 	if sts.Status.ReadyReplicas > 0 {
 		if err := r.reconcileUsers(ctx, instance); err != nil {
 			return err
@@ -234,7 +246,7 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 	if err := r.reconcilePublications(ctx, instance, sts); err != nil {
 		return err
 	}
-	if err := r.reconcileReplicas(ctx, instance); err != nil {
+	if err := r.reconcileReplicas(ctx, instance, sts); err != nil {
 		return err
 	}
 
@@ -550,6 +562,7 @@ func (r *InstanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("failed to index Instance by user secretRef: %w", err)
 	}
 
+	r.seedEvents = make(chan event.GenericEvent, replicaSeedEventBuffer)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&kubebirdv1.Instance{}).
 		Owns(&appsv1.StatefulSet{}).
@@ -557,6 +570,7 @@ func (r *InstanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}).
 		Owns(&batchv1.CronJob{}).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.findInstancesForSecret)).
+		WatchesRawSource(source.Channel(r.seedEvents, &handler.EnqueueRequestForObject{})).
 		Named("instance").
 		Complete(r)
 }

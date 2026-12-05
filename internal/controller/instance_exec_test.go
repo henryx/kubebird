@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -288,13 +289,17 @@ func TestExecRelay(t *testing.T) {
 			relayDestinationKey: catInto(&received),
 		})
 		var dstOut bytes.Buffer
-		n, err := r.execRelay(ctx(t), src, dst, &dstOut)
+		var progress atomic.Int64
+		n, err := r.execRelay(ctx(t), src, dst, &dstOut, &progress)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if n != size || !bytes.Equal(received.Bytes(), data) {
 			t.Fatalf("relayed %d bytes, destination got %d (equal: %v), want %d", n, received.Len(),
 				bytes.Equal(received.Bytes(), data), size)
+		}
+		if progress.Load() != size {
+			t.Fatalf("progress = %d, want %d", progress.Load(), size)
 		}
 		if dstOut.String() != "done" {
 			t.Fatalf("destination stdout = %q", dstOut.String())
@@ -320,7 +325,7 @@ func TestExecRelay(t *testing.T) {
 			},
 			relayDestinationKey: catInto(&received),
 		})
-		n, err := r.execRelay(ctx(t), src, dst, nil)
+		n, err := r.execRelay(ctx(t), src, dst, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "relay source test-0/replica-seed failed") {
 			t.Fatalf("execRelay = %v, want the source's failure", err)
 		}
@@ -339,7 +344,7 @@ func TestExecRelay(t *testing.T) {
 				return errors.New("No space left on device")
 			},
 		})
-		_, err := r.execRelay(ctx(t), src, dst, nil)
+		_, err := r.execRelay(ctx(t), src, dst, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "relay destination test-replica-0/replica-seed failed") ||
 			!strings.Contains(err.Error(), "No space left on device") {
 			t.Fatalf("execRelay = %v, want the destination's failure", err)
@@ -357,7 +362,7 @@ func TestExecRelay(t *testing.T) {
 				return err
 			},
 		})
-		_, err := r.execRelay(ctx(t), src, dst, nil)
+		_, err := r.execRelay(ctx(t), src, dst, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "exited before reading the whole stream") {
 			t.Fatalf("execRelay = %v, want the destination exiting early", err)
 		}
@@ -376,7 +381,7 @@ func TestExecRelay(t *testing.T) {
 		})
 		cctx, cancel := context.WithCancel(ctx(t))
 		cancel()
-		if _, err := r.execRelay(cctx, src, dst, nil); !errors.Is(err, context.Canceled) {
+		if _, err := r.execRelay(cctx, src, dst, nil, nil); !errors.Is(err, context.Canceled) {
 			t.Fatalf("execRelay = %v, want context.Canceled", err)
 		}
 	})

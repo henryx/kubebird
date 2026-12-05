@@ -62,7 +62,10 @@ const (
 	backupVolumeName  = "backup"
 	aliasesVolumeName = "aliases"
 
-	containerName                     = "firebird"
+	containerName = "firebird"
+	// securityDatabaseEnvName points the engine at the security database's
+	// relocated path (securityDatabasePath), an override the image documents.
+	securityDatabaseEnvName           = "FIREBIRD_CONF_SecurityDatabase"
 	securityDatabaseInitContainerName = "security-database-init"
 
 	// instanceLabelKey labels every object Kubebird creates on behalf of
@@ -501,7 +504,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 				// under /opt/firebird, which the security-database-init
 				// initContainer below has already populated by the time
 				// this container starts.
-				{Name: "FIREBIRD_CONF_SecurityDatabase", Value: securityDatabasePath(instance)},
+				{Name: securityDatabaseEnvName, Value: securityDatabasePath(instance)},
 			},
 			VolumeMounts: volumeMounts(instance),
 		},
@@ -571,6 +574,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 		})
 	}
 	addReplicationToPodTemplate(sts, instance, password)
+	addReplicaSeedToPodTemplate(sts, instance)
 	// Copied as is: changing spec.affinity changes the pod template, so the
 	// pod is rescheduled under the new rules.
 	sts.Spec.Template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()

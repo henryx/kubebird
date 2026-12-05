@@ -17,8 +17,27 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
 )
@@ -57,6 +76,12 @@ const (
 	// files, one name per line. The operator writes it last, once every
 	// file is verified: it's what the replica's init container waits for.
 	replicaSeedManifestName = "complete"
+
+	// replicaSeedIDName, in replicaSeedDirName, holds the seed's ID,
+	// written by the operator just before the manifest. The replica's init
+	// container copies it into replicaSeededMarker. Hidden, so the manifest
+	// can never list it.
+	replicaSeedIDName = ".seed-id"
 
 	// replicaSeedPollSeconds is how often the init containers look for the
 	// marker or manifest they wait for.
@@ -113,7 +138,11 @@ echo "Replica seed %[3]s done, starting the server"
 // every file it lists into place, chowns it, drops a shadow whose file
 // isn't there (gfix -kill fails doing so, hence the ignored status) and
 // marks it a read-only replica, and finally writes replicaSeededMarker,
-// which the readiness probe waits for. A replica already seeded goes
+// which the readiness probe waits for, holding the seed's ID (from
+// replicaSeedIDName), so the operator can tell a replica it seeded from one
+// seeded earlier. The marker is written before the seed directory goes,
+// so a container stopped in between doesn't wait for a manifest that's
+// gone. A replica already seeded goes
 // straight on; to seed it again, the operator removes the marker and
 // restarts it. Every step can run again, so a container stopped midway
 // resumes where it was on its next start.
@@ -149,11 +178,17 @@ while IFS= read -r name; do
 	%[7]s %[8]s %[9]s -replica read_only "$DATA/$name"
 	echo "Installed $name"
 done < "$MANIFEST"
+if [ -f "$SEED/%[10]s" ]; then
+	cp "$SEED/%[10]s" %[4]s.tmp
+else
+	: > %[4]s.tmp
+fi
+mv -f %[4]s.tmp %[4]s
 rm -rf "$SEED"
-touch %[4]s
 echo "Replica seeded"
 `, shellQuote(replicaSeedDir), shellQuote(replicaSeedManifest), shellQuote(primaryDataMountPath),
-		shellQuote(replicaSeededMarker), replicaSeedPollSeconds, fileOwner, binGfix, flagUser, sysdbaUsername)
+		shellQuote(replicaSeededMarker), replicaSeedPollSeconds, fileOwner, binGfix, flagUser, sysdbaUsername,
+		replicaSeedIDName)
 }
 
 // forgetReplicaSeed clears status.replication.seedID and seed, for a fresh
@@ -166,4 +201,751 @@ func forgetReplicaSeed(instance *kubebirdv1.Instance) {
 	}
 	instance.Status.Replication.SeedID = ""
 	instance.Status.Replication.Seed = nil
+}
+
+// Driving a seed (reconcileReplicaSeed). The steps, each read back from the
+// pods on every reconcile so an operator restart resumes where it was:
+//  1. startReplicaSeed: once the primary is ready, rolled out and every
+//     database is published, the replicas needing a seed whose pod is up
+//     become targets (status.replication.seed), with a new seedID. The
+//     primary's pod template then carries the seedID and a replica-seed init
+//     container, so the primary restarts into the copy window.
+//  2. Every target pod still running a server is restarted into its own
+//     replica-seed init container, its seeded marker removed first.
+//  3. With the primary and every target held, a goroutine (seedRun) copies
+//     the files over execRelay, then writes each target's seed ID and
+//     manifest; the replicas install them and become ready.
+//  4. With every target ready and seeded by this seed, the primary's done
+//     marker lets its server start, and the targets become Streaming.
+const (
+	// replicaSeedContainerName names the init container holding the primary
+	// and the replicas during a seed.
+	replicaSeedContainerName = "replica-seed"
+
+	// replicaSeedIDAnnotationKey, on the primary's pod template, carries the
+	// seedID its replica-seed init container waits for, so the operator can
+	// tell which seed a pod is held for.
+	replicaSeedIDAnnotationKey = "kubebird.github.io/replica-seed-id"
+
+	// replicaSeedRetryDelay is how long a failed copy waits before it's
+	// tried again.
+	replicaSeedRetryDelay = 30 * time.Second
+
+	// replicaSeedEventBuffer is the size of the channel a finished copy
+	// triggers a reconcile through.
+	replicaSeedEventBuffer = 16
+
+	// replicaSeedIDBytes is the number of random bytes in a seed ID.
+	replicaSeedIDBytes = 6
+
+	binSha256sum = "sha256sum"
+	binCat       = "cat"
+)
+
+// Scripts the operator runs in a replica's replica-seed init container, with
+// their arguments passed positionally ("sh -c <script> sh <args...>").
+const (
+	// replicaSeedPrepareScript clears what an abandoned copy left in the
+	// seed directory ($1), except verified copies, which are reused when
+	// their checksum still matches.
+	replicaSeedPrepareScript = `set -e
+mkdir -p "$1"
+rm -f "$1/` + replicaSeedManifestName + `" "$1/` + replicaSeedManifestName + `.tmp" "$1/` + replicaSeedIDName + `" "$1"/*.partial
+`
+
+	// replicaSeedChecksumScript prints the sha256 of $1, or nothing when
+	// it doesn't exist.
+	replicaSeedChecksumScript = `if [ -f "$1" ]; then ` + binSha256sum + ` < "$1"; fi
+`
+
+	// replicaSeedReceiveScript writes its stdin into $1. It never renames
+	// anything: a source failing mid-stream still ends in a clean EOF here.
+	replicaSeedReceiveScript = `cat > "$1"
+`
+
+	// replicaSeedVerifyScript renames the copy $1 to $3 only when its sha256
+	// is $2, the primary's.
+	replicaSeedVerifyScript = `set -e
+SUM=$(` + binSha256sum + ` < "$1" | cut -d ' ' -f 1)
+if [ "$SUM" != "$2" ]; then
+	echo "checksum mismatch: got $SUM, want $2" >&2
+	exit 1
+fi
+mv -f "$1" "$3"
+`
+
+	// replicaSeedManifestScript writes the seed's ID ($2) and then, through
+	// a temporary file, the manifest listing the rest of the arguments, into
+	// the seed directory ($1).
+	replicaSeedManifestScript = `set -e
+DIR=$1
+printf '%s' "$2" > "$DIR/` + replicaSeedIDName + `"
+shift 2
+printf '%s\n' "$@" > "$DIR/` + replicaSeedManifestName + `.tmp"
+mv -f "$DIR/` + replicaSeedManifestName + `.tmp" "$DIR/` + replicaSeedManifestName + `"
+`
+
+	// replicaSeedMarkerScript prints the seeded marker ($1), or nothing
+	// when there's none.
+	replicaSeedMarkerScript = `if [ -f "$1" ]; then cat "$1"; fi
+`
+)
+
+// newReplicaSeedID returns a random seed ID.
+func newReplicaSeedID() (string, error) {
+	b := make([]byte, replicaSeedIDBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("failed to generate a replica seed ID: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// addReplicaSeedToPodTemplate adds the primary's replica-seed init container
+// (after security-database-init) and the seedID annotation while replication
+// is enabled and a seed was ever started. Both stay once the seed is done:
+// a later restart finds its done marker and goes straight on.
+func addReplicaSeedToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance) {
+	if !replicationEnabled(instance) || instance.Status.Replication == nil || instance.Status.Replication.SeedID == "" {
+		return
+	}
+	seedID := instance.Status.Replication.SeedID
+	template := &sts.Spec.Template
+	template.Annotations[replicaSeedIDAnnotationKey] = seedID
+	template.Spec.InitContainers = append(template.Spec.InitContainers, corev1.Container{
+		Name:  replicaSeedContainerName,
+		Image: fmt.Sprintf("%s:%s", instance.Spec.Image, instance.Spec.Version),
+		SecurityContext: &corev1.SecurityContext{
+			AllowPrivilegeEscalation: ptr.To(false),
+			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
+		Command:      []string{"sh", "-c", primaryReplicaSeedScript(seedID)},
+		VolumeMounts: []corev1.VolumeMount{{Name: primaryVolumeName, MountPath: primaryDataMountPath}},
+	})
+}
+
+// seedPodState is how far a pod is in starting, as far as a seed cares.
+type seedPodState int
+
+const (
+	// seedPodStarting: missing, terminating, or before its replica-seed
+	// init container.
+	seedPodStarting seedPodState = iota
+	// seedPodHeld: its replica-seed init container is running.
+	seedPodHeld
+	// seedPodServing: its firebird container has started.
+	seedPodServing
+)
+
+// seedPodStateOf returns how far pod is in starting.
+func seedPodStateOf(pod *corev1.Pod) seedPodState {
+	if pod == nil || pod.DeletionTimestamp != nil {
+		return seedPodStarting
+	}
+	for _, s := range pod.Status.ContainerStatuses {
+		if s.Name == containerName && (s.State.Running != nil || s.State.Terminated != nil || s.RestartCount > 0) {
+			return seedPodServing
+		}
+	}
+	for _, s := range pod.Status.InitContainerStatuses {
+		if s.Name == replicaSeedContainerName && s.State.Running != nil {
+			return seedPodHeld
+		}
+	}
+	return seedPodStarting
+}
+
+// getPod returns the named pod in the Instance's namespace, nil when it
+// doesn't exist.
+func (r *InstanceReconciler) getPod(ctx context.Context, instance *kubebirdv1.Instance, name string) (*corev1.Pod, error) {
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: instance.Namespace, Name: name}, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get pod %s: %w", name, err)
+	}
+	return pod, nil
+}
+
+// execScript runs script with args in the given pod and container, returning
+// its stdout.
+func (r *InstanceReconciler) execScript(ctx context.Context, namespace, pod, container, script string, args ...string) (string, error) {
+	var stdout bytes.Buffer
+	target := execTarget{namespace: namespace, pod: pod, container: container,
+		command: append([]string{"sh", "-c", script, "sh"}, args...)}
+	if err := r.execStream(ctx, target, nil, &stdout); err != nil {
+		return "", err
+	}
+	return stdout.String(), nil
+}
+
+// releaseStaleSeedHold restarts the primary's pod when it's held in a
+// replica-seed init container for a seed that's no longer the current one,
+// e.g. replicas scaled to 0 during a seed. The StatefulSet controller never
+// replaces it itself: with OrderedReady pod management, it doesn't roll an
+// update onto a pod that isn't ready.
+func (r *InstanceReconciler) releaseStaleSeedHold(ctx context.Context, instance *kubebirdv1.Instance) error {
+	want := ""
+	if replicationEnabled(instance) && instance.Status.Replication != nil {
+		want = instance.Status.Replication.SeedID
+	}
+	pod, err := r.getPod(ctx, instance, firebirdPodName(instance))
+	if err != nil || seedPodStateOf(pod) != seedPodHeld || pod.Annotations[replicaSeedIDAnnotationKey] == want {
+		return err
+	}
+	if err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("failed to restart the Firebird pod held for an abandoned replica seed: %w", err)
+	}
+	logf.FromContext(ctx).Info("Restarted the Firebird pod held for an abandoned replica seed",
+		"pod", pod.Name, "seedID", pod.Annotations[replicaSeedIDAnnotationKey])
+	return nil
+}
+
+// reconcileReplicaSeed starts a seed when replicas need one, or drives the
+// one in progress (see the steps above). primary is the primary's
+// StatefulSet.
+func (r *InstanceReconciler) reconcileReplicaSeed(ctx context.Context, instance *kubebirdv1.Instance, primary *appsv1.StatefulSet) error {
+	status := instance.Status.Replication
+	key := client.ObjectKeyFromObject(instance)
+	if status == nil || status.Seed == nil {
+		r.stopSeedRun(key, "")
+		return r.startReplicaSeed(ctx, instance, primary)
+	}
+	r.stopSeedRun(key, status.SeedID)
+	return r.driveReplicaSeed(ctx, instance)
+}
+
+// replicaSeedDatabases returns the databases a replica needs copied: every
+// replicated database for one that isn't streaming (its whole data is
+// replaced), the ones it lacks for a streaming one.
+func replicaSeedDatabases(instance *kubebirdv1.Instance, replica kubebirdv1.ReplicaStatus) []string {
+	all := replicatedDatabases(instance)
+	if replica.State != kubebirdv1.ReplicaStateStreaming {
+		return all
+	}
+	return slices.DeleteFunc(all, func(name string) bool { return slices.Contains(replica.Databases, name) })
+}
+
+// startReplicaSeed starts a seed for every replica needing one whose pod is
+// up, once the primary is ready, runs its current pod template, and has
+// created and published every database. A replica whose pod isn't up waits
+// for the next seed: holding the primary for a pod that may never start
+// would keep it down.
+func (r *InstanceReconciler) startReplicaSeed(ctx context.Context, instance *kubebirdv1.Instance, primary *appsv1.StatefulSet) error {
+	status := instance.Status.Replication
+	if status == nil || instance.Status.Upgrade != nil || !podTemplateRolledOut(primary) {
+		return nil
+	}
+	for _, db := range instance.Spec.Databases {
+		if !slices.Contains(instance.Status.Databases, db.Name) {
+			return nil
+		}
+	}
+	for _, name := range replicatedDatabases(instance) {
+		if !slices.Contains(status.PublishedDatabases, name) {
+			return nil
+		}
+	}
+
+	var targets []kubebirdv1.ReplicaSeedTarget
+	changed := false
+	for i := range status.Replicas {
+		replica := &status.Replicas[i]
+		databases := replicaSeedDatabases(instance, *replica)
+		if len(databases) == 0 {
+			continue
+		}
+		pod, err := r.getPod(ctx, instance, replica.Name)
+		if err != nil {
+			return err
+		}
+		if seedPodStateOf(pod) == seedPodStarting {
+			if replica.State != kubebirdv1.ReplicaStateStreaming {
+				changed = setReplicaMessage(replica, "Waiting for the replica pod to start before seeding it") || changed
+			}
+			continue
+		}
+		targets = append(targets, kubebirdv1.ReplicaSeedTarget{Name: replica.Name, Databases: databases})
+		if replica.State != kubebirdv1.ReplicaStateStreaming {
+			// Its whole data is replaced.
+			replica.Databases = nil
+		}
+		replica.State = kubebirdv1.ReplicaStateSeeding
+		replica.Message = "Seeding from the primary"
+		changed = true
+	}
+	if len(targets) == 0 {
+		if changed {
+			return r.Status().Update(ctx, instance)
+		}
+		return nil
+	}
+
+	seedID, err := newReplicaSeedID()
+	if err != nil {
+		return err
+	}
+	status.SeedID = seedID
+	status.Seed = &kubebirdv1.ReplicaSeed{Replicas: targets}
+	instance.Status.Replicas = streamingReplicas(status.Replicas)
+	if err := r.Status().Update(ctx, instance); err != nil {
+		return fmt.Errorf("failed to record the replica seed: %w", err)
+	}
+	names := make([]string, 0, len(targets))
+	for _, target := range targets {
+		names = append(names, target.Name)
+	}
+	logf.FromContext(ctx).Info("Started seeding replicas from the primary", "seedID", seedID, "replicas", names)
+	return waiting("Restarting the primary to seed replicas %s", strings.Join(names, ", "))
+}
+
+// setReplicaMessage sets replica's message, reporting whether it changed.
+func setReplicaMessage(replica *kubebirdv1.ReplicaStatus, message string) bool {
+	if replica.Message == message {
+		return false
+	}
+	replica.Message = message
+	return true
+}
+
+// streamingReplicas counts the streaming replicas.
+func streamingReplicas(replicas []kubebirdv1.ReplicaStatus) int32 {
+	n := int32(0)
+	for _, replica := range replicas {
+		if replica.State == kubebirdv1.ReplicaStateStreaming {
+			n++
+		}
+	}
+	return n
+}
+
+// driveReplicaSeed moves the seed in progress on by one step.
+func (r *InstanceReconciler) driveReplicaSeed(ctx context.Context, instance *kubebirdv1.Instance) error {
+	status := instance.Status.Replication
+	seed := status.Seed
+
+	// Targets scaled away are dropped; their copy, if running, is stopped
+	// by stopSeedRun on the next reconcile, as the targets changed.
+	kept := slices.DeleteFunc(slices.Clone(seed.Replicas), func(target kubebirdv1.ReplicaSeedTarget) bool {
+		return !slices.ContainsFunc(status.Replicas, func(replica kubebirdv1.ReplicaStatus) bool { return replica.Name == target.Name })
+	})
+	if len(kept) != len(seed.Replicas) {
+		seed.Replicas = kept
+		if err := r.Status().Update(ctx, instance); err != nil {
+			return err
+		}
+		return waiting("Dropped scaled-down replicas from the replica seed")
+	}
+
+	primary, err := r.getPod(ctx, instance, firebirdPodName(instance))
+	if err != nil {
+		return err
+	}
+	primaryState := seedPodStateOf(primary)
+	if primaryState == seedPodStarting || primary.Annotations[replicaSeedIDAnnotationKey] != status.SeedID {
+		return waiting("Restarting the primary to seed replicas")
+	}
+	held := primaryState == seedPodHeld
+
+	seeded := map[string]bool{}
+	ready := 0
+	var heldTargets []kubebirdv1.ReplicaSeedTarget
+	for _, target := range seed.Replicas {
+		pod, err := r.getPod(ctx, instance, target.Name)
+		if err != nil {
+			return err
+		}
+		switch seedPodStateOf(pod) {
+		case seedPodHeld:
+			heldTargets = append(heldTargets, target)
+		case seedPodServing:
+			marker, err := r.execScript(ctx, instance.Namespace, pod.Name, containerName, replicaSeedMarkerScript, replicaSeededMarker)
+			if err != nil {
+				return fmt.Errorf("failed to read the seeded marker of replica %s: %w", pod.Name, err)
+			}
+			if strings.TrimSpace(marker) == status.SeedID {
+				seeded[target.Name] = true
+				if podReady(pod) {
+					ready++
+				}
+				continue
+			}
+			// Only once the primary is held: a streaming target restarted
+			// while the primary still takes writes would miss them in the
+			// databases it already holds, which aren't copied again.
+			if held {
+				if err := r.restartReplicaForSeed(ctx, pod); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if !held {
+		// The done marker was written (only the operator writes it), but
+		// the seed wasn't recorded as finished.
+		return r.finishReplicaSeed(ctx, instance, seeded)
+	}
+	if ready == len(seed.Replicas) {
+		if _, err := r.execScript(ctx, instance.Namespace, primary.Name, replicaSeedContainerName,
+			`touch "$1"`, replicaSeedDoneMarker(status.SeedID)); err != nil {
+			return fmt.Errorf("failed to end the replica seed's copy window: %w", err)
+		}
+		return r.finishReplicaSeed(ctx, instance, seeded)
+	}
+
+	if len(heldTargets) == len(seed.Replicas)-len(seeded) && len(heldTargets) > 0 {
+		if err := r.startSeedRunIfNeeded(ctx, instance, heldTargets); err != nil {
+			return err
+		}
+	}
+	if err := r.reportSeedProgress(ctx, instance); err != nil {
+		return err
+	}
+	return waiting("Seeding replicas from the primary (%d of %d ready)", ready, len(seed.Replicas))
+}
+
+// restartReplicaForSeed removes a replica's seeded marker and deletes its
+// pod, so it comes back held in its replica-seed init container.
+func (r *InstanceReconciler) restartReplicaForSeed(ctx context.Context, pod *corev1.Pod) error {
+	if _, err := r.execScript(ctx, pod.Namespace, pod.Name, containerName, `rm -f "$1"`, replicaSeededMarker); err != nil {
+		return fmt.Errorf("failed to remove the seeded marker of replica %s: %w", pod.Name, err)
+	}
+	if err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("failed to restart replica %s for seeding: %w", pod.Name, err)
+	}
+	logf.FromContext(ctx).Info("Restarted replica pod to seed it", "pod", pod.Name)
+	return nil
+}
+
+// finishReplicaSeed records the end of the seed in progress: the targets
+// seeded by it are Streaming with its databases, the others Failed, to be
+// seeded again.
+func (r *InstanceReconciler) finishReplicaSeed(ctx context.Context, instance *kubebirdv1.Instance, seeded map[string]bool) error {
+	status := instance.Status.Replication
+	copied := map[string][]string{}
+	for _, target := range status.Seed.Replicas {
+		copied[target.Name] = target.Databases
+	}
+	order := replicatedDatabases(instance)
+	for i := range status.Replicas {
+		replica := &status.Replicas[i]
+		databases, ok := copied[replica.Name]
+		if !ok {
+			continue
+		}
+		if !seeded[replica.Name] {
+			replica.State = kubebirdv1.ReplicaStateFailed
+			replica.Message = "The replica seed ended before the replica held its copy"
+			continue
+		}
+		held := append(slices.Clone(replica.Databases), databases...)
+		replica.Databases = slices.DeleteFunc(slices.Clone(order), func(name string) bool { return !slices.Contains(held, name) })
+		replica.State = kubebirdv1.ReplicaStateStreaming
+		replica.Message = "Streaming from the primary"
+	}
+	status.Seed = nil
+	instance.Status.Replicas = streamingReplicas(status.Replicas)
+	if err := r.Status().Update(ctx, instance); err != nil {
+		return fmt.Errorf("failed to record the end of the replica seed: %w", err)
+	}
+	r.stopSeedRun(client.ObjectKeyFromObject(instance), "")
+	logf.FromContext(ctx).Info("Finished seeding replicas from the primary", "seedID", status.SeedID)
+	return nil
+}
+
+// seedRun is a copy of a seed's databases to some of its targets, running in
+// its own goroutine so a multi-gigabyte copy doesn't hold up the
+// controller's worker.
+type seedRun struct {
+	seedID  string
+	targets []string
+	cancel  context.CancelFunc
+	// done is closed once the copy returns.
+	done chan struct{}
+
+	mu       sync.Mutex
+	err      error
+	finished time.Time
+	progress map[string]*seedProgress
+}
+
+// seedProgress is how far the copy to one replica is.
+type seedProgress struct {
+	mu    sync.Mutex
+	file  string
+	index int
+	count int
+	bytes atomic.Int64
+	// installing is set once the manifest is written.
+	installing bool
+}
+
+// message renders the progress for the replica's status message.
+func (p *seedProgress) message() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	copied := formatBytes(p.bytes.Load())
+	if p.installing {
+		return fmt.Sprintf("Copied %d databases (%s), installing them", p.count, copied)
+	}
+	if p.file == "" {
+		return "Seeding from the primary"
+	}
+	return fmt.Sprintf("Copying %s (%d of %d), %s copied", p.file, p.index, p.count, copied)
+}
+
+// formatBytes renders n bytes in binary units.
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit && exp < 4; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTP"[exp])
+}
+
+// seedRuns tracks the copy of each Instance's seed, if any.
+type seedRuns struct {
+	mu   sync.Mutex
+	runs map[client.ObjectKey]*seedRun
+}
+
+// seedRunFor returns the Instance's copy, nil if none.
+func (r *InstanceReconciler) seedRunFor(key client.ObjectKey) *seedRun {
+	r.seeds.mu.Lock()
+	defer r.seeds.mu.Unlock()
+	return r.seeds.runs[key]
+}
+
+// stopSeedRun cancels and forgets the Instance's copy unless it belongs to
+// seedID ("" stops any).
+func (r *InstanceReconciler) stopSeedRun(key client.ObjectKey, seedID string) {
+	r.seeds.mu.Lock()
+	defer r.seeds.mu.Unlock()
+	run := r.seeds.runs[key]
+	if run == nil || (seedID != "" && run.seedID == seedID) {
+		return
+	}
+	run.cancel()
+	delete(r.seeds.runs, key)
+}
+
+// startSeedRunIfNeeded starts copying to the held targets that don't hold a
+// manifest yet, unless a copy is running, or failed less than
+// replicaSeedRetryDelay ago. A copy to a target scaled away meanwhile fails
+// and is retried without it.
+func (r *InstanceReconciler) startSeedRunIfNeeded(ctx context.Context, instance *kubebirdv1.Instance,
+	held []kubebirdv1.ReplicaSeedTarget) error {
+	key := client.ObjectKeyFromObject(instance)
+	seedID := instance.Status.Replication.SeedID
+	run := r.seedRunFor(key)
+	if run != nil {
+		run.mu.Lock()
+		runErr, finished := run.err, run.finished
+		run.mu.Unlock()
+		switch {
+		case finished.IsZero():
+			return nil // still copying
+		case runErr != nil && time.Since(finished) < replicaSeedRetryDelay:
+			return nil
+		}
+	}
+
+	var targets []kubebirdv1.ReplicaSeedTarget
+	for _, target := range held {
+		manifest, err := r.execScript(ctx, instance.Namespace, target.Name, replicaSeedContainerName,
+			`if [ -f "$1" ]; then echo yes; fi`, replicaSeedManifest)
+		if err != nil {
+			return fmt.Errorf("failed to look for the seed manifest on replica %s: %w", target.Name, err)
+		}
+		if strings.TrimSpace(manifest) == "" {
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) == 0 {
+		// Every held target is installing what was copied: a successful
+		// copy is kept, for its progress.
+		return nil
+	}
+	if run != nil {
+		r.stopSeedRun(key, "")
+	}
+
+	logger := logf.FromContext(ctx)
+	runCtx, cancel := context.WithCancel(logf.IntoContext(context.Background(), logger))
+	run = &seedRun{seedID: seedID, cancel: cancel, done: make(chan struct{}), progress: map[string]*seedProgress{}}
+	for _, target := range targets {
+		run.targets = append(run.targets, target.Name)
+		run.progress[target.Name] = &seedProgress{count: len(target.Databases)}
+	}
+	r.seeds.mu.Lock()
+	if r.seeds.runs == nil {
+		r.seeds.runs = map[client.ObjectKey]*seedRun{}
+	}
+	r.seeds.runs[key] = run
+	r.seeds.mu.Unlock()
+
+	plan := seedCopy{namespace: instance.Namespace, primaryPod: firebirdPodName(instance), seedID: seedID, targets: targets}
+	logger.Info("Copying databases to replicas", "seedID", seedID, "replicas", run.targets)
+	go func() {
+		defer close(run.done)
+		err := r.copySeed(runCtx, plan, run.progress)
+		run.mu.Lock()
+		run.err, run.finished = err, time.Now()
+		run.mu.Unlock()
+		if err != nil {
+			logger.Error(err, "Failed to copy databases to replicas", "seedID", seedID)
+		} else {
+			logger.Info("Copied databases to replicas", "seedID", seedID, "replicas", run.targets)
+		}
+		r.notifySeedDone(key)
+	}()
+	return nil
+}
+
+// notifySeedDone triggers a reconcile of the Instance once its copy
+// returns. Never blocks: a full channel only delays the reconcile until the
+// requeue driveReplicaSeed's waiting asks for.
+func (r *InstanceReconciler) notifySeedDone(key client.ObjectKey) {
+	if r.seedEvents == nil {
+		return
+	}
+	select {
+	case r.seedEvents <- event.GenericEvent{Object: &kubebirdv1.Instance{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+	}}:
+	default:
+	}
+}
+
+// reportSeedProgress copies the running copy's progress, or its failure,
+// into the targets' status messages.
+func (r *InstanceReconciler) reportSeedProgress(ctx context.Context, instance *kubebirdv1.Instance) error {
+	run := r.seedRunFor(client.ObjectKeyFromObject(instance))
+	if run == nil {
+		return nil
+	}
+	run.mu.Lock()
+	runErr := run.err
+	messages := make(map[string]string, len(run.progress))
+	for name, progress := range run.progress {
+		messages[name] = progress.message()
+	}
+	run.mu.Unlock()
+
+	changed := false
+	for i := range instance.Status.Replication.Replicas {
+		replica := &instance.Status.Replication.Replicas[i]
+		message, ok := messages[replica.Name]
+		if !ok || replica.State != kubebirdv1.ReplicaStateSeeding {
+			continue
+		}
+		if runErr != nil {
+			message = fmt.Sprintf("Copy failed, retrying: %v", runErr)
+		}
+		changed = setReplicaMessage(replica, message) || changed
+	}
+	if !changed {
+		return nil
+	}
+	return r.Status().Update(ctx, instance)
+}
+
+// seedCopy is what a seedRun copies: from the primary's pod, held in its
+// replica-seed init container, to each target's, held in theirs.
+type seedCopy struct {
+	namespace  string
+	primaryPod string
+	seedID     string
+	targets    []kubebirdv1.ReplicaSeedTarget
+}
+
+// copySeed copies every target's databases from the primary, one target
+// after the other. Each file goes into the target's seed directory as
+// "<file>.partial", renamed only once its sha256 matches the primary's (a
+// verified copy left by an earlier attempt is kept when it still matches),
+// then the seed ID and the manifest are written, which the target's init
+// container installs. Throughput is bound by the API server's exec streams
+// (about 75 MB/s on a single-node Kind cluster).
+func (r *InstanceReconciler) copySeed(ctx context.Context, plan seedCopy, progress map[string]*seedProgress) error {
+	sums := map[string]string{}
+	for _, target := range plan.targets {
+		p := progress[target.Name]
+		if p == nil {
+			p = &seedProgress{count: len(target.Databases)}
+		}
+		if err := r.copySeedTo(ctx, plan, target, sums, p); err != nil {
+			return fmt.Errorf("failed to seed replica %s: %w", target.Name, err)
+		}
+	}
+	return nil
+}
+
+// copySeedTo copies one target's databases (see copySeed).
+func (r *InstanceReconciler) copySeedTo(ctx context.Context, plan seedCopy, target kubebirdv1.ReplicaSeedTarget,
+	sums map[string]string, p *seedProgress) error {
+	replica := func(script string, args ...string) (string, error) {
+		return r.execScript(ctx, plan.namespace, target.Name, replicaSeedContainerName, script, args...)
+	}
+	if _, err := replica(replicaSeedPrepareScript, replicaSeedDir); err != nil {
+		return fmt.Errorf("failed to prepare the seed directory: %w", err)
+	}
+	for i, name := range target.Databases {
+		source := path.Join(primaryDataMountPath, name)
+		dest := path.Join(replicaSeedDir, name)
+		sum, ok := sums[name]
+		if !ok {
+			out, err := r.execScript(ctx, plan.namespace, plan.primaryPod, replicaSeedContainerName,
+				replicaSeedChecksumScript, source)
+			if err != nil {
+				return fmt.Errorf("failed to checksum %s on the primary: %w", name, err)
+			}
+			if sum = checksumField(out); sum == "" {
+				return fmt.Errorf("the primary has no %s", name)
+			}
+			sums[name] = sum
+		}
+		out, err := replica(replicaSeedChecksumScript, dest)
+		if err != nil {
+			return fmt.Errorf("failed to checksum the copy of %s: %w", name, err)
+		}
+		if checksumField(out) == sum {
+			continue // verified by an earlier attempt
+		}
+
+		p.mu.Lock()
+		p.file, p.index = name, i+1
+		p.mu.Unlock()
+		src := execTarget{namespace: plan.namespace, pod: plan.primaryPod, container: replicaSeedContainerName,
+			command: []string{binCat, source}}
+		dst := execTarget{namespace: plan.namespace, pod: target.Name, container: replicaSeedContainerName,
+			command: []string{"sh", "-c", replicaSeedReceiveScript, "sh", dest + ".partial"}}
+		if _, err := r.execRelay(ctx, src, dst, nil, &p.bytes); err != nil {
+			return fmt.Errorf("failed to copy %s: %w", name, err)
+		}
+		if _, err := replica(replicaSeedVerifyScript, dest+".partial", sum, dest); err != nil {
+			return fmt.Errorf("failed to verify the copy of %s: %w", name, err)
+		}
+	}
+	if _, err := replica(replicaSeedManifestScript, append([]string{replicaSeedDir, plan.seedID}, target.Databases...)...); err != nil {
+		return fmt.Errorf("failed to write the seed manifest: %w", err)
+	}
+	p.mu.Lock()
+	p.installing = true
+	p.mu.Unlock()
+	return nil
+}
+
+// checksumField returns the sha256 sha256sum printed, "" if none.
+func checksumField(out string) string {
+	fields := strings.Fields(out)
+	if len(fields) == 0 || len(fields[0]) != sha256.Size*2 {
+		return ""
+	}
+	return fields[0]
 }

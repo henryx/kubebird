@@ -114,7 +114,8 @@ func (r *InstanceReconciler) execStream(ctx context.Context, target execTarget, 
 // execRelay streams src's stdout into dst's stdin, both run through the API
 // server's exec, and returns the number of bytes relayed. Nothing is
 // buffered beyond what's in flight. dst's own stdout goes to dstStdout
-// (discarded if nil).
+// (discarded if nil). When progress isn't nil, every byte relayed is added
+// to it as it goes, for reporting a long copy while it runs.
 //
 // A failure on either side stops the other: the pipe is closed with the
 // error, and both execs share a context cancelled on return. But a source
@@ -123,12 +124,13 @@ func (r *InstanceReconciler) execStream(ctx context.Context, target execTarget, 
 // dst's command must never treat EOF as success, e.g. by renaming the file
 // it wrote: a caller has to check the result (an error from execRelay, a
 // checksum) before using what dst wrote.
-func (r *InstanceReconciler) execRelay(ctx context.Context, src, dst execTarget, dstStdout io.Writer) (int64, error) {
+func (r *InstanceReconciler) execRelay(ctx context.Context, src, dst execTarget, dstStdout io.Writer,
+	progress *atomic.Int64) (int64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	pr, pw := io.Pipe()
-	relayed := &countingWriter{w: pw}
+	relayed := &countingWriter{w: pw, progress: progress}
 	srcDone := make(chan error, 1)
 	go func() {
 		err := r.execStream(ctx, src, nil, relayed)
@@ -170,15 +172,20 @@ func (r *InstanceReconciler) execRelay(ctx context.Context, src, dst execTarget,
 // destination exited, successfully, without reading the whole stream.
 var errRelayDestinationClosed = errors.New("relay destination closed its stdin")
 
-// countingWriter counts the bytes written through it.
+// countingWriter counts the bytes written through it, also adding them to
+// progress when it isn't nil.
 type countingWriter struct {
-	w io.Writer
-	n atomic.Int64
+	w        io.Writer
+	n        atomic.Int64
+	progress *atomic.Int64
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n.Add(int64(n))
+	if c.progress != nil {
+		c.progress.Add(int64(n))
+	}
 	return n, err
 }
 

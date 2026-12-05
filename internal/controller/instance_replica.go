@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -218,6 +219,15 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 		SecurityContext: securityContext,
 		Command:         []string{"sh", "-c", replicaSecurityDatabaseInitScript(instance)},
 		VolumeMounts:    []corev1.VolumeMount{dataMount},
+	}, {
+		// Installs the primary's databases the operator copies in, then
+		// lets the server start (see replicaSeedScript).
+		Name:            replicaSeedContainerName,
+		Image:           image,
+		SecurityContext: securityContext,
+		Command:         []string{"sh", "-c", replicaSeedScript()},
+		Env:             []corev1.EnvVar{{Name: securityDatabaseEnvName, Value: securityDatabasePath(instance)}},
+		VolumeMounts:    []corev1.VolumeMount{dataMount},
 	}}
 	sts.Spec.Template.Spec.Containers = []corev1.Container{{
 		Name:            containerName,
@@ -225,7 +235,7 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 		SecurityContext: securityContext,
 		Ports:           []corev1.ContainerPort{{Name: containerName, ContainerPort: firebirdPort}},
 		Env: []corev1.EnvVar{
-			{Name: "FIREBIRD_CONF_SecurityDatabase", Value: securityDatabasePath(instance)},
+			{Name: securityDatabaseEnvName, Value: securityDatabasePath(instance)},
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			dataMount,
@@ -258,9 +268,11 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 // replicas' StatefulSet, Services and aliases ConfigMap while it's greater
 // than 0 (deleted once it's not, the StatefulSet taking its PVCs along),
 // and one status.replication.replicas entry per replica pod, Pending until
-// seeded.
-func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *kubebirdv1.Instance) error {
+// seeded, then seeds them (reconcileReplicaSeed). primary is the primary's
+// StatefulSet.
+func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *kubebirdv1.Instance, primary *appsv1.StatefulSet) error {
 	if !replicationEnabled(instance) {
+		r.stopSeedRun(client.ObjectKeyFromObject(instance), "")
 		return r.deleteReplicaResources(ctx, instance)
 	}
 
@@ -289,7 +301,10 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 		return fmt.Errorf("failed to reconcile replica StatefulSet: %w", err)
 	}
 
-	return r.syncReplicaStatuses(ctx, instance)
+	if err := r.syncReplicaStatuses(ctx, instance); err != nil {
+		return err
+	}
+	return r.reconcileReplicaSeed(ctx, instance, primary)
 }
 
 // syncReplicaStatuses keeps one status.replication.replicas entry per
@@ -304,6 +319,7 @@ func (r *InstanceReconciler) syncReplicaStatuses(ctx context.Context, instance *
 	for _, replica := range status.Replicas {
 		existing[replica.Name] = replica
 	}
+	replicated := replicatedDatabases(instance)
 	replicas := make([]kubebirdv1.ReplicaStatus, 0, instance.Spec.Replicas)
 	for n := range instance.Spec.Replicas {
 		name := replicaPodName(instance, n)
@@ -312,14 +328,16 @@ func (r *InstanceReconciler) syncReplicaStatuses(ctx context.Context, instance *
 			replica = kubebirdv1.ReplicaStatus{Name: name, State: kubebirdv1.ReplicaStatePending,
 				Message: "Waiting to be seeded from the primary"}
 		}
+		// A dropped database leaves the replicas' too (and with it
+		// replication.conf), so one created again under the same name is
+		// seeded again. Its copy stays on the replica's volume.
+		if slices.ContainsFunc(replica.Databases, func(db string) bool { return !slices.Contains(replicated, db) }) {
+			replica.Databases = slices.DeleteFunc(slices.Clone(replica.Databases),
+				func(db string) bool { return !slices.Contains(replicated, db) })
+		}
 		replicas = append(replicas, replica)
 	}
-	streaming := int32(0)
-	for _, replica := range replicas {
-		if replica.State == kubebirdv1.ReplicaStateStreaming {
-			streaming++
-		}
-	}
+	streaming := streamingReplicas(replicas)
 
 	if instance.Status.Replication != nil && equality.Semantic.DeepEqual(instance.Status.Replication.Replicas, replicas) &&
 		instance.Status.Replicas == streaming {
