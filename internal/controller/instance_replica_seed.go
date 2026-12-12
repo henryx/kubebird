@@ -218,7 +218,8 @@ func forgetReplicaSeed(instance *kubebirdv1.Instance) {
 //     the files over execRelay, then writes each target's seed ID and
 //     manifest; the replicas install them and become ready.
 //  4. With every target ready and seeded by this seed, the primary's done
-//     marker lets its server start, and the targets become Streaming.
+//     marker lets its server start (status.replication.seed.released), and
+//     once the primary is ready, the targets become Streaming.
 const (
 	// replicaSeedContainerName names the init container holding the primary
 	// and the replicas during a seed.
@@ -503,6 +504,12 @@ func (r *InstanceReconciler) startReplicaSeed(ctx context.Context, instance *kub
 	return waiting("Restarting the primary to seed replicas %s", strings.Join(names, ", "))
 }
 
+// replicaSeedInProgress reports whether replicas are being seeded, from the
+// primary's restart into the copy window until it serves again.
+func replicaSeedInProgress(instance *kubebirdv1.Instance) bool {
+	return replicationEnabled(instance) && instance.Status.Replication != nil && instance.Status.Replication.Seed != nil
+}
+
 // setReplicaMessage sets replica's message, reporting whether it changed.
 func setReplicaMessage(replica *kubebirdv1.ReplicaStatus, message string) bool {
 	if replica.Message == message {
@@ -554,11 +561,18 @@ func (r *InstanceReconciler) driveReplicaSeed(ctx context.Context, instance *kub
 	if err != nil {
 		return err
 	}
+	if seed.Released {
+		return r.finishReplicaSeedOnceServing(ctx, instance, primary)
+	}
 	primaryState := seedPodStateOf(primary)
 	if primaryState == seedPodStarting || primary.Annotations[replicaSeedIDAnnotationKey] != status.SeedID {
 		return waiting("Restarting the primary to seed replicas")
 	}
-	held := primaryState == seedPodHeld
+	if primaryState == seedPodServing {
+		// The done marker was written (only the operator writes it), but
+		// the end of the copy window wasn't recorded.
+		return r.releaseReplicaSeed(ctx, instance)
+	}
 
 	seeded := map[string]bool{}
 	ready := 0
@@ -572,39 +586,33 @@ func (r *InstanceReconciler) driveReplicaSeed(ctx context.Context, instance *kub
 		case seedPodHeld:
 			heldTargets = append(heldTargets, target)
 		case seedPodServing:
-			marker, err := r.execScript(ctx, instance.Namespace, pod.Name, containerName, replicaSeedMarkerScript, replicaSeededMarker)
+			marker, err := r.replicaSeedMarker(ctx, pod)
 			if err != nil {
-				return fmt.Errorf("failed to read the seeded marker of replica %s: %w", pod.Name, err)
+				return err
 			}
-			if strings.TrimSpace(marker) == status.SeedID {
+			if marker == status.SeedID {
 				seeded[target.Name] = true
 				if podReady(pod) {
 					ready++
 				}
 				continue
 			}
-			// Only once the primary is held: a streaming target restarted
-			// while the primary still takes writes would miss them in the
-			// databases it already holds, which aren't copied again.
-			if held {
-				if err := r.restartReplicaForSeed(ctx, pod); err != nil {
-					return err
-				}
+			// Only once the primary is held, as it is here: a streaming
+			// target restarted while the primary still takes writes would
+			// miss them in the databases it already holds, which aren't
+			// copied again.
+			if err := r.restartReplicaForSeed(ctx, pod); err != nil {
+				return err
 			}
 		}
 	}
 
-	if !held {
-		// The done marker was written (only the operator writes it), but
-		// the seed wasn't recorded as finished.
-		return r.finishReplicaSeed(ctx, instance, seeded)
-	}
 	if ready == len(seed.Replicas) {
 		if _, err := r.execScript(ctx, instance.Namespace, primary.Name, replicaSeedContainerName,
 			`touch "$1"`, replicaSeedDoneMarker(status.SeedID)); err != nil {
 			return fmt.Errorf("failed to end the replica seed's copy window: %w", err)
 		}
-		return r.finishReplicaSeed(ctx, instance, seeded)
+		return r.releaseReplicaSeed(ctx, instance)
 	}
 
 	if len(heldTargets) == len(seed.Replicas)-len(seeded) && len(heldTargets) > 0 {
@@ -631,9 +639,58 @@ func (r *InstanceReconciler) restartReplicaForSeed(ctx context.Context, pod *cor
 	return nil
 }
 
+// replicaSeedMarker returns the seed ID in a serving replica's seeded
+// marker, empty when it has none.
+func (r *InstanceReconciler) replicaSeedMarker(ctx context.Context, pod *corev1.Pod) (string, error) {
+	marker, err := r.execScript(ctx, pod.Namespace, pod.Name, containerName, replicaSeedMarkerScript, replicaSeededMarker)
+	if err != nil {
+		return "", fmt.Errorf("failed to read the seeded marker of replica %s: %w", pod.Name, err)
+	}
+	return strings.TrimSpace(marker), nil
+}
+
+// releaseReplicaSeed records that the seed's copy window is over: the
+// primary's done marker is written, so its server starts.
+func (r *InstanceReconciler) releaseReplicaSeed(ctx context.Context, instance *kubebirdv1.Instance) error {
+	instance.Status.Replication.Seed.Released = true
+	if err := r.Status().Update(ctx, instance); err != nil {
+		return fmt.Errorf("failed to record the end of the replica seed's copy window: %w", err)
+	}
+	r.stopSeedRun(client.ObjectKeyFromObject(instance), "")
+	return waiting("Waiting for the primary to serve again after seeding replicas")
+}
+
+// finishReplicaSeedOnceServing finishes a released seed once the primary
+// is ready, so a replica is only reported Streaming once the primary
+// serves. The targets seeded by it are those whose seeded marker holds its
+// ID.
+func (r *InstanceReconciler) finishReplicaSeedOnceServing(ctx context.Context, instance *kubebirdv1.Instance, primary *corev1.Pod) error {
+	if !podReady(primary) {
+		return waiting("Waiting for the primary to serve again after seeding replicas")
+	}
+	status := instance.Status.Replication
+	seeded := map[string]bool{}
+	for _, target := range status.Seed.Replicas {
+		pod, err := r.getPod(ctx, instance, target.Name)
+		if err != nil {
+			return err
+		}
+		if seedPodStateOf(pod) != seedPodServing {
+			continue
+		}
+		marker, err := r.replicaSeedMarker(ctx, pod)
+		if err != nil {
+			return err
+		}
+		seeded[target.Name] = marker == status.SeedID
+	}
+	return r.finishReplicaSeed(ctx, instance, seeded)
+}
+
 // finishReplicaSeed records the end of the seed in progress: the targets
 // seeded by it are Streaming with its databases, the others Failed, to be
-// seeded again.
+// seeded again. A target already Failed (it missed changes once the
+// primary served again, see applyReplicationLogErrors) stays so.
 func (r *InstanceReconciler) finishReplicaSeed(ctx context.Context, instance *kubebirdv1.Instance, seeded map[string]bool) error {
 	status := instance.Status.Replication
 	copied := map[string][]string{}
@@ -644,7 +701,7 @@ func (r *InstanceReconciler) finishReplicaSeed(ctx context.Context, instance *ku
 	for i := range status.Replicas {
 		replica := &status.Replicas[i]
 		databases, ok := copied[replica.Name]
-		if !ok {
+		if !ok || replica.State != kubebirdv1.ReplicaStateSeeding {
 			continue
 		}
 		if !seeded[replica.Name] {

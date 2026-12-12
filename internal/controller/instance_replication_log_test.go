@@ -182,6 +182,19 @@ func TestApplyReplicationLogErrors(t *testing.T) {
 		!slices.Equal(after[testSecurityDatabase4], before[testSecurityDatabase4]) {
 		t.Fatalf("replication.conf targets changed: %v, then %v", before, after)
 	}
+
+	// Once the seed is released (the primary serves again), the Seeding
+	// replica's copy is installed: it fails, like a streaming one.
+	status.Seed.Released = true
+	if !applyReplicationLogErrors(instance, []replicationLogError{{database: testSecurityDatabase4, message: "lost"}}) {
+		t.Fatal("a released Seeding replica's error changed nothing")
+	}
+	if r1 := status.Replicas[1]; r1.State != kubebirdv1.ReplicaStateFailed || !strings.Contains(r1.Message, "lost") {
+		t.Fatalf("replica 1 = %+v, want Failed with the error", r1)
+	}
+	if slices.Contains(replicaTargets(instance)[testSecurityDatabase4], testReplica1) {
+		t.Fatal("the Failed replica is still in replication.conf")
+	}
 }
 
 // replicationLogTestEnv returns a seed test env with the instance and its

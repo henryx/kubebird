@@ -608,8 +608,11 @@ type InstanceStatus struct {
 	// "Provisioning" while the StatefulSet or its databases aren't ready
 	// yet, "Ready" once the pod is ready and every database in
 	// spec.databases has been created, "Upgrading" while spec.version is
-	// being upgraded to a new Firebird major version (see upgrade), or
-	// "Deleting" while owned resources are being garbage collected.
+	// being upgraded to a new Firebird major version (see upgrade),
+	// "Seeding" while replicas are seeded from the primary (see
+	// replication.seed), which serves nothing until its server is ready
+	// again, or "Deleting" while owned resources are being garbage
+	// collected.
 	// +optional
 	Phase string `json:"phase,omitempty"`
 
@@ -716,6 +719,11 @@ type ReplicaSeed struct {
 	// +listType=map
 	// +listMapKey=name
 	Replicas []ReplicaSeedTarget `json:"replicas"`
+
+	// released is set once the copy window is over: the primary's server
+	// was let start. The targets stay Seeding until it's ready.
+	// +optional
+	Released bool `json:"released,omitempty"`
 }
 
 // ReplicaSeedTarget is one replica being seeded.

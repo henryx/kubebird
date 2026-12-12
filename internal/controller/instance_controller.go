@@ -77,6 +77,11 @@ const phaseDeleting = "Deleting"
 // reconcileMajorUpgrade).
 const phaseUpgrading = "Upgrading"
 
+// phaseSeeding is status.phase while replicas are seeded from the primary
+// (status.replication.seed): the primary restarts into the copy window and
+// serves nothing until its server is ready again.
+const phaseSeeding = "Seeding"
+
 // waitRequeueInterval is how soon Reconcile runs again after a step that
 // is waiting on the cluster (see waitingError) rather than failing.
 const waitRequeueInterval = 5 * time.Second
@@ -255,7 +260,7 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 	if err := r.reconcilePublications(ctx, instance, sts); err != nil {
 		return err
 	}
-	if err := r.reconcileReplicas(ctx, instance, sts); err != nil {
+	if err := r.reconcileReplicasWithPhase(ctx, instance, sts); err != nil {
 		return err
 	}
 
@@ -272,7 +277,7 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 		if err := r.finishMajorUpgrade(ctx, instance); err != nil {
 			return err
 		}
-		if err := r.setPhase(ctx, instance, phaseReady); err != nil {
+		if err := r.setPhase(ctx, instance, readyPhase(instance)); err != nil {
 			return err
 		}
 		if err := r.setAvailable(ctx, instance, metav1.ConditionTrue,
@@ -507,6 +512,28 @@ func (r *InstanceReconciler) setError(ctx context.Context, instance *kubebirdv1.
 	instance.Status.Error = message
 	instance.Status.Message = summary
 	return r.Status().Update(ctx, instance)
+}
+
+// reconcileReplicasWithPhase runs reconcileReplicas, reporting the Seeding
+// phase while a seed runs: reconcileReplicas waits throughout one, so
+// reconcileInstance never reaches its own phase update meanwhile.
+func (r *InstanceReconciler) reconcileReplicasWithPhase(ctx context.Context, instance *kubebirdv1.Instance, sts *appsv1.StatefulSet) error {
+	err := r.reconcileReplicas(ctx, instance, sts)
+	if replicaSeedInProgress(instance) {
+		if perr := r.setPhase(ctx, instance, phaseSeeding); perr != nil {
+			return perr
+		}
+	}
+	return err
+}
+
+// readyPhase is the phase of an Instance whose pod is ready with every
+// database created: Seeding while a seed runs, else Ready.
+func readyPhase(instance *kubebirdv1.Instance) string {
+	if replicaSeedInProgress(instance) {
+		return phaseSeeding
+	}
+	return phaseReady
 }
 
 // setPhase records instance's high-level lifecycle phase, skipping the

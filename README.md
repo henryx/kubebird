@@ -376,13 +376,15 @@ so the replicas can apply the primary's changes from then on. It needs the prima
 so the copy is consistent and no change is missed:
 - Once the primary is ready with every database published, the replicas waiting for a seed whose
   pod is up become its targets (`Seeding`), and the primary restarts into a `replica-seed` init
-  container, serving nothing (reads included) until the copy is done.
+  container, serving nothing (reads included) until the copy is done. `status.phase` is `Seeding`
+  from then until the primary is ready again.
 - Each target restarts into its own `replica-seed` init container, and the operator copies every
   database (the security database included) to it through the API server's exec, checking each
   copy's sha256 against the primary's. Throughput is bound by the API server's exec streams (about
   75 MB/s on a single-node Kind cluster), so plan for the time a large database takes.
 - Each target installs its copies as read-only replicas and becomes ready; then the primary's server
-  starts, already sending its changes to every target, which becomes `Streaming`.
+  starts, already sending its changes to every target, which becomes `Streaming` once the primary
+  is ready. A target the primary fails to reach in between is `Failed`, and seeded again.
 
 A replica added by scaling up gets every database, and a database added to `databases` while there
 are replicas is copied to each of them (only that one): either way, the primary restarts, as does

@@ -137,8 +137,9 @@ func expectReplicasStreaming(g Gomega, replicas int, databases ...string) {
 }
 
 // waitForPrimaryServing waits for the primary to answer queries again: a
-// seed restarts it, and the replicas are reported streaming as the primary's
-// replica-seed init container lets its server start, just before it does.
+// seed restarts it, and the replicas are reported streaming once its pod is
+// ready, which its TCP readiness probe may report a moment before isql
+// gets an answer.
 func waitForPrimaryServing() {
 	Eventually(func(g Gomega) {
 		g.Expect(replicationSQL(g, "localhost", replicationDatabase, "SELECT 1 AS UP FROM RDB$DATABASE;")).
@@ -314,9 +315,23 @@ spec:
 			cmd := exec.Command("kubectl", "scale", "instance", replicationInstanceName, "-n", namespace, "--replicas=2")
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
+			By("reporting the Seeding phase while the primary is held")
+			Eventually(func(g Gomega) {
+				g.Expect(replicationJSONPath(g, "{.status.phase}")).To(Equal("Seeding"))
+			}, replicationSeedTimeout, 500*time.Millisecond).Should(Succeed())
 			Eventually(func(g Gomega) {
 				expectReplicasStreaming(g, 2, securityDatabase, replicationDatabase)
 			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+
+			By("reporting the replicas streaming only once the primary is ready")
+			cmd = exec.Command("kubectl", "get", "pod", replicationPodName, "-n", namespace,
+				"-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`)
+			output, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(Equal("True"))
+			Eventually(func(g Gomega) {
+				g.Expect(replicationJSONPath(g, "{.status.phase}")).To(Equal("Ready"))
+			}, time.Minute, time.Second).Should(Succeed())
 
 			By("holding the rows copied, and streaming new ones")
 			waitForPrimaryServing()

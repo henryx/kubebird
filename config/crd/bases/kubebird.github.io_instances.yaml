@@ -1662,8 +1662,11 @@ spec:
                   "Provisioning" while the StatefulSet or its databases aren't ready
                   yet, "Ready" once the pod is ready and every database in
                   spec.databases has been created, "Upgrading" while spec.version is
-                  being upgraded to a new Firebird major version (see upgrade), or
-                  "Deleting" while owned resources are being garbage collected.
+                  being upgraded to a new Firebird major version (see upgrade),
+                  "Seeding" while replicas are seeded from the primary (see
+                  replication.seed), which serves nothing until its server is ready
+                  again, or "Deleting" while owned resources are being garbage
+                  collected.
                 type: string
               replicas:
                 description: |-
@@ -1738,6 +1741,11 @@ spec:
                       seed is the seed in progress, if any: the databases being copied to
                       each replica while the primary's server is stopped.
                     properties:
+                      released:
+                        description: |-
+                          released is set once the copy window is over: the primary's server
+                          was let start. The targets stay Seeding until it's ready.
+                        type: boolean
                       replicas:
                         description: |-
                           replicas lists every replica being seeded, with the databases copied

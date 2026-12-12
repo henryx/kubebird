@@ -291,12 +291,42 @@ func TestReplicaSeedFlow(t *testing.T) {
 	}
 	env.setPod(t, seedTestPod(testReplica0, seedPodServing, true, ""))
 
-	// Finish: the primary's server may start, the replica streams.
-	if err := r.reconcileReplicaSeed(ctx, instance, primarySTS); err != nil {
-		t.Fatal(err)
+	finishSeedFlow(t, env, instance, seedID, primarySTS)
+	status = instance.Status.Replication
+	if status.SeedID != seedID {
+		t.Errorf("seedID = %q after the seed, want it kept", status.SeedID)
 	}
+
+}
+
+// finishSeedFlow ends TestReplicaSeedFlow's seed: the copy window ends,
+// the replica stays Seeding until the primary is ready, then streams.
+func finishSeedFlow(t *testing.T, env *seedTestEnv, instance *kubebirdv1.Instance, seedID string, primarySTS *appsv1.StatefulSet) {
+	t.Helper()
+	ctx := context.Background()
+	r := env.r
+	// The copy window ends: the primary's server may start, but the
+	// replica stays Seeding until the primary serves.
+	wantWaiting(t, r.reconcileReplicaSeed(ctx, instance, primarySTS), "releasing the primary")
 	if !exists(filepath.Join(env.primary, replicaSeedDoneMarkerPrefix+seedID)) {
 		t.Fatal("the primary's done marker wasn't written")
+	}
+	status := instance.Status.Replication
+	if status.Seed == nil || !status.Seed.Released || status.Replicas[0].State != kubebirdv1.ReplicaStateSeeding ||
+		instance.Status.Replicas != 0 {
+		t.Fatalf("after the copy window: seed %+v, replica %+v, status.replicas %d; want it released, still Seeding",
+			status.Seed, status.Replicas[0], instance.Status.Replicas)
+	}
+	env.setPod(t, seedTestPod(seedTestPrimaryPod, seedPodServing, false, seedID))
+	wantWaiting(t, r.reconcileReplicaSeed(ctx, instance, primarySTS), "waiting for the primary to be ready")
+	if instance.Status.Replication.Replicas[0].State != kubebirdv1.ReplicaStateSeeding {
+		t.Fatal("the replica streams before the primary is ready")
+	}
+
+	// Finish: once the primary is ready, the replica streams.
+	env.setPod(t, seedTestPod(seedTestPrimaryPod, seedPodServing, true, seedID))
+	if err := r.reconcileReplicaSeed(ctx, instance, primarySTS); err != nil {
+		t.Fatal(err)
 	}
 	status = instance.Status.Replication
 	replica := status.Replicas[0]
@@ -305,10 +335,6 @@ func TestReplicaSeedFlow(t *testing.T) {
 		t.Fatalf("after the seed: seed %+v, replica %+v, status.replicas %d; want it streaming every database",
 			status.Seed, replica, instance.Status.Replicas)
 	}
-	if status.SeedID != seedID {
-		t.Errorf("seedID = %q after the seed, want it kept", status.SeedID)
-	}
-
 }
 
 // TestReplicaSeedAddsDatabase checks a streaming replica is seeded with a
@@ -520,7 +546,14 @@ func TestFinishReplicaSeedAfterWindow(t *testing.T) {
 	writeFile(t, filepath.Join(env.roots[testReplica0], replicaSeededMarkerName), seedTestID)
 	writeFile(t, filepath.Join(env.roots[testReplica1], replicaSeededMarkerName), "older")
 
-	if err := env.r.reconcileReplicaSeed(ctx, instance, rolledOutStatefulSet(false)); err != nil {
+	// The end of the window is recorded first, then the seed finishes once
+	// the primary is ready.
+	wantWaiting(t, env.r.reconcileReplicaSeed(ctx, instance, rolledOutStatefulSet(false)), "recording the release")
+	if seed := instance.Status.Replication.Seed; seed == nil || !seed.Released {
+		t.Fatalf("seed = %+v, want it released", seed)
+	}
+	env.setPod(t, seedTestPod(seedTestPrimaryPod, seedPodServing, true, seedTestID))
+	if err := env.r.reconcileReplicaSeed(ctx, instance, rolledOutStatefulSet(true)); err != nil {
 		t.Fatal(err)
 	}
 	status := instance.Status.Replication
@@ -531,6 +564,56 @@ func TestFinishReplicaSeedAfterWindow(t *testing.T) {
 	}
 	if !env.podExists(t, testReplica1) {
 		t.Error("a replica was restarted although the copy window was over")
+	}
+}
+
+// TestFinishReleasedSeedKeepsFailedTarget checks a target that missed
+// changes once the primary served again (the seed released, see
+// applyReplicationLogErrors) stays Failed when the seed finishes.
+func TestFinishReleasedSeedKeepsFailedTarget(t *testing.T) {
+	const reason = "Missed the primary's changes to a.fdb: lost"
+	instance := seedTestInstance([]string{seedTestDatabase},
+		kubebirdv1.ReplicaStatus{Name: testReplica0, State: kubebirdv1.ReplicaStateSeeding},
+		kubebirdv1.ReplicaStatus{Name: testReplica1, State: kubebirdv1.ReplicaStateFailed, Message: reason})
+	all := []string{testSecurityDatabase4, seedTestDatabase}
+	instance.Status.Replication.SeedID = seedTestID
+	instance.Status.Replication.Seed = &kubebirdv1.ReplicaSeed{Released: true, Replicas: []kubebirdv1.ReplicaSeedTarget{
+		{Name: testReplica0, Databases: all}, {Name: testReplica1, Databases: all},
+	}}
+	env := newSeedTestEnv(t, instance, []string{testReplica0, testReplica1},
+		seedTestPod(seedTestPrimaryPod, seedPodServing, true, seedTestID),
+		seedTestPod(testReplica0, seedPodServing, true, ""),
+		seedTestPod(testReplica1, seedPodServing, true, ""))
+	writeFile(t, filepath.Join(env.roots[testReplica0], replicaSeededMarkerName), seedTestID)
+	writeFile(t, filepath.Join(env.roots[testReplica1], replicaSeededMarkerName), seedTestID)
+
+	if err := env.r.reconcileReplicaSeed(context.Background(), instance, rolledOutStatefulSet(true)); err != nil {
+		t.Fatal(err)
+	}
+	status := instance.Status.Replication
+	if status.Seed != nil || status.Replicas[0].State != kubebirdv1.ReplicaStateStreaming ||
+		status.Replicas[1].State != kubebirdv1.ReplicaStateFailed || status.Replicas[1].Message != reason ||
+		instance.Status.Replicas != 1 {
+		t.Fatalf("seed %+v, replicas %+v, status.replicas %d; want test-replica-0 streaming, -1 still failed",
+			status.Seed, status.Replicas, instance.Status.Replicas)
+	}
+}
+
+// TestReplicaSeedInProgress checks when the Instance reports the Seeding
+// phase.
+func TestReplicaSeedInProgress(t *testing.T) {
+	instance := seedTestInstance([]string{seedTestDatabase},
+		kubebirdv1.ReplicaStatus{Name: testReplica0, State: kubebirdv1.ReplicaStateSeeding})
+	if replicaSeedInProgress(instance) {
+		t.Fatal("in progress without a seed")
+	}
+	instance.Status.Replication.Seed = &kubebirdv1.ReplicaSeed{Replicas: []kubebirdv1.ReplicaSeedTarget{{Name: testReplica0}}}
+	if !replicaSeedInProgress(instance) {
+		t.Fatal("not in progress with a seed")
+	}
+	instance.Spec.Replicas = 0
+	if replicaSeedInProgress(instance) {
+		t.Fatal("in progress with replicas: 0")
 	}
 }
 

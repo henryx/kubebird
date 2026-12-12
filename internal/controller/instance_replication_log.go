@@ -203,6 +203,14 @@ func applyReplicationLogErrors(instance *kubebirdv1.Instance, errs []replication
 				if status.Seed == nil {
 					continue
 				}
+				if status.Seed.Released {
+					// Its copy is installed and the primary serves again:
+					// it missed changes after the copy, as a streaming one.
+					replica.State = kubebirdv1.ReplicaStateFailed
+					replica.Message = missed
+					changed = true
+					continue
+				}
 				j := slices.IndexFunc(status.Seed.Replicas, func(target kubebirdv1.ReplicaSeedTarget) bool { return target.Name == name })
 				if j < 0 {
 					continue

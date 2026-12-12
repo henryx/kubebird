@@ -42,7 +42,8 @@
   included) until the copy is done, each target replica restarts into its own, and the operator
   copies every file to it through the API server's exec, checking each copy's sha256. Once every
   target has installed its copies as a read-only replica and is ready, the primary's server starts,
-  already streaming to them. A replica added by scaling up gets every database, and a database added
+  already streaming to them, and they're reported `Streaming` once it's ready. `status.phase` is
+  `Seeding` from the primary's restart until then. A replica added by scaling up gets every database, and a database added
   while there are replicas is copied to each (only that one), restarting the primary and those
   replicas. A seed survives a restart of the operator, reusing the copies it already verified;
   scaling a replica away drops it from the seed. Copying is bound by the API server's exec streams
