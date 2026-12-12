@@ -204,6 +204,7 @@ spec:
       port: 3050
     async: # required with mode: async, refused otherwise
       archiveTimeoutSeconds: 60 # seconds before a partial journal segment is archived; defaults to 60
+      maxPendingSegments: 64 # journal segments (up to 16MiB each) that may wait on the primary's volume while the replication volume is unavailable; past it, replicas are seeded again. defaults to 64
       storage: # the "<name>-replication" PVC; its storage class must support ReadWriteMany
         class: ""
         size: 5Gi

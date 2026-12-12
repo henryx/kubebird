@@ -12,7 +12,8 @@
   `local` destination, must run on the Firebird pod's node, so they'd otherwise stay `Pending`.
 - The API for read-only replicas, kept up to date by Firebird's own replication (Firebird 4.0+):
   `spec.replicas` (0 to 8, not counting the primary) and `spec.replication` (`mode` `sync` or
-  `async`, each replica's `storage`, the `<name>-ro` `service`, and `async`'s archive timeout and
+  `async`, each replica's `storage`, the `<name>-ro` `service`, and `async`'s archive timeout,
+  `maxPendingSegments` (journal segments that may wait for archiving, 64 by default) and
   ReadWriteMany volume). Only sync mode is implemented so far (see below). The CRD
   refuses `replicas` on a `3.x` version, requires `replication.async` exactly when `mode` is
   `async`, and refuses changing `mode` while `replicas` is greater than 0. `Instance` gains the

@@ -29,6 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
@@ -1118,7 +1120,7 @@ var _ = Describe("Instance Controller", func() {
 			Expect(err.Error()).To(ContainSubstring("replication.async must be set exactly when replication.mode is async"))
 		})
 
-		It("defaults replication.mode to sync and async.archiveTimeoutSeconds to 60", func() {
+		It("defaults replication.mode to sync, async.archiveTimeoutSeconds to 60 and async.maxPendingSegments to 64", func() {
 			syncInstance := instanceWithReplicas("test-replicas-sync", replicationVersion, 2,
 				kubebirdv1.ReplicationSpec{Storage: &volume})
 			Expect(k8sClient.Create(ctx, syncInstance)).To(Succeed())
@@ -1131,7 +1133,24 @@ var _ = Describe("Instance Controller", func() {
 			})
 			Expect(k8sClient.Create(ctx, asyncInstance)).To(Succeed())
 			Expect(asyncInstance.Spec.Replication.Async.ArchiveTimeoutSeconds).To(Equal(int32(60)))
+			Expect(asyncInstance.Spec.Replication.Async.MaxPendingSegments).To(Equal(int32(64)))
 			Expect(k8sClient.Delete(ctx, asyncInstance)).To(Succeed())
+		})
+
+		It("refuses async.maxPendingSegments below 1", func() {
+			instance := instanceWithReplicas("test-replicas-async-segments", replicationVersion, 1, kubebirdv1.ReplicationSpec{
+				Mode:  kubebirdv1.ReplicationModeAsync,
+				Async: &kubebirdv1.AsyncReplicationSpec{Storage: volume},
+			})
+			raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(instance)
+			Expect(err).NotTo(HaveOccurred())
+			// 0 would be dropped by omitempty, so it's set on the unstructured object.
+			Expect(unstructured.SetNestedField(raw, int64(0), "spec", "replication", "async", "maxPendingSegments")).To(Succeed())
+			u := &unstructured.Unstructured{Object: raw}
+			u.SetGroupVersionKind(kubebirdv1.GroupVersion.WithKind("Instance"))
+			err = k8sClient.Create(ctx, u)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("maxPendingSegments"))
 		})
 
 		It("refuses changing replication.mode while replicas is greater than 0, and allows it once scaled to 0", func() {
