@@ -1,0 +1,326 @@
+/*
+Copyright 2026 Enrico Bianchi.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	kubebirdv1 "github.com/henryx/kubebird/api/v1"
+)
+
+const (
+	asyncTestSegment = "a.fdb.journal-000000007"
+	// testReplicationName names the test Instance's replication Secret
+	// and PVC.
+	testReplicationName = "test-replication"
+)
+
+// asyncTestInstance returns an Instance with replicas in async mode,
+// test-replica-0 streaming every database.
+func asyncTestInstance(replicas int32) *kubebirdv1.Instance {
+	instance := withReplicaStates(replicationTestInstance(replicas, streamingTestDatabaseA), map[string]kubebirdv1.ReplicaState{
+		testReplica0: kubebirdv1.ReplicaStateStreaming,
+	})
+	instance.Spec.Replication = kubebirdv1.ReplicationSpec{
+		Mode: kubebirdv1.ReplicationModeAsync,
+		Async: &kubebirdv1.AsyncReplicationSpec{
+			Storage: kubebirdv1.StorageVolumeSpec{Class: "nfs", Size: resource.MustParse("5Gi")},
+		},
+	}
+	return instance
+}
+
+// runArchiveScript runs asyncArchiveScript for the database a.fdb under sh,
+// with the archive root at root and the segment at segment.
+func runArchiveScript(t *testing.T, root, segment string) error {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", asyncArchiveScript, "sh",
+		segment, filepath.Base(segment), root, streamingTestDatabaseA)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Logf("archive script output:\n%s", out)
+	}
+	return err
+}
+
+// TestAsyncArchiveScript checks the archive command copies a segment to
+// every replica marked as holding its database, and only those, leaving
+// no temporary file.
+func TestAsyncArchiveScript(t *testing.T) {
+	root := t.TempDir()
+	journal := t.TempDir()
+	segment := filepath.Join(journal, asyncTestSegment)
+	writeFile(t, segment, "segment content")
+	marked := filepath.Join(root, testReplica0, streamingTestDatabaseA)
+	unmarked := filepath.Join(root, testReplica1, streamingTestDatabaseA)
+	otherDatabase := filepath.Join(root, testReplica2, "b.fdb")
+	for _, dir := range []string{marked, unmarked, otherDatabase} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(marked, replicaReceiveMarkerName), "")
+	writeFile(t, filepath.Join(otherDatabase, replicaReceiveMarkerName), "")
+
+	if err := runArchiveScript(t, root, segment); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, filepath.Join(marked, asyncTestSegment)); got != "segment content" {
+		t.Errorf("marked replica's copy = %q", got)
+	}
+	for _, dir := range []string{unmarked, otherDatabase} {
+		if exists(filepath.Join(dir, asyncTestSegment)) {
+			t.Errorf("segment copied to %s, which isn't marked for a.fdb", dir)
+		}
+	}
+	if exists(filepath.Join(marked, "."+asyncTestSegment+".tmp")) {
+		t.Error("temporary copy left behind")
+	}
+
+	// Run again (Firebird retrying): a copy already there is kept, one the
+	// replica applied and deleted meanwhile is copied again.
+	writeFile(t, filepath.Join(marked, asyncTestSegment), "kept")
+	if err := runArchiveScript(t, root, segment); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, filepath.Join(marked, asyncTestSegment)); got != "kept" {
+		t.Errorf("existing copy = %q, want it kept", got)
+	}
+	if err := os.Remove(filepath.Join(marked, asyncTestSegment)); err != nil {
+		t.Fatal(err)
+	}
+	if err := runArchiveScript(t, root, segment); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(filepath.Join(marked, asyncTestSegment)) {
+		t.Error("segment not copied again after the replica deleted it")
+	}
+
+	// No replica at all: nothing to do, and no failure.
+	if err := runArchiveScript(t, t.TempDir(), segment); err != nil {
+		t.Errorf("archive script failed with no replica: %v", err)
+	}
+
+	// A copy that fails makes the command fail, so Firebird retries it.
+	if os.Geteuid() != 0 {
+		if err := os.Remove(filepath.Join(marked, asyncTestSegment)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(marked, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(marked, 0o755) })
+		if err := runArchiveScript(t, root, segment); err == nil {
+			t.Error("archive script succeeded although the copy failed")
+		}
+	}
+}
+
+func TestAsyncReplicationConfig(t *testing.T) {
+	instance := asyncTestInstance(2)
+	want := `# Generated by Kubebird: changes are overwritten.
+
+database = /var/lib/firebird/data/security4.fdb
+{
+	journal_directory = /var/lib/firebird/data/.kubebird-journal/security4.fdb
+	journal_archive_command = /opt/firebird/kubebird-archive.sh $(pathname) $(filename) /var/lib/firebird/replication/archive security4.fdb
+	journal_archive_timeout = 60
+	journal_segment_count = 64
+}
+
+database = /var/lib/firebird/data/a.fdb
+{
+	journal_directory = /var/lib/firebird/data/.kubebird-journal/a.fdb
+	journal_archive_command = /opt/firebird/kubebird-archive.sh $(pathname) $(filename) /var/lib/firebird/replication/archive a.fdb
+	journal_archive_timeout = 60
+	journal_segment_count = 64
+}
+`
+	if got := replicationConfig(instance, replicationTestPassword); got != want {
+		t.Errorf("async replication.conf =\n%s\nwant\n%s", got, want)
+	}
+
+	// The settings come from spec.replication.async.
+	instance.Spec.Replication.Async.ArchiveTimeoutSeconds = 5
+	instance.Spec.Replication.Async.MaxPendingSegments = 200
+	got := replicationConfig(instance, replicationTestPassword)
+	if !strings.Contains(got, "journal_archive_timeout = 5\n") || !strings.Contains(got, "journal_segment_count = 200\n") {
+		t.Errorf("async replication.conf ignores the settings:\n%s", got)
+	}
+	if strings.Contains(got, replicationTestPassword) {
+		t.Error("async replication.conf holds the SYSDBA password")
+	}
+
+	// A database no replica holds or is seeded with isn't journaled.
+	instance.Status.Databases = append(instance.Status.Databases, "b.fdb")
+	if got := replicationConfig(instance, replicationTestPassword); strings.Contains(got, "b.fdb") {
+		t.Errorf("async replication.conf journals a database no replica holds:\n%s", got)
+	}
+}
+
+func TestAsyncReplicationInitScript(t *testing.T) {
+	got := asyncReplicationInitScript(asyncTestInstance(1))
+	for _, want := range []string{
+		"mkdir -p '/var/lib/firebird/replication/archive' '/var/lib/firebird/data/.kubebird-journal/security4.fdb' " +
+			"'/var/lib/firebird/data/.kubebird-journal/a.fdb'\n",
+		"chown firebird:firebird '/var/lib/firebird/replication/archive' '/var/lib/firebird/data/.kubebird-journal/security4.fdb' " +
+			"'/var/lib/firebird/data/.kubebird-journal/a.fdb' '/var/lib/firebird/data/.kubebird-journal'\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("init script =\n%s\nwant it to contain\n%s", got, want)
+		}
+	}
+}
+
+func TestMutateStatefulSetAsyncReplication(t *testing.T) {
+	// Sync mode: none of async's mounts.
+	syncInstance := replicationTestInstance(1, streamingTestDatabaseA)
+	sts := replicationTestStatefulSet(t, replicationTestReconciler(t, syncInstance), syncInstance)
+	if slices.ContainsFunc(sts.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == replicationDataVolumeName }) {
+		t.Error("sync mode mounts the replication volume")
+	}
+
+	instance := asyncTestInstance(1)
+	r := replicationTestReconciler(t, instance)
+	template := replicationTestStatefulSet(t, r, instance).Spec.Template
+	if got, want := template.Annotations[replicationConfigAnnotationKey],
+		sha256Hex(replicationConfig(instance, replicationTestPassword)+asyncArchiveScript); got != want {
+		t.Errorf("replication config hash = %q, want the config's and the archive command's", got)
+	}
+	if !slices.ContainsFunc(template.Spec.Volumes, func(v corev1.Volume) bool {
+		return v.Name == replicationDataVolumeName && v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == testReplicationName
+	}) {
+		t.Errorf("volumes = %+v, want the test-replication PVC", template.Spec.Volumes)
+	}
+	if !slices.ContainsFunc(template.Spec.Volumes, func(v corev1.Volume) bool {
+		return v.Name == replicationVolumeName && v.Secret != nil && v.Secret.DefaultMode != nil && *v.Secret.DefaultMode == 0o555
+	}) {
+		t.Errorf("volumes = %+v, want the replication Secret executable", template.Spec.Volumes)
+	}
+	mounts := template.Spec.Containers[0].VolumeMounts
+	for _, want := range []corev1.VolumeMount{
+		{Name: replicationVolumeName, MountPath: replicationArchiveScriptPath, SubPath: replicationArchiveScriptKey, ReadOnly: true},
+		{Name: replicationDataVolumeName, MountPath: replicationDataMountPath},
+	} {
+		if !hasVolumeMount(mounts, want) {
+			t.Errorf("firebird container mounts = %+v, want %+v", mounts, want)
+		}
+	}
+	init := template.Spec.InitContainers[len(template.Spec.InitContainers)-1]
+	if init.Name != securityDatabaseInitContainerName ||
+		!hasVolumeMount(init.VolumeMounts, corev1.VolumeMount{Name: replicationDataVolumeName, MountPath: replicationDataMountPath}) {
+		t.Errorf("security-database-init mounts = %+v, want the replication volume", init.VolumeMounts)
+	}
+	if !strings.HasSuffix(init.Command[2], asyncReplicationInitScript(instance)) {
+		t.Errorf("security-database-init script doesn't end with the async directories:\n%s", init.Command[2])
+	}
+}
+
+// hasVolumeMount reports whether mounts holds want, comparing what the
+// pod templates set.
+func hasVolumeMount(mounts []corev1.VolumeMount, want corev1.VolumeMount) bool {
+	return slices.ContainsFunc(mounts, func(m corev1.VolumeMount) bool {
+		return m.Name == want.Name && m.MountPath == want.MountPath && m.SubPath == want.SubPath && m.ReadOnly == want.ReadOnly
+	})
+}
+
+func TestReconcileReplicationSecretAsync(t *testing.T) {
+	ctx := context.Background()
+	instance := asyncTestInstance(1)
+	r := replicationTestReconciler(t, instance)
+	if err := r.reconcileReplicationSecret(ctx, instance, replicationTestPassword); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{}
+	if err := r.Get(ctx, client.ObjectKey{Name: testReplicationName, Namespace: instance.Namespace}, secret); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(secret.Data[replicationArchiveScriptKey]); got != asyncArchiveScript {
+		t.Errorf("archive command = %q, want asyncArchiveScript", got)
+	}
+	if got := string(secret.Data[replicationSecretKey]); got != asyncReplicationConfig(instance) {
+		t.Errorf("replication.conf = %q, want the async config", got)
+	}
+}
+
+func TestReconcileReplicationPVC(t *testing.T) {
+	ctx := context.Background()
+	instance := asyncTestInstance(1)
+	r := replicationTestReconciler(t, instance)
+	key := client.ObjectKey{Name: testReplicationName, Namespace: instance.Namespace}
+
+	if err := r.reconcileReplicationPVC(ctx, instance); err != nil {
+		t.Fatal(err)
+	}
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := r.Get(ctx, key, pvc); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pvc.Spec.AccessModes, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}) ||
+		pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != "nfs" ||
+		!pvc.Spec.Resources.Requests.Storage().Equal(resource.MustParse("5Gi")) {
+		t.Errorf("replication PVC spec = %+v, want 5Gi ReadWriteMany of class nfs", pvc.Spec)
+	}
+	if len(pvc.OwnerReferences) != 0 {
+		t.Errorf("replication PVC owner references = %+v, want none", pvc.OwnerReferences)
+	}
+
+	// Scaled to 0: deleted, and a second pass finds nothing to do.
+	instance.Spec.Replicas = 0
+	for range 2 {
+		if err := r.reconcileReplicationPVC(ctx, instance); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Get(ctx, key, pvc); !apierrors.IsNotFound(err) {
+		t.Errorf("replication PVC still there after scaling to 0 (err %v)", err)
+	}
+
+	// Sync mode never creates one.
+	syncInstance := replicationTestInstance(1, streamingTestDatabaseA)
+	if err := r.reconcileReplicationPVC(ctx, syncInstance); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, key, pvc); !apierrors.IsNotFound(err) {
+		t.Errorf("sync mode created the replication PVC (err %v)", err)
+	}
+
+	// The Instance's deletion releases it, and copes with it missing.
+	instance.Spec.Replicas = 1
+	if err := r.reconcileReplicationPVC(ctx, instance); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := r.releaseReplicationStorage(ctx, instance); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Get(ctx, key, pvc); !apierrors.IsNotFound(err) {
+		t.Errorf("replication PVC still there after its release (err %v)", err)
+	}
+}

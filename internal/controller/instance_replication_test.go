@@ -287,7 +287,7 @@ func TestMutateStatefulSetReplication(t *testing.T) {
 		t.Errorf("replication config hash = %q, want the rendered config's", hash)
 	}
 	if !slices.ContainsFunc(template.Spec.Volumes, func(v corev1.Volume) bool {
-		return v.Name == replicationVolumeName && v.Secret != nil && v.Secret.SecretName == "test-replication"
+		return v.Name == replicationVolumeName && v.Secret != nil && v.Secret.SecretName == testReplicationName
 	}) {
 		t.Errorf("pod template volumes = %+v, want the test-replication Secret", template.Spec.Volumes)
 	}
@@ -326,7 +326,7 @@ func TestReconcileReplicationSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{}
-	key := client.ObjectKey{Name: "test-replication", Namespace: instance.Namespace}
+	key := client.ObjectKey{Name: testReplicationName, Namespace: instance.Namespace}
 	if err := r.Get(ctx, key, secret); err != nil {
 		t.Fatal(err)
 	}

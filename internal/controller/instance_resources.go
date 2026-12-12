@@ -191,7 +191,7 @@ func (r *InstanceReconciler) reconcilePVCs(ctx context.Context, instance *kubebi
 			return fmt.Errorf("failed to reconcile shadow PVC: %w", err)
 		}
 	}
-	return nil
+	return r.reconcileReplicationPVC(ctx, instance)
 }
 
 // reconcilePVC ensures a single PVC exists, creating it from vol when it
@@ -204,6 +204,13 @@ func (r *InstanceReconciler) reconcilePVCs(ctx context.Context, instance *kubebi
 // deletion this way: the primary and shadow PVCs are explicitly deleted
 // by releasePrimaryAndShadowStorage regardless (see reconcileDeletion).
 func (r *InstanceReconciler) reconcilePVC(ctx context.Context, instance *kubebirdv1.Instance, name string, vol kubebirdv1.StorageVolumeSpec) error {
+	return r.reconcilePVCWithAccessMode(ctx, instance, name, vol, corev1.ReadWriteOnce)
+}
+
+// reconcilePVCWithAccessMode is reconcilePVC with the access mode a new
+// PVC requests: ReadWriteMany for the async mode's replication PVC.
+func (r *InstanceReconciler) reconcilePVCWithAccessMode(ctx context.Context, instance *kubebirdv1.Instance, name string,
+	vol kubebirdv1.StorageVolumeSpec, accessMode corev1.PersistentVolumeAccessMode) error {
 	nsName := types.NamespacedName{Name: name, Namespace: instance.Namespace}
 	existing := &corev1.PersistentVolumeClaim{}
 	if err := r.Get(ctx, nsName, existing); err == nil {
@@ -222,7 +229,7 @@ func (r *InstanceReconciler) reconcilePVC(ctx context.Context, instance *kubebir
 			Labels:    withFirebirdVersionLabel(instance, labelsForInstance(instance.Name)),
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			AccessModes: []corev1.PersistentVolumeAccessMode{accessMode},
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{corev1.ResourceStorage: vol.Size},
 			},
@@ -521,6 +528,9 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	initScript := securityDatabaseInitScript(instance)
 	if replicationEnabled(instance) {
 		initScript += securityDatabasePublishScript(instance) + replicationLogInitScript()
+		if asyncReplication(instance) {
+			initScript += asyncReplicationInitScript(instance)
+		}
 	}
 	sts.Spec.Template.Spec.InitContainers = []corev1.Container{
 		{
@@ -574,6 +584,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 		})
 	}
 	addReplicationToPodTemplate(sts, instance, password)
+	addAsyncReplicationToPodTemplate(sts, instance)
 	addReplicaSeedToPodTemplate(sts, instance)
 	// Copied as is: changing spec.affinity changes the pod template, so the
 	// pod is rescheduled under the new rules.

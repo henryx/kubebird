@@ -349,6 +349,9 @@ func (r *InstanceReconciler) reconcileDeletion(ctx context.Context, instance *ku
 	if err := r.releasePrimaryAndShadowStorage(ctx, instance); err != nil {
 		return err
 	}
+	if err := r.releaseReplicationStorage(ctx, instance); err != nil {
+		return err
+	}
 
 	if err := r.setDeletionMessage(ctx, instance, "Removing finalizer"); err != nil {
 		return err
