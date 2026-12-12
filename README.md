@@ -49,7 +49,8 @@
 - Schedules the Firebird pod with the `spec.affinity` you give it (a standard Kubernetes
   `Affinity`), e.g. to keep an instance's pods on different nodes.
 - Surfaces `VERSION`, `STATUS`, `DATABASES`, `REPLICAS` and `MESSAGE` printer columns on
-  `kubectl get instances` for at-a-glance visibility into each instance's state.
+  `kubectl get instances` for at-a-glance visibility into each instance's state (`STATUS` is
+  `Provisioning`, `Ready`, `Upgrading`, `Seeding` or `Deleting`).
 - Runs read-only replicas (`spec.replicas`, Firebird 4.0+) kept up to date by Firebird's own sync
   replication, with the scale subresource (`kubectl scale instance`): each replica is seeded with a
   copy of the primary's databases (the security database included, so users and passwords follow),
@@ -409,7 +410,8 @@ flag, at least `1s`; with the Helm chart, add it to `manager.args`, e.g.
 `--replication-log-poll-interval=2m`). A replica it names is set `Failed` (with the error
 in its message), taken out of `<name>-ro` and of the primary's `replication.conf` (restarting the
 primary), and seeded again with every database once its pod is back. A seed's target named there
-before the primary stopped for its copy gets every database copied too.
+before the primary stopped for its copy gets every database copied too; one named after the copy,
+while the primary is starting again, is set `Failed` like a streaming one.
 
 ### Upgrading an Instance
 
