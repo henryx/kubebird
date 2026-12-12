@@ -25,9 +25,11 @@ import (
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
@@ -56,11 +58,12 @@ func asyncTestInstance(replicas int32) *kubebirdv1.Instance {
 }
 
 // runArchiveScript runs asyncArchiveScript for the database a.fdb under sh,
-// with the archive root at root and the segment at segment.
+// with the archive root at root, the segment at segment, and the replica
+// list at root's sibling "replicas" (none written: nothing deleted).
 func runArchiveScript(t *testing.T, root, segment string) error {
 	t.Helper()
 	cmd := exec.Command("sh", "-c", asyncArchiveScript, "sh",
-		segment, filepath.Base(segment), root, streamingTestDatabaseA)
+		segment, filepath.Base(segment), root, streamingTestDatabaseA, root+".replicas")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Logf("archive script output:\n%s", out)
@@ -148,7 +151,7 @@ func TestAsyncReplicationConfig(t *testing.T) {
 database = /var/lib/firebird/data/security4.fdb
 {
 	journal_directory = /var/lib/firebird/data/.kubebird-journal/security4.fdb
-	journal_archive_command = /opt/firebird/kubebird-archive.sh $(pathname) $(filename) /var/lib/firebird/replication/archive security4.fdb
+	journal_archive_command = /opt/firebird/kubebird-replication/kubebird-archive.sh $(pathname) $(filename) /var/lib/firebird/replication/archive security4.fdb /opt/firebird/kubebird-replication/replicas
 	journal_archive_timeout = 60
 	journal_segment_count = 64
 }
@@ -156,7 +159,7 @@ database = /var/lib/firebird/data/security4.fdb
 database = /var/lib/firebird/data/a.fdb
 {
 	journal_directory = /var/lib/firebird/data/.kubebird-journal/a.fdb
-	journal_archive_command = /opt/firebird/kubebird-archive.sh $(pathname) $(filename) /var/lib/firebird/replication/archive a.fdb
+	journal_archive_command = /opt/firebird/kubebird-replication/kubebird-archive.sh $(pathname) $(filename) /var/lib/firebird/replication/archive a.fdb /opt/firebird/kubebird-replication/replicas
 	journal_archive_timeout = 60
 	journal_segment_count = 64
 }
@@ -224,7 +227,7 @@ func TestMutateStatefulSetAsyncReplication(t *testing.T) {
 	}
 	mounts := template.Spec.Containers[0].VolumeMounts
 	for _, want := range []corev1.VolumeMount{
-		{Name: replicationVolumeName, MountPath: replicationArchiveScriptPath, SubPath: replicationArchiveScriptKey, ReadOnly: true},
+		{Name: replicationVolumeName, MountPath: replicationAsyncDir, ReadOnly: true},
 		{Name: replicationDataVolumeName, MountPath: replicationDataMountPath},
 	} {
 		if !hasVolumeMount(mounts, want) {
@@ -265,6 +268,216 @@ func TestReconcileReplicationSecretAsync(t *testing.T) {
 	}
 	if got := string(secret.Data[replicationSecretKey]); got != asyncReplicationConfig(instance) {
 		t.Errorf("replication.conf = %q, want the async config", got)
+	}
+
+	// The replica list follows spec.replicas without changing the hash,
+	// so the primary doesn't restart.
+	if got := string(secret.Data[replicationReplicasKey]); got != testReplica0+"\n" {
+		t.Errorf("replica list = %q, want %s", got, testReplica0)
+	}
+	hash := replicationConfigHash(instance, replicationTestPassword)
+	instance.Spec.Replicas = 3
+	if err := r.reconcileReplicationSecret(ctx, instance, replicationTestPassword); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(secret), secret); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(secret.Data[replicationReplicasKey]), testReplica0+"\n"+testReplica1+"\n"+testReplica2+"\n"; got != want {
+		t.Errorf("replica list = %q, want %q", got, want)
+	}
+	if replicationConfigHash(instance, replicationTestPassword) != hash {
+		t.Error("scaling changed the replication config hash")
+	}
+}
+
+// TestAsyncArchiveScriptScaledAway checks the archive command deletes the
+// directory of a replica no longer listed, and keeps delivering to the
+// others.
+func TestAsyncArchiveScriptScaledAway(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "archive")
+	segment := filepath.Join(t.TempDir(), asyncTestSegment)
+	writeFile(t, segment, "segment content")
+	for _, replica := range []string{testReplica0, testReplica1} {
+		dir := filepath.Join(root, replica, streamingTestDatabaseA)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, replicaReceiveMarkerName), "")
+	}
+	writeFile(t, root+".replicas", testReplica0+"\n")
+	if err := runArchiveScript(t, root, segment); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(filepath.Join(root, testReplica0, streamingTestDatabaseA, asyncTestSegment)) {
+		t.Error("segment not copied to the listed replica")
+	}
+	if exists(filepath.Join(root, testReplica1)) {
+		t.Error("the scaled away replica's directory was kept")
+	}
+}
+
+func TestReplicaReplicationConfig(t *testing.T) {
+	want := `# Generated by Kubebird: changes are overwritten.
+
+database = /var/lib/firebird/data/security4.fdb
+{
+	journal_source_directory = /var/lib/firebird/replication/security4.fdb
+}
+
+database = /var/lib/firebird/data/a.fdb
+{
+	journal_source_directory = /var/lib/firebird/replication/a.fdb
+}
+`
+	if got := replicaReplicationConfig(asyncTestInstance(1)); got != want {
+		t.Errorf("replica replication.conf =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestMutateReplicaStatefulSetAsync(t *testing.T) {
+	// Sync mode: no replica replication.conf, no archive mount.
+	syncInstance := replicationTestInstance(1, streamingTestDatabaseA)
+	r := replicationTestReconciler(t, syncInstance)
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Namespace: syncInstance.Namespace}}
+	if err := r.mutateReplicaStatefulSet(sts, syncInstance); err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(sts.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == replicationDataVolumeName }) {
+		t.Error("sync replicas mount the replication volume")
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: syncInstance.Namespace}}
+	if err := r.mutateReplicaAliasesConfigMap(cm, syncInstance); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cm.Data[replicaReplicationConfigKey]; ok {
+		t.Error("sync replicas get a replication.conf")
+	}
+
+	instance := asyncTestInstance(1)
+	if err := r.mutateReplicaAliasesConfigMap(cm, instance); err != nil {
+		t.Fatal(err)
+	}
+	if cm.Data[replicaReplicationConfigKey] != replicaReplicationConfig(instance) {
+		t.Errorf("replica ConfigMap = %+v, want the replica replication.conf", cm.Data)
+	}
+	sts = &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Namespace: instance.Namespace}}
+	if err := r.mutateReplicaStatefulSet(sts, instance); err != nil {
+		t.Fatal(err)
+	}
+	spec := sts.Spec.Template.Spec
+	if !slices.ContainsFunc(spec.Volumes, func(v corev1.Volume) bool {
+		return v.Name == replicationDataVolumeName && v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == testReplicationName
+	}) {
+		t.Errorf("volumes = %+v, want the replication PVC", spec.Volumes)
+	}
+	seed := spec.InitContainers[1]
+	if seed.Name != replicaSeedContainerName || seed.Command[2] != replicaSeedScript(true) {
+		t.Errorf("init container %s doesn't run the async seed script", seed.Name)
+	}
+	for _, c := range []corev1.Container{seed, spec.Containers[0]} {
+		if !slices.ContainsFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool {
+			return m.Name == replicationDataVolumeName && m.MountPath == replicationDataMountPath && m.SubPathExpr == "archive/$(POD_NAME)"
+		}) || !hasVolumeMount(c.VolumeMounts, corev1.VolumeMount{
+			Name: aliasesVolumeName, MountPath: replicationMountPath, SubPath: replicaReplicationConfigKey, ReadOnly: true,
+		}) {
+			t.Errorf("%s mounts = %+v, want its archive directory and replication.conf", c.Name, c.VolumeMounts)
+		}
+		if !slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool {
+			return e.Name == podNameEnvName && e.ValueFrom != nil && e.ValueFrom.FieldRef.FieldPath == "metadata.name"
+		}) {
+			t.Errorf("%s env = %+v, want POD_NAME", c.Name, c.Env)
+		}
+	}
+}
+
+// asyncSeedScriptCommand is seedScriptCommand for the async seed script,
+// with the replica's archive directory moved to dir/repl and its
+// replication.conf to dir/replication.conf, listing databases.
+func asyncSeedScriptCommand(t *testing.T, dir string, databases ...string) *exec.Cmd {
+	t.Helper()
+	repl := filepath.Join(dir, "repl")
+	if err := os.MkdirAll(repl, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var conf strings.Builder
+	for _, name := range databases {
+		conf.WriteString("database = x\n{\n\tjournal_source_directory = " + filepath.Join(repl, name) + "\n}\n")
+	}
+	writeFile(t, filepath.Join(dir, "replication.conf"), conf.String())
+	script := strings.NewReplacer(
+		replicationDataMountPath, repl,
+		replicationMountPath, filepath.Join(dir, "replication.conf"),
+	).Replace(replicaSeedScript(true))
+	return seedScriptCommand(t, dir, script)
+}
+
+func TestReplicaSeedScriptAsync(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	repl := filepath.Join(dir, "repl")
+	seed := filepath.Join(data, replicaSeedDirName)
+
+	// Left by an earlier replica of the same name: a.fdb's directory with
+	// a marker and a segment, but no a.fdb file.
+	stale := filepath.Join(repl, seedTestDatabase)
+	if err := os.MkdirAll(stale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(stale, replicaReceiveMarkerName), "")
+	writeFile(t, filepath.Join(stale, asyncTestSegment), "old")
+
+	out, done := startWaiting(t, asyncSeedScriptCommand(t, dir, seedTestSecurity, seedTestDatabase, "b.fdb"))
+	if exists(stale) {
+		t.Error("the stale directory of a database without a file was kept")
+	}
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(seed, seedTestSecurity), "primary security")
+	writeFile(t, filepath.Join(seed, seedTestDatabase), "primary a")
+	writeFile(t, filepath.Join(seed, replicaSeedManifestName), seedTestSecurity+"\n"+seedTestDatabase+"\n")
+	waitExit(t, done, out)
+
+	// Installed databases receive segments, b.fdb (not seeded) only gets
+	// its empty directory.
+	for _, name := range []string{seedTestSecurity, seedTestDatabase} {
+		if !exists(filepath.Join(repl, name, replicaReceiveMarkerName)) {
+			t.Errorf("%s isn't marked as receiving segments", name)
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(repl, "b.fdb")); err != nil || len(entries) != 0 {
+		t.Errorf("b.fdb's directory = %v (err %v), want it empty", entries, err)
+	}
+
+	// Seeded already: a segment waiting is kept, a directory missing from
+	// a later replication.conf is created.
+	writeFile(t, filepath.Join(repl, seedTestDatabase, asyncTestSegment), "pending")
+	output, err := asyncSeedScriptCommand(t, dir, seedTestSecurity, seedTestDatabase, "b.fdb", "c.fdb").CombinedOutput()
+	if err != nil || !strings.Contains(string(output), "already seeded") {
+		t.Fatalf("restart of a seeded replica = %v: %s", err, output)
+	}
+	if !exists(filepath.Join(repl, seedTestDatabase, asyncTestSegment)) || !exists(filepath.Join(repl, "c.fdb")) {
+		t.Error("a seeded replica's restart lost a pending segment or didn't create a new directory")
+	}
+}
+
+func TestReplicaDropScriptAsync(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "repl", seedTestDatabase)
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(source, replicaReceiveMarkerName), "")
+	writeFile(t, filepath.Join(source, asyncTestSegment), "pending")
+	// The database file is gone already: only the directory is emptied.
+	out, err := exec.Command("sh", "-c", replicaDropScript, "sh",
+		filepath.Join(dir, seedTestDatabase), "pw", source).CombinedOutput()
+	if err != nil {
+		t.Fatalf("drop script failed: %v: %s", err, out)
+	}
+	if entries, err := os.ReadDir(source); err != nil || len(entries) != 0 {
+		t.Errorf("source directory = %v (err %v), want it kept and empty", entries, err)
 	}
 }
 

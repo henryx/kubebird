@@ -285,7 +285,7 @@ func TestReplicaSeedFlow(t *testing.T) {
 	}
 
 	// The replica's own script installs the copy and records the seed ID.
-	out, err := seedScriptCommand(t, filepath.Dir(replicaRoot), replicaSeedScript()).CombinedOutput()
+	out, err := seedScriptCommand(t, filepath.Dir(replicaRoot), replicaSeedScript(false)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("replica-seed script: %v\n%s", err, out)
 	}
@@ -700,7 +700,7 @@ func TestReplicaStatefulSetSeedInitContainer(t *testing.T) {
 	if len(inits) != 2 || inits[0].Name != securityDatabaseInitContainerName || inits[1].Name != replicaSeedContainerName {
 		t.Fatalf("init containers = %+v, want security-database-init then replica-seed", inits)
 	}
-	if inits[1].Command[2] != replicaSeedScript() || len(inits[1].VolumeMounts) != 1 ||
+	if inits[1].Command[2] != replicaSeedScript(false) || len(inits[1].VolumeMounts) != 1 ||
 		inits[1].VolumeMounts[0].MountPath != primaryDataMountPath || inits[1].VolumeMounts[0].ReadOnly {
 		t.Errorf("replica-seed = %+v, want the seed script with the data volume writable", inits[1])
 	}

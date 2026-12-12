@@ -146,16 +146,26 @@ echo "Replica seed %[3]s done, starting the server"
 // straight on; to seed it again, the operator removes the marker and
 // restarts it. Every step can run again, so a container stopped midway
 // resumes where it was on its next start.
-func replicaSeedScript() string {
+//
+// In async mode (async), it also creates the source directory of every
+// database the replica's replication.conf lists before the server starts,
+// and marks each installed database's directory as receiving the
+// primary's segments (see replicaAsyncSeedScript).
+func replicaSeedScript(async bool) string {
+	var dirsFunction, reset, receive, dirs string
+	if async {
+		dirsFunction, reset, receive = replicaAsyncSeedScript()
+		dirs = "async_dirs\n"
+	}
 	return fmt.Sprintf(`set -e
 SEED=%[1]s
 MANIFEST=%[2]s
 DATA=%[3]s
-if [ -f %[4]s ]; then
-	echo "Replica already seeded"
+%[11]sif [ -f %[4]s ]; then
+	%[14]secho "Replica already seeded"
 	exit 0
 fi
-mkdir -p "$SEED"
+%[12]smkdir -p "$SEED"
 if [ ! -f "$MANIFEST" ]; then
 	echo "Waiting for the operator to copy the primary's databases"
 	while [ ! -f "$MANIFEST" ]; do
@@ -176,7 +186,7 @@ while IFS= read -r name; do
 	chown %[6]s "$DATA/$name"
 	%[7]s %[8]s %[9]s -kill "$DATA/$name" >/dev/null 2>&1 || true
 	%[7]s %[8]s %[9]s -replica read_only "$DATA/$name"
-	echo "Installed $name"
+%[13]s	echo "Installed $name"
 done < "$MANIFEST"
 if [ -f "$SEED/%[10]s" ]; then
 	cp "$SEED/%[10]s" %[4]s.tmp
@@ -185,10 +195,10 @@ else
 fi
 mv -f %[4]s.tmp %[4]s
 rm -rf "$SEED"
-echo "Replica seeded"
+%[14]secho "Replica seeded"
 `, shellQuote(replicaSeedDir), shellQuote(replicaSeedManifest), shellQuote(primaryDataMountPath),
 		shellQuote(replicaSeededMarker), replicaSeedPollSeconds, fileOwner, binGfix, flagUser, sysdbaUsername,
-		replicaSeedIDName)
+		replicaSeedIDName, dirsFunction, reset, receive, dirs)
 }
 
 // forgetReplicaSeed clears status.replication.seedID and seed, for a fresh

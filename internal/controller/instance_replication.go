@@ -264,6 +264,9 @@ func replicationSecretData(instance *kubebirdv1.Instance, password string) map[s
 	data := map[string][]byte{replicationSecretKey: []byte(replicationConfig(instance, password))}
 	if asyncReplication(instance) {
 		data[replicationArchiveScriptKey] = []byte(asyncArchiveScript)
+		// Not hashed (see replicationConfigHash): read live by the
+		// archive command.
+		data[replicationReplicasKey] = []byte(replicaPodNames(instance))
 	}
 	return data
 }

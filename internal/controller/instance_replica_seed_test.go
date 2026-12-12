@@ -181,7 +181,7 @@ func TestReplicaSeedScript(t *testing.T) {
 	marker := filepath.Join(data, replicaSeededMarkerName)
 
 	// Waits for the manifest, then installs every file it lists.
-	out, done := startWaiting(t, seedScriptCommand(t, dir, replicaSeedScript()))
+	out, done := startWaiting(t, seedScriptCommand(t, dir, replicaSeedScript(false)))
 	if !exists(seed) {
 		t.Fatal("the seed directory wasn't created")
 	}
@@ -221,7 +221,7 @@ func TestReplicaSeedScript(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "gfix.log")); err != nil {
 		t.Fatal(err)
 	}
-	output, err := seedScriptCommand(t, dir, replicaSeedScript()).CombinedOutput()
+	output, err := seedScriptCommand(t, dir, replicaSeedScript(false)).CombinedOutput()
 	if err != nil || !strings.Contains(string(output), "already seeded") || exists(filepath.Join(dir, "gfix.log")) {
 		t.Fatalf("restart of a seeded replica = %v: %s", err, output)
 	}
@@ -240,7 +240,7 @@ func TestReplicaSeedScriptResumes(t *testing.T) {
 
 	// gfix -replica fails: stopped after moving the first file, no marker,
 	// the manifest and the rest kept.
-	output, err := seedScriptCommand(t, dir, replicaSeedScript(), "STUB_FAIL_READ_ONLY=1").CombinedOutput()
+	output, err := seedScriptCommand(t, dir, replicaSeedScript(false), "STUB_FAIL_READ_ONLY=1").CombinedOutput()
 	if err == nil {
 		t.Fatalf("script succeeded although gfix -replica failed: %s", output)
 	}
@@ -252,7 +252,7 @@ func TestReplicaSeedScriptResumes(t *testing.T) {
 	}
 
 	// The next start resumes, the first file being in place already.
-	output, err = seedScriptCommand(t, dir, replicaSeedScript()).CombinedOutput()
+	output, err = seedScriptCommand(t, dir, replicaSeedScript(false)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("resumed script failed: %v: %s", err, output)
 	}
@@ -279,7 +279,7 @@ func TestReplicaSeedScriptRefusesBadManifests(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeFile(t, filepath.Join(seed, replicaSeedManifestName), manifest)
-			output, err := seedScriptCommand(t, dir, replicaSeedScript()).CombinedOutput()
+			output, err := seedScriptCommand(t, dir, replicaSeedScript(false)).CombinedOutput()
 			if err == nil {
 				t.Fatalf("manifest %q accepted: %s", manifest, output)
 			}

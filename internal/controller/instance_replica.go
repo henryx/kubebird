@@ -122,6 +122,9 @@ func replicaSecurityDatabaseInitScript(instance *kubebirdv1.Instance) string {
 func (r *InstanceReconciler) mutateReplicaAliasesConfigMap(cm *corev1.ConfigMap, instance *kubebirdv1.Instance) error {
 	cm.Labels = withFirebirdVersionLabel(instance, labelsForInstance(instance.Name))
 	cm.Data = map[string]string{aliasesConfigMapKey: aliasesConfig(instance, true)}
+	if asyncReplication(instance) {
+		cm.Data[replicaReplicationConfigKey] = replicaReplicationConfig(instance)
+	}
 	return controllerutil.SetControllerReference(instance, cm, r.Scheme)
 }
 
@@ -225,7 +228,7 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 		Name:            replicaSeedContainerName,
 		Image:           image,
 		SecurityContext: securityContext,
-		Command:         []string{"sh", "-c", replicaSeedScript()},
+		Command:         []string{"sh", "-c", replicaSeedScript(asyncReplication(instance))},
 		Env:             []corev1.EnvVar{{Name: securityDatabaseEnvName, Value: securityDatabasePath(instance)}},
 		VolumeMounts:    []corev1.VolumeMount{dataMount},
 	}}
@@ -260,6 +263,7 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 			},
 		},
 	}}
+	addAsyncReplicationToReplicaPodTemplate(sts, instance)
 	sts.Spec.Template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()
 	return controllerutil.SetControllerReference(instance, sts, r.Scheme)
 }
@@ -393,13 +397,20 @@ func (r *InstanceReconciler) deleteReplicaResources(ctx context.Context, instanc
 // Confirmed against 4.0.3 and 5.0.4. A missing file is already dropped;
 // gfix's failure is ignored, since it also fails ("Target shutdown mode is
 // invalid") on a database a failed earlier attempt left shut down, and
-// DROP DATABASE tells anyway.
+// DROP DATABASE tells anyway. In async mode, $3 is the database's source
+// directory: its receive marker and segments go, so the primary's
+// archive command stops delivering there, but the directory stays, since
+// the running replica's replication.conf still lists it until it restarts
+// (a missing one logs an error every ~30s).
 const replicaDropScript = `set -e
-if [ ! -f "$1" ]; then
-	exit 0
+if [ -f "$1" ]; then
+	` + binGfix + ` -shut single -force 0 ` + flagUser + ` ` + sysdbaUsername + ` ` + flagPassword + ` "$2" "localhost:$1" || true
+	echo 'DROP DATABASE;' | ` + binIsql + ` -q ` + flagUser + ` ` + sysdbaUsername + ` ` + flagPassword + ` "$2" "localhost:$1"
 fi
-` + binGfix + ` -shut single -force 0 ` + flagUser + ` ` + sysdbaUsername + ` ` + flagPassword + ` "$2" "localhost:$1" || true
-echo 'DROP DATABASE;' | ` + binIsql + ` -q ` + flagUser + ` ` + sysdbaUsername + ` ` + flagPassword + ` "$2" "localhost:$1"
+if [ -n "$3" ] && [ -d "$3" ]; then
+	rm -f "$3/` + replicaReceiveMarkerName + `"
+	find "$3" -mindepth 1 -delete
+fi
 `
 
 // droppedReplicaDatabases returns the databases replica holds that the
@@ -443,8 +454,12 @@ func (r *InstanceReconciler) dropReplicaDatabases(ctx context.Context, instance 
 			}
 		}
 		for _, name := range dropped {
+			sourceDir := ""
+			if asyncReplication(instance) {
+				sourceDir = path.Join(replicationDataMountPath, name)
+			}
 			if _, err := r.execInPodWithSecrets(ctx, instance.Namespace, pod.Name, "",
-				"sh", "-c", replicaDropScript, "sh", path.Join(primaryDataMountPath, name), secret(password)); err != nil {
+				"sh", "-c", replicaDropScript, "sh", path.Join(primaryDataMountPath, name), secret(password), sourceDir); err != nil {
 				return fmt.Errorf("failed to drop database %q from replica %s: %w", name, pod.Name, err)
 			}
 			logf.FromContext(ctx).Info("Dropped database from replica", "pod", pod.Name, "database", name)
