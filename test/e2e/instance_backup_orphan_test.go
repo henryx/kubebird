@@ -135,13 +135,7 @@ spec:
 			// message, a transient conflict), so they may still be settling
 			// when status.databases first matches.
 			By("not reporting any reconcile error")
-			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "instance", orphanInstanceName, "-n", namespace,
-					"-o", "jsonpath={.status.error}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(BeEmpty())
-			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+			expectNoReconcileError(orphanInstanceName)
 
 			By("warning that a.fdb's backup wasn't restored, since a.fdb is no longer in spec.databases")
 			var warning string

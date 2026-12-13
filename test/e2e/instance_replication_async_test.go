@@ -98,6 +98,12 @@ spec:
 	}
 
 	Context("Instance async replication", Ordered, func() {
+		AfterEach(func() {
+			if CurrentSpecReport().Failed() {
+				dumpAsyncReplicationState(repl)
+			}
+		})
+
 		AfterAll(func() {
 			By("deleting the e2e-async-replication Instance")
 			cmd := exec.Command("kubectl", "delete", "instance", asyncReplicationInstanceName,
@@ -140,6 +146,19 @@ spec:
 			}
 			Expect(output).To(ContainSubstring("journal_archive_timeout = 5"))
 			Expect(output).NotTo(ContainSubstring("sync_replica"))
+
+			By("listing both databases in the replica's own replication.conf")
+			// Created with the Instance, before the database existed: CI
+			// once found it started without repl.fdb, never applying its
+			// segments, when the file came from a ConfigMap.
+			cmd = exec.Command("kubectl", "exec", repl.replicaPodName(0), "-n", namespace, "-c", firebirdContainer,
+				"--", "cat", "/opt/firebird/replication.conf")
+			output, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			for _, db := range []string{securityDatabase, replicationDatabase} {
+				Expect(output).To(ContainSubstring("database = " + replicationDataPath + db + "\n"))
+				Expect(output).To(ContainSubstring("journal_source_directory = /var/lib/firebird/replication/" + db + "\n"))
+			}
 
 			By("marking the replica's archive directories to receive both databases' segments")
 			for _, db := range []string{securityDatabase, replicationDatabase} {
@@ -298,4 +317,37 @@ spec:
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 		})
 	})
+}
+
+// dumpAsyncReplicationState prints what a segment passes through on its
+// way from the primary to the replicas, for a failed spec: the Instance's
+// status, the primary's replication.conf, replication.log, journal
+// directories and the replication volume, each replica's
+// replication.conf, replication.log and archive directory, and the NFS
+// server's log. Failed archive commands are deliberately not reported by
+// the operator (Firebird retries them), so a segment stuck on the primary
+// only shows here.
+func dumpAsyncReplicationState(repl replicationInstance) {
+	run := func(title string, args ...string) {
+		output, err := utils.Run(exec.Command("kubectl", args...))
+		if err != nil {
+			output += "\n(" + err.Error() + ")"
+		}
+		_, _ = fmt.Fprintf(GinkgoWriter, "--- %s:\n%s\n", title, output)
+	}
+	inPod := func(title, pod, script string) {
+		run(title+" ("+pod+")", "exec", pod, "-n", namespace, "-c", firebirdContainer, "--", "sh", "-c", script)
+	}
+	run("Instance status", "get", "instance", string(repl), "-n", namespace, "-o", "jsonpath={.status}")
+	run("Pods", "get", "pods", "-n", namespace, "-o", "wide")
+	inPod("Primary", repl.podName(), "cat /opt/firebird/replication.conf; echo; "+
+		"tail -c 20000 /opt/firebird/replication.log; "+
+		"echo; ls -laR "+replicationDataPath+".kubebird-journal /var/lib/firebird/replication; "+
+		"cat /opt/firebird/kubebird-replication/replicas")
+	for n := range 2 {
+		inPod("Replica", repl.replicaPodName(n), "cat /opt/firebird/replication.conf; echo; "+
+			"tail -c 20000 /opt/firebird/replication.log; echo; ls -laR /var/lib/firebird/replication")
+	}
+	run("NFS server", "exec", "-n", nfsNamespace, "deploy/nfs-provisioner", "--", "sh", "-c",
+		"tail -c 20000 /export/ganesha.log")
 }

@@ -149,16 +149,12 @@ spec:
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("not reporting any reconcile error")
-			cmd = exec.Command("kubectl", "get", "instance", versionUpgradeInstanceName, "-n", namespace,
-				"-o", "jsonpath={.status.error}")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(BeEmpty())
+			expectNoReconcileError(versionUpgradeInstanceName)
 
 			By("running the new Firebird " + versionUpgradeToVersion + " image in the StatefulSet pod")
 			cmd = exec.Command("kubectl", "get", "pod", versionUpgradePodName, "-n", namespace,
 				"-o", fmt.Sprintf(`jsonpath={.spec.containers[?(@.name=="%s")].image}`, firebirdContainer))
-			output, err = utils.Run(cmd)
+			output, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(Equal("firebirdsql/firebird:" + versionUpgradeToVersion))
 

@@ -191,11 +191,7 @@ spec:
 			}, 3*time.Minute, 5*time.Second).Should(Succeed())
 
 			By("not reporting any reconcile error")
-			cmd = exec.Command("kubectl", "get", "instance", scheduledBackupInstanceName, "-n", namespace,
-				"-o", "jsonpath={.status.error}")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(BeEmpty())
+			expectNoReconcileError(scheduledBackupInstanceName)
 		})
 
 		It("should keep a second run alongside the first and prune backups older than the retention window", func() {

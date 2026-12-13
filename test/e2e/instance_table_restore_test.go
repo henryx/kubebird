@@ -133,16 +133,8 @@ spec:
 				g.Expect(strings.Fields(output)).To(ConsistOf(tableRestoreDatabaseName))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
-			// status.error may still hold a transient error from a later
-			// step of the same reconcile when status.databases first matches.
 			By("not reporting any reconcile error")
-			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "instance", tableRestoreInstanceName, "-n", namespace,
-					"-o", "jsonpath={.status.error}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(BeEmpty())
-			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+			expectNoReconcileError(tableRestoreInstanceName)
 
 			By("finding the first test table still present in the restored database")
 			schema, err := tableRestoreExtractSchema(tableRestoreSecretName)

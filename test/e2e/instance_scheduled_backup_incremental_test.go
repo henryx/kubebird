@@ -267,11 +267,7 @@ spec:
 			}))
 
 			By("not reporting any reconcile error")
-			cmd := exec.Command("kubectl", "get", "instance", incrementalBackupInstanceName, "-n", namespace,
-				"-o", "jsonpath={.status.error}")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(BeEmpty())
+			expectNoReconcileError(incrementalBackupInstanceName)
 		})
 	})
 }

@@ -299,11 +299,7 @@ echo $! > %[1]s`, concurrentBackupWriterPIDFile, password, concurrentBackupDBCon
 			Expect(output).To(ContainSubstring("STATE=0"))
 
 			By("not reporting any reconcile error")
-			cmd := exec.Command("kubectl", "get", "instance", concurrentBackupInstanceName, "-n", namespace,
-				"-o", "jsonpath={.status.error}")
-			output, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(BeEmpty())
+			expectNoReconcileError(concurrentBackupInstanceName)
 		})
 
 		It("should have taken backups that restore to the database's content", func() {

@@ -164,6 +164,21 @@ func expectFirebirdVersionLabel(instanceName, podName, version string, extraObje
 	}, 3*time.Minute, 2*time.Second).Should(Succeed())
 }
 
+// expectNoReconcileError waits for the Instance's status.error to be
+// empty. It's written along with whatever a spec waits for first (e.g.
+// status.databases) and by later reconciles, which can record a transient
+// error (an optimistic-concurrency conflict, a step that fails once and
+// recovers) right after, so a single read is racy: CI failed that way.
+func expectNoReconcileError(instance string) {
+	GinkgoHelper()
+	Eventually(func(g Gomega) {
+		cmd := exec.Command("kubectl", "get", "instance", instance, "-n", namespace, "-o", "jsonpath={.status.error}")
+		output, err := utils.Run(cmd)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(output).To(BeEmpty())
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+}
+
 // expectNoActiveJobs asserts that cronJob has no Job running. A real tick of
 // an hourly CronJob can fire while a spec runs (e.g. an Instance created at
 // 23:59:43 gets one at 00:00:00), so specs that count a frequency's backups

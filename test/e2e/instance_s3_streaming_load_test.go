@@ -330,11 +330,7 @@ echo $! > %[1]s`, s3LoadWriterPIDFile, password, s3LoadDBConn))
 			}
 
 			By("not reporting any reconcile error")
-			cmd := exec.Command("kubectl", "get", "instance", s3LoadInstanceName, "-n", namespace,
-				"-o", "jsonpath={.status.error}")
-			output, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(BeEmpty())
+			expectNoReconcileError(s3LoadInstanceName)
 		})
 
 		It("should have streamed backups that restore to a consistent database", func() {

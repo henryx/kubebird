@@ -192,11 +192,7 @@ spec:
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("not reporting any reconcile error")
-			cmd = exec.Command("kubectl", "get", "instance", instanceName, "-n", namespace,
-				"-o", "jsonpath={.status.error}")
-			output, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(BeEmpty())
+			expectNoReconcileError(instanceName)
 
 			By("actually creating the primary database file inside the pod")
 			cmd = exec.Command("kubectl", "exec", instancePod(), "-n", namespace, "-c", firebirdContainer,
@@ -429,11 +425,7 @@ spec:
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("not reporting any reconcile error, since gbak restored rather than tried CREATE DATABASE")
-			cmd = exec.Command("kubectl", "get", "instance", instanceName, "-n", namespace,
-				"-o", "jsonpath={.status.error}")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(BeEmpty())
+			expectNoReconcileError(instanceName)
 
 			By("actually restoring the primary database file inside the pod")
 			cmd = exec.Command("kubectl", "exec", instancePod(), "-n", namespace, "-c", firebirdContainer,

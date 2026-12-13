@@ -222,11 +222,7 @@ spec:
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("not reporting any reconcile error")
-			cmd = exec.Command("kubectl", "get", "instance", securityDBInstanceName, "-n", namespace,
-				"-o", "jsonpath={.status.error}")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(BeEmpty())
+			expectNoReconcileError(securityDBInstanceName)
 
 			// The Secret is never owner-referenced, so it survives the
 			// delete/recreate with the same password — the image's

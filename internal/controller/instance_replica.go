@@ -122,9 +122,6 @@ func replicaSecurityDatabaseInitScript(instance *kubebirdv1.Instance) string {
 func (r *InstanceReconciler) mutateReplicaAliasesConfigMap(cm *corev1.ConfigMap, instance *kubebirdv1.Instance) error {
 	cm.Labels = withFirebirdVersionLabel(instance, labelsForInstance(instance.Name))
 	cm.Data = map[string]string{aliasesConfigMapKey: aliasesConfig(instance, true)}
-	if asyncReplication(instance) {
-		cm.Data[replicaReplicationConfigKey] = replicaReplicationConfig(instance)
-	}
 	return controllerutil.SetControllerReference(instance, cm, r.Scheme)
 }
 
