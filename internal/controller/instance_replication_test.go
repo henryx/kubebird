@@ -211,7 +211,11 @@ func TestCheckReplicationSupported(t *testing.T) {
 		{name: "sync, version not detected yet", replicas: 1, password: generated},
 		{name: "sync on 4.0.3", replicas: 1, mode: kubebirdv1.ReplicationModeSync, version: "4.0.3", password: generated},
 		{name: "sync on 5.0.4", replicas: 1, version: "5.0.4", password: "with:colon/slash space$"},
-		{name: "async", replicas: 1, mode: kubebirdv1.ReplicationModeAsync, password: generated, wantErr: "async isn't implemented yet"},
+		{name: "async", replicas: 1, mode: kubebirdv1.ReplicationModeAsync, version: "5.0.4", password: generated},
+		// async's replication.conf holds no password.
+		{name: "async, any password", replicas: 1, mode: kubebirdv1.ReplicationModeAsync, password: `a@b#"{} `},
+		{name: "async on detected Firebird 3", replicas: 1, mode: kubebirdv1.ReplicationModeAsync, version: testVersion,
+			spec: testLatestVersion, password: generated, wantErr: "needs Firebird 4.0 or later, but the server runs 3.0.14"},
 		{name: "detected Firebird 3", replicas: 1, version: testVersion, spec: "latest", password: generated,
 			wantErr: "needs Firebird 4.0 or later, but the server runs 3.0.14"},
 		{name: "detected Firebird 3 before an upgrade to 4.0", replicas: 1, version: testVersion, password: generated},

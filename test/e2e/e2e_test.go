@@ -351,6 +351,16 @@ var _ = Describe("Manager", Ordered, func() {
 		// kubectl scale.
 		instanceReplicationSpecs()
 
+		// instanceAsyncReplicationSpecs
+		// (test/e2e/instance_replication_async_test.go) exercises
+		// async replication on Firebird 4.0+, its journal segments
+		// shipped through an RWX volume of the NFS server the suite
+		// deploys: a replica seeded, rows reaching it, a restarted
+		// replica catching up without a reseed, scaling to 2, a
+		// database added and dropped, a scaled-away replica's archive
+		// directory deleted, and the replication volume deleted at 0.
+		instanceAsyncReplicationSpecs()
+
 		// instanceScheduledBackupSpecs
 		// (test/e2e/instance_scheduled_backup_test.go) exercises
 		// spec.backup.retention's CronJob-driven scheduled backups:

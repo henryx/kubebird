@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path"
 	"slices"
@@ -201,9 +200,6 @@ func replicationConfig(instance *kubebirdv1.Instance, password string) string {
 func checkReplicationSupported(instance *kubebirdv1.Instance, password string) error {
 	if !replicationEnabled(instance) {
 		return nil
-	}
-	if replicationMode(instance) == kubebirdv1.ReplicationModeAsync {
-		return errors.New("replication.mode async isn't implemented yet: use sync")
 	}
 	if major, ok := firebirdMajorVersion(instance.Status.FirebirdVersion); ok && major < replicationMinMajorVersion &&
 		!detectedVersionStale(instance) {

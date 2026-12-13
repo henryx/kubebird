@@ -226,14 +226,15 @@ func asyncReplicationConfig(instance *kubebirdv1.Instance) string {
 // runs as.
 func asyncReplicationInitScript(instance *kubebirdv1.Instance) string {
 	databases := asyncJournaledDatabases(instance)
-	dirs := make([]string, 0, len(databases)+1)
-	dirs = append(dirs, shellQuote(replicationArchiveRoot))
+	// The journal root is listed on its own: before the first seed no
+	// database is journaled, and it must exist (and be Firebird's) anyway.
+	dirs := make([]string, 0, len(databases)+2)
+	dirs = append(dirs, shellQuote(replicationArchiveRoot),
+		shellQuote(path.Join(primaryDataMountPath, replicationJournalDirName)))
 	for _, name := range databases {
 		dirs = append(dirs, shellQuote(replicationJournalDir(name)))
 	}
-	joined := strings.Join(dirs, " ")
-	return fmt.Sprintf("mkdir -p %[1]s\nchown %[2]s %[1]s %[3]s\n", joined, fileOwner,
-		shellQuote(path.Join(primaryDataMountPath, replicationJournalDirName)))
+	return fmt.Sprintf("mkdir -p %[1]s\nchown %[2]s %[1]s\n", strings.Join(dirs, " "), fileOwner)
 }
 
 // addAsyncReplicationToPodTemplate mounts, in async mode, the archive

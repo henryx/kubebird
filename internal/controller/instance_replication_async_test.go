@@ -189,15 +189,33 @@ database = /var/lib/firebird/data/a.fdb
 
 func TestAsyncReplicationInitScript(t *testing.T) {
 	got := asyncReplicationInitScript(asyncTestInstance(1))
-	for _, want := range []string{
-		"mkdir -p '/var/lib/firebird/replication/archive' '/var/lib/firebird/data/.kubebird-journal/security4.fdb' " +
-			"'/var/lib/firebird/data/.kubebird-journal/a.fdb'\n",
-		"chown firebird:firebird '/var/lib/firebird/replication/archive' '/var/lib/firebird/data/.kubebird-journal/security4.fdb' " +
-			"'/var/lib/firebird/data/.kubebird-journal/a.fdb' '/var/lib/firebird/data/.kubebird-journal'\n",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("init script =\n%s\nwant it to contain\n%s", got, want)
+	dirs := "'/var/lib/firebird/replication/archive' '/var/lib/firebird/data/.kubebird-journal' " +
+		"'/var/lib/firebird/data/.kubebird-journal/security4.fdb' '/var/lib/firebird/data/.kubebird-journal/a.fdb'"
+	if want := "mkdir -p " + dirs + "\nchown firebird:firebird " + dirs + "\n"; got != want {
+		t.Errorf("init script =\n%s\nwant\n%s", got, want)
+	}
+
+	// Before the first seed no database is journaled: the script still
+	// runs, creating the archive and journal roots (found on Kind, where
+	// it chowned a journal root it never created).
+	instance := asyncTestInstance(1)
+	instance.Status.Replication.Replicas[0].State = kubebirdv1.ReplicaStatePending
+	instance.Status.Replication.Replicas[0].Databases = nil
+	if journaled := asyncJournaledDatabases(instance); len(journaled) != 0 {
+		t.Fatalf("journaled databases = %v, want none", journaled)
+	}
+	dir := t.TempDir()
+	script := strings.ReplaceAll(asyncReplicationInitScript(instance), replicationDataMountPath, filepath.Join(dir, "replication"))
+	if out, err := seedScriptCommand(t, dir, script).CombinedOutput(); err != nil {
+		t.Fatalf("init script failed: %v\n%s", err, out)
+	}
+	for _, sub := range []string{"replication/archive", "data/" + replicationJournalDirName} {
+		if info, err := os.Stat(filepath.Join(dir, sub)); err != nil || !info.IsDir() {
+			t.Errorf("%s not created: %v", sub, err)
 		}
+	}
+	if got := readFile(t, filepath.Join(dir, "chown.log")); !strings.Contains(got, filepath.Join(dir, "data", replicationJournalDirName)) {
+		t.Errorf("chown calls:\n%s\nwant the journal root chowned", got)
 	}
 }
 

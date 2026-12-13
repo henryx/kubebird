@@ -14,18 +14,17 @@
   `spec.replicas` (0 to 8, not counting the primary) and `spec.replication` (`mode` `sync` or
   `async`, each replica's `storage`, the `<name>-ro` `service`, and `async`'s archive timeout,
   `maxPendingSegments` (journal segments that may wait for archiving, 64 by default) and
-  ReadWriteMany volume). Only sync mode is implemented so far (see below). The CRD
-  refuses `replicas` on a `3.x` version, requires `replication.async` exactly when `mode` is
-  `async`, and refuses changing `mode` while `replicas` is greater than 0. `Instance` gains the
-  scale subresource (`kubectl scale instance <name> --replicas=<n>`) and a `REPLICAS` printer
-  column (`status.replicas`, the number of streaming replicas).
+  ReadWriteMany volume). The CRD refuses `replicas` on a `3.x` version, requires
+  `replication.async` exactly when `mode` is `async`, and refuses changing `mode` while `replicas` is
+  greater than 0. `Instance` gains the scale subresource (`kubectl scale instance <name>
+  --replicas=<n>`) and a `REPLICAS` printer column (`status.replicas`, the number of streaming
+  replicas).
 - The primary side of sync replication. With `replicas` greater than 0, Kubebird publishes every
   database (and, from the `security-database-init` init container, the security database) for
   replication, recording them in `status.replication.publishedDatabases`, and mounts a generated
   `replication.conf` from a `<name>-replication` Secret, listing every replica for the databases it
-  holds, and restarting the pod whenever it changes. `mode: async` is refused for now, as is a SYSDBA
-  password containing any of `@#"{}` (or leading/trailing spaces), which `replication.conf` can't
-  hold. Scaling back to 0 removes the Secret and restarts the pod without it; the databases stay
+  holds, and restarting the pod whenever it changes. A SYSDBA password containing any of `@#"{}` (or
+  leading/trailing spaces), which `replication.conf` can't hold, is refused. Scaling back to 0 removes the Secret and restarts the pod without it; the databases stay
   published, which is harmless. The manager's Role can now update and delete Secrets.
 - The replica pods: with `replicas` greater than 0, a `<name>-replica` StatefulSet runs that many
   read-only Firebird servers, each with its own data PVC (sized by `replication.storage`, else
@@ -66,6 +65,16 @@
   once: the old server's detected version no longer refuses them.
 - The manager now watches the Firebird and replica pods, reconciling an `Instance` as soon as one of
   its pods changes (e.g. a replica reaching its seed init container).
+- Async replication (`replication.mode: async`): the primary journals its changes and ships the
+  segments to the replicas through a `<name>-replication` PVC, which needs a `ReadWriteMany` storage
+  class (`replication.async.storage`) that doesn't squash root, and is deleted at `replicas: 0` and
+  with the `Instance`. Commits never wait for the replicas, and a replica that was unreachable
+  catches up once back, with no seed; changes reach the replicas within about
+  `replication.async.archiveTimeoutSeconds`. Seeding works as in sync mode, holding the primary for
+  the copy. Replication stopped on the primary (once `replication.async.maxPendingSegments` segments
+  wait, e.g. while the volume is unavailable) and errors in a replica's own `replication.log` set the
+  replicas concerned `Failed` and seed them again; Kubebird trims either log past 16 MiB. Async mode
+  doesn't restrict the SYSDBA password.
 
 ### Fixed
 

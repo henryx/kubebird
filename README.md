@@ -195,7 +195,7 @@ spec:
       size: 3Gi
   replicas: 1 # read-only replicas, not counting the primary; 0 or omitted disables replication. needs Firebird 4.0+, up to 8. each is seeded from the primary, which restarts and serves nothing while its databases are copied
   replication: # optional; only used when replicas > 0
-    mode: sync # sync (primary pushes every change to each replica, default) or async (journal shipping over an RWX volume; refused for now). can't change while replicas > 0
+    mode: sync # sync (primary pushes every change to each replica, default) or async (journal shipping over an RWX volume). can't change while replicas > 0
     storage: # each replica's data PVC; defaults to storage.primary
       class: ""
       size: 3Gi
@@ -349,9 +349,11 @@ Kubebird also reacts to updates on an existing `Instance`:
 
 ### Read-only replicas (`replicas`, `replication`)
 
-Replicas need Firebird 4.0 or later. Only `replication.mode: sync` (the default) is implemented:
-the primary pushes every change to each replica as it commits. `async` is refused in
-`status.error`.
+Replicas need Firebird 4.0 or later, in one of two modes (`replication.mode`, which can't change
+while `replicas` is greater than 0):
+- `sync` (the default): the primary pushes every change to each replica as it commits.
+- `async`: the primary writes its changes to journal segments, which are shipped to the replicas
+  through a ReadWriteMany volume and applied there; see "Async replication" below.
 
 With `replicas` greater than 0, Kubebird:
 - Prepares the primary: publishes every database for replication (and, from the
@@ -396,8 +398,8 @@ ready. The operator resumes a seed after a restart of its own, reusing the copie
 verified. To abandon a seed that can't finish (e.g. a replica that never becomes ready), scale
 `replicas` down to drop that replica, or to 0.
 
-The SYSDBA password can't contain any of `@ # " { }`, nor start or end with a space, while
-`replicas` is greater than 0: `replication.conf` can't hold it (refused in `status.error`). Generated
+In sync mode, the SYSDBA password can't contain any of `@ # " { }`, nor start or end with a space,
+while `replicas` is greater than 0: `replication.conf` can't hold it (refused in `status.error`). Generated
 passwords never contain them. Setting `replicas` back to 0 deletes the replicas, their PVCs and
 Services and the `<name>-replication` Secret, and restarts the primary without
 `replication.conf`; its databases stay published, which is harmless.
@@ -413,6 +415,37 @@ in its message), taken out of `<name>-ro` and of the primary's `replication.conf
 primary), and seeded again with every database once its pod is back. A seed's target named there
 before the primary stopped for its copy gets every database copied too; one named after the copy,
 while the primary is starting again, is set `Failed` like a streaming one.
+
+#### Async replication
+
+With `replication.mode: async`, a commit doesn't wait for the replicas, and a replica that's
+unreachable for a while (restarted, rescheduled) misses nothing: it catches up once back, with no
+seed. The price is lag, and a volume both sides can reach:
+- Kubebird creates a `<name>-replication` PVC (`replication.async.storage`; its storage class must
+  provision `ReadWriteMany` volumes, e.g. NFS), mounted into the primary and, each in its own
+  `archive/<replica pod>/` directory, into every replica. It's deleted when `replicas` goes back to
+  0, and when the `Instance` is.
+- The primary journals every replicated database's changes on its own PVC
+  (`.kubebird-journal/<database>`) and archives each segment (up to 16 MiB) once it's full, or after
+  `replication.async.archiveTimeoutSeconds` (default 60) otherwise, copying it into
+  each replica's directory; replicas apply what arrives and delete it. So a change reaches the
+  replicas within about that timeout, plus a few seconds. Lower it for less lag, at the cost of
+  more, smaller segments.
+- Firebird runs as root in its pods, so the volume must not squash root (on NFS, export it with
+  `no_root_squash`): Kubebird creates the directories there and gives them to the `firebird` user.
+- While the replication volume can't be written to, segments wait on the primary's PVC, up to
+  `replication.async.maxPendingSegments` (default 64, so up to about 1 GiB: size `storage.primary`
+  for it). Past that, Firebird stops replicating (on 5.0, commits also block for minutes): every
+  replica is set `Failed` and seeded again once the volume is back. Firebird logs each failed
+  archive attempt to its `replication.log` on the primary's PVC; Kubebird trims that log past
+  16 MiB, dropping those entries.
+- An error in a replica's own `replication.log` (kept on its data PVC, e.g. a missing segment) sets
+  that replica `Failed`, and it's seeded again.
+
+Seeding, adding and removing databases and scaling work as in sync mode, and still stop the
+primary's server for the copy: an online copy loses the database's replication sequence, so the
+replica would wait forever for segments it'll never get. Async mode puts no restriction on the
+SYSDBA password.
 
 ### Upgrading an Instance
 

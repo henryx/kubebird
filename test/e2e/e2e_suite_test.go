@@ -65,9 +65,11 @@ var _ = BeforeSuite(func() {
 	configureKubectlKubeRC()
 	setupCertManager()
 	setupSilo()
+	setupNFS()
 })
 
 var _ = AfterSuite(func() {
+	teardownNFS()
 	teardownSilo()
 	teardownCertManager()
 })
