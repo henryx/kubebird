@@ -269,6 +269,78 @@ spec:
 			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
 		})
 
+		It("should roll a version change within the major version onto the replicas first, and back", func() {
+			other := otherPatchRelease(replicationFirebirdVersion)
+			if other == "" {
+				Skip("no other release of Firebird " + replicationFirebirdVersion + " to move to")
+			}
+			seedID := repl.jsonPath(Default, "{.status.replication.seedID}")
+			previous := replicationFirebirdVersion
+			id := 3000
+			for _, version := range []string{other, replicationFirebirdVersion} {
+				By("moving to " + version + " while the primary commits a row on every poll")
+				cmd := exec.Command("kubectl", "patch", "instance", asyncReplicationInstanceName, "-n", namespace,
+					"--type=merge", "-p", fmt.Sprintf(`{"spec":{"version":%q}}`, version))
+				_, err := utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred())
+				Eventually(func(g Gomega) {
+					// Fails while the primary restarts, once.
+					id++
+					_, _ = repl.runSQL(g, "SYSDBA", repl.sysdbaSecret(), "localhost:"+replicationDataPath+replicationDatabase,
+						fmt.Sprintf("INSERT INTO MARKER VALUES (%d);\nCOMMIT;", id))
+
+					primary := podVersion(g, repl.podName())
+					for n := range 2 {
+						replica := podVersion(g, repl.replicaPodName(n))
+						if primary != "" && replica != "" {
+							// Checked on every poll, so StopTrying fails at once.
+							if compareVersions(replica, primary) < 0 {
+								StopTrying(fmt.Sprintf("replica %d runs %s, older than the primary's %s", n, replica, primary)).Now()
+							}
+						}
+						g.Expect(replica).To(Equal(version), "replica %d", n)
+					}
+					g.Expect(primary).To(Equal(version))
+					g.Expect(repl.jsonPath(g, "{.status.firebirdVersion}")).To(Equal(version))
+					repl.expectStreaming(g, 2, securityDatabase, replicationDatabase)
+				}, 8*time.Minute, 3*time.Second).Should(Succeed())
+
+				By("having recreated the side moving to the newer release first")
+				// Polling may miss a short window: the pods' creation
+				// times can't.
+				created := func(pod string) time.Time {
+					cmd := exec.Command("kubectl", "get", "pod", pod, "-n", namespace,
+						"-o", "jsonpath={.metadata.creationTimestamp}")
+					output, err := utils.Run(cmd)
+					Expect(err).NotTo(HaveOccurred())
+					at, err := time.Parse(time.RFC3339, output)
+					Expect(err).NotTo(HaveOccurred())
+					return at
+				}
+				primary := created(repl.podName())
+				for n := range 2 {
+					replica := created(repl.replicaPodName(n))
+					if compareVersions(version, previous) > 0 {
+						Expect(replica).NotTo(BeTemporally(">", primary), "replica %d recreated after the primary on an upgrade", n)
+					} else {
+						Expect(replica).NotTo(BeTemporally("<", primary), "replica %d recreated before the primary on a downgrade", n)
+					}
+				}
+				previous = version
+
+				By("holding every row on both replicas, with no seed")
+				repl.waitForPrimaryServing()
+				want := count(Default, "localhost")
+				Eventually(func(g Gomega) {
+					for n := range 2 {
+						g.Expect(count(g, repl.replicaHost(n))).To(Equal(want), "replica %d", n)
+					}
+				}, asyncShipTimeout, 2*time.Second).Should(Succeed())
+				Expect(repl.jsonPath(Default, "{.status.replication.seedID}")).To(Equal(seedID))
+				expectNoReconcileError(asyncReplicationInstanceName)
+			}
+		})
+
 		It("should delete the archive directory of a replica scaled away", func() {
 			cmd := exec.Command("kubectl", "scale", "instance", asyncReplicationInstanceName, "-n", namespace, "--replicas=1")
 			_, err := utils.Run(cmd)

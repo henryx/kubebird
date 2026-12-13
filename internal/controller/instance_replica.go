@@ -175,9 +175,13 @@ func (r *InstanceReconciler) mutateReplicaReadOnlyService(svc *corev1.Service, i
 // instead. The selector, pod management policy and volumeClaimTemplates
 // are immutable, so they're only set on creation: a later change to
 // replication.storage, like storage.primary's, doesn't resize anything.
-func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance) error {
+// primary is the primary's StatefulSet, which a downgrade within a major
+// version waits for (see replicaFirebirdVersion); nil when unknown.
+func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance,
+	primary *appsv1.StatefulSet) error {
 	labels := replicaPodSelector(instance.Name)
-	image := fmt.Sprintf("%s:%s", instance.Spec.Image, instance.Spec.Version)
+	// Read before anything changes the template (see replicaFirebirdVersion).
+	image := firebirdImage(instance, replicaFirebirdVersion(instance, primary, sts))
 	securityContext := &corev1.SecurityContext{
 		AllowPrivilegeEscalation: ptr.To(false),
 		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
@@ -298,7 +302,7 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 	}
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: replicaServiceName(instance), Namespace: instance.Namespace}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sts, func() error {
-		return r.mutateReplicaStatefulSet(sts, instance)
+		return r.mutateReplicaStatefulSet(sts, instance, primary)
 	}); err != nil {
 		return fmt.Errorf("failed to reconcile replica StatefulSet: %w", err)
 	}

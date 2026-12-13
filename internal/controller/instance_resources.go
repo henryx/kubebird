@@ -464,6 +464,11 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	if err != nil {
 		return err
 	}
+	version, err := r.primaryFirebirdVersionFor(ctx, instance, sts)
+	if err != nil {
+		return err
+	}
+	image := firebirdImage(instance, version)
 
 	sts.Labels = withFirebirdVersionLabel(instance, labels)
 	sts.Spec.Replicas = &replicas
@@ -481,7 +486,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	sts.Spec.Template.Spec.Containers = []corev1.Container{
 		{
 			Name:  containerName,
-			Image: fmt.Sprintf("%s:%s", instance.Spec.Image, instance.Spec.Version),
+			Image: image,
 			// firebirdsql/firebird's entrypoint needs root's full DAC override (e.g. to
 			// remove /opt/firebird/SYSDBA.password, and to write into /tmp/firebird,
 			// both owned by the image's own "firebird" user) whenever FIREBIRD_ROOT_PASSWORD
@@ -535,7 +540,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	sts.Spec.Template.Spec.InitContainers = []corev1.Container{
 		{
 			Name:  securityDatabaseInitContainerName,
-			Image: fmt.Sprintf("%s:%s", instance.Spec.Image, instance.Spec.Version),
+			Image: image,
 			SecurityContext: &corev1.SecurityContext{
 				AllowPrivilegeEscalation: ptr.To(false),
 				SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
@@ -585,7 +590,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	}
 	addReplicationToPodTemplate(sts, instance, password)
 	addAsyncReplicationToPodTemplate(sts, instance)
-	addReplicaSeedToPodTemplate(sts, instance)
+	addReplicaSeedToPodTemplate(sts, instance, image)
 	// Copied as is: changing spec.affinity changes the pod template, so the
 	// pod is rescheduled under the new rules.
 	sts.Spec.Template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()

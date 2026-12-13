@@ -693,7 +693,7 @@ func TestReplicaStatefulSetSeedInitContainer(t *testing.T) {
 	instance := replicaTestInstance(1)
 	r := replicationTestReconciler(t, instance)
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: testReplicaSTS, Namespace: instance.Namespace}}
-	if err := r.mutateReplicaStatefulSet(sts, instance); err != nil {
+	if err := r.mutateReplicaStatefulSet(sts, instance, nil); err != nil {
 		t.Fatal(err)
 	}
 	inits := sts.Spec.Template.Spec.InitContainers

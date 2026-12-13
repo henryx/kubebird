@@ -316,8 +316,9 @@ func newReplicaSeedID() (string, error) {
 // addReplicaSeedToPodTemplate adds the primary's replica-seed init container
 // (after security-database-init) and the seedID annotation while replication
 // is enabled and a seed was ever started. Both stay once the seed is done:
-// a later restart finds its done marker and goes straight on.
-func addReplicaSeedToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance) {
+// a later restart finds its done marker and goes straight on. image is the
+// primary's (see primaryFirebirdVersion).
+func addReplicaSeedToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance, image string) {
 	if !replicationEnabled(instance) || instance.Status.Replication == nil || instance.Status.Replication.SeedID == "" {
 		return
 	}
@@ -326,7 +327,7 @@ func addReplicaSeedToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.I
 	template.Annotations[replicaSeedIDAnnotationKey] = seedID
 	template.Spec.InitContainers = append(template.Spec.InitContainers, corev1.Container{
 		Name:  replicaSeedContainerName,
-		Image: fmt.Sprintf("%s:%s", instance.Spec.Image, instance.Spec.Version),
+		Image: image,
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: ptr.To(false),
 			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},

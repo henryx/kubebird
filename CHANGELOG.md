@@ -75,6 +75,11 @@
   wait, e.g. while the volume is unavailable) and errors in a replica's own `replication.log` set the
   replicas concerned `Failed` and seed them again; Kubebird trims either log past 16 MiB. Async mode
   doesn't restrict the SYSDBA password.
+- With async replicas, a version change within a major version moves the two sides in turn, so a
+  replica is never older than the primary: on an upgrade the replicas restart on the new image one
+  at a time, the primary keeping its writes, then the primary follows; on a downgrade the primary
+  goes first. Neither side moves while replicas are being seeded. Sync replicas still move with the
+  primary.
 
 ### Fixed
 

@@ -455,6 +455,13 @@ does depends on how the version changes, compared with the version the `Stateful
 - **Within the same major version** (e.g. `4.0.3` to `4.0.5`), in either direction: the `StatefulSet`
   simply restarts its pod on the new image, keeping the databases and the security database as they
   are. Downgrading (e.g. back to `4.0.3`) works the same way.
+
+  With **async replicas**, the two sides move in turn, so a replica is never older than the primary
+  while the primary ships changes to it: on an upgrade, the replicas restart on the new image one at
+  a time while the primary keeps taking writes, then the primary follows; on a downgrade, the primary
+  goes first. A replica restarting meanwhile catches up on what the primary journaled, with no new
+  seed. Neither side moves while replicas are being seeded. With **sync replicas**, both still move
+  at once, and a replica restarted while the primary takes writes misses changes and is seeded again.
 - **To a newer major version** (e.g. `3.0.14` to `4.0.3`, or `4.0.3` to `5.0.4`): the on-disk
   structure changes between major versions, so Kubebird moves the data the same way deleting and
   recreating the `Instance` would, without deleting it. This needs a backup destination

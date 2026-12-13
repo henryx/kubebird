@@ -53,7 +53,7 @@ func TestMutateReplicaStatefulSet(t *testing.T) {
 	r := replicationTestReconciler(t, instance)
 
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: testReplicaSTS, Namespace: instance.Namespace}}
-	if err := r.mutateReplicaStatefulSet(sts, instance); err != nil {
+	if err := r.mutateReplicaStatefulSet(sts, instance, nil); err != nil {
 		t.Fatal(err)
 	}
 	if *sts.Spec.Replicas != 2 || sts.Spec.ServiceName != testReplicaSTS {
@@ -108,7 +108,7 @@ func TestMutateReplicaStatefulSet(t *testing.T) {
 	sts.CreationTimestamp = metav1.Now()
 	instance.Spec.Replication.Storage = &kubebirdv1.StorageVolumeSpec{Size: apiresource.MustParse("9Gi")}
 	instance.Spec.Replicas = 3
-	if err := r.mutateReplicaStatefulSet(sts, instance); err != nil {
+	if err := r.mutateReplicaStatefulSet(sts, instance, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().Equal(apiresource.MustParse("3Gi")) {
@@ -124,7 +124,7 @@ func TestReplicaStorageOverride(t *testing.T) {
 	instance.Spec.Replication.Storage = &kubebirdv1.StorageVolumeSpec{Size: apiresource.MustParse("9Gi")}
 	r := replicationTestReconciler(t, instance)
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: testReplicaSTS, Namespace: instance.Namespace}}
-	if err := r.mutateReplicaStatefulSet(sts, instance); err != nil {
+	if err := r.mutateReplicaStatefulSet(sts, instance, nil); err != nil {
 		t.Fatal(err)
 	}
 	claim := sts.Spec.VolumeClaimTemplates[0]

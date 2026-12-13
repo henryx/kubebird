@@ -342,7 +342,7 @@ func TestMutateReplicaStatefulSetAsync(t *testing.T) {
 	syncInstance := replicationTestInstance(1, streamingTestDatabaseA)
 	r := replicationTestReconciler(t, syncInstance)
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Namespace: syncInstance.Namespace}}
-	if err := r.mutateReplicaStatefulSet(sts, syncInstance); err != nil {
+	if err := r.mutateReplicaStatefulSet(sts, syncInstance, nil); err != nil {
 		t.Fatal(err)
 	}
 	if slices.ContainsFunc(sts.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == replicationDataVolumeName }) {
@@ -356,7 +356,7 @@ func TestMutateReplicaStatefulSetAsync(t *testing.T) {
 
 	instance := asyncTestInstance(1)
 	sts = &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Namespace: instance.Namespace}}
-	if err := r.mutateReplicaStatefulSet(sts, instance); err != nil {
+	if err := r.mutateReplicaStatefulSet(sts, instance, nil); err != nil {
 		t.Fatal(err)
 	}
 	spec := sts.Spec.Template.Spec

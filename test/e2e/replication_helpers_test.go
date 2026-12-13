@@ -158,3 +158,40 @@ func (r replicationInstance) replicaHasFile(n int, name string) bool {
 	_, err := utils.Run(cmd)
 	return err == nil
 }
+
+// otherPatchRelease returns another release of version's major version the
+// version change specs move to and back from, or "" when there's none.
+func otherPatchRelease(version string) string {
+	const (
+		v403, v405 = "4.0.3", "4.0.5"
+		v503, v504 = "5.0.3", "5.0.4"
+	)
+	return map[string]string{v403: v405, v405: v403, v504: v503, v503: v504}[version]
+}
+
+// compareVersions compares two dot-separated versions of the same length.
+func compareVersions(a, b string) int {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := range min(len(pa), len(pb)) {
+		x, _ := strconv.Atoi(pa[i])
+		y, _ := strconv.Atoi(pb[i])
+		if x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// podVersion returns the Firebird version pod's firebird container runs,
+// the tag of its image, or "" when the pod doesn't exist.
+func podVersion(g Gomega, pod string) string {
+	cmd := exec.Command("kubectl", "get", "pod", pod, "-n", namespace, "--ignore-not-found",
+		"-o", fmt.Sprintf(`jsonpath={.spec.containers[?(@.name=="%s")].image}`, firebirdContainer))
+	output, err := utils.Run(cmd)
+	g.Expect(err).NotTo(HaveOccurred())
+	_, tag, _ := strings.Cut(output, ":")
+	return tag
+}
