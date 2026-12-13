@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
@@ -84,6 +85,27 @@ var replicationLogPath = path.Join(primaryDataMountPath, replicationLogFileName)
 func replicationLogInitScript() string {
 	return fmt.Sprintf("touch %[1]s\nchown %[2]s %[1]s\nchmod 660 %[1]s\n", shellQuote(replicationLogPath), fileOwner)
 }
+
+// replicationLogTrimSize is the size past which the operator trims a
+// replication.log it has read (trimReplicationLog). A var for tests.
+var replicationLogTrimSize int64 = 16 << 20
+
+// replicationLogTrimScript keeps only what's past byte $2 of the log $1
+// (what the operator hasn't read yet), rewriting the file in place: it's
+// bind-mounted into the firebird container, so replacing it would leave
+// Firebird writing to the old file. With $3 set to "filter", entries of a
+// failing archive command (async mode, see transientAsyncLogError) are
+// dropped from what's kept. Lines Firebird appends during the rewrite are
+// lost.
+const replicationLogTrimScript = `set -e
+tail -c +$(($2 + 1)) "$1" > "$1.trim"
+if [ "$3" = filter ]; then
+	awk 'BEGIN { RS = ""; ORS = "\n\n" } !/journal archive command/' "$1.trim" > "$1.trim2"
+	mv -f "$1.trim2" "$1.trim"
+fi
+cat "$1.trim" > "$1"
+rm -f "$1.trim"
+`
 
 // replicationLogReadScript prints "<offset> <size>" on its first line,
 // then up to $3 bytes of the log $1 from offset $2, or from its start when
@@ -183,51 +205,55 @@ func replicasForLogError(instance *kubebirdv1.Instance, entry replicationLogErro
 //     the copy starts;
 //   - a Pending or Failed one is seeded in full anyway.
 func applyReplicationLogErrors(instance *kubebirdv1.Instance, errs []replicationLogError) bool {
-	status := instance.Status.Replication
 	changed := false
 	for _, entry := range errs {
 		for _, name := range replicasForLogError(instance, entry) {
-			i := slices.IndexFunc(status.Replicas, func(replica kubebirdv1.ReplicaStatus) bool { return replica.Name == name })
-			if i < 0 {
-				continue
-			}
-			replica := &status.Replicas[i]
-			missed := truncate(fmt.Sprintf("Missed the primary's changes to %s: %s", entry.database, entry.message),
-				replicationLogMessageLimit)
-			switch replica.State {
-			case kubebirdv1.ReplicaStateStreaming:
-				replica.State = kubebirdv1.ReplicaStateFailed
-				replica.Message = missed
+			missed := fmt.Sprintf("Missed the primary's changes to %s: %s", entry.database, entry.message)
+			if markMissedChanges(instance, name, missed) {
 				changed = true
-			case kubebirdv1.ReplicaStateSeeding:
-				if status.Seed == nil {
-					continue
-				}
-				if status.Seed.Released {
-					// Its copy is installed and the primary serves again:
-					// it missed changes after the copy, as a streaming one.
-					replica.State = kubebirdv1.ReplicaStateFailed
-					replica.Message = missed
-					changed = true
-					continue
-				}
-				j := slices.IndexFunc(status.Seed.Replicas, func(target kubebirdv1.ReplicaSeedTarget) bool { return target.Name == name })
-				if j < 0 {
-					continue
-				}
-				// Its whole data is replaced, as for a Failed replica.
-				status.Seed.Replicas[j].Databases = replicatedDatabases(instance)
-				replica.Databases = droppedReplicaDatabases(instance, replica.Databases)
-				replica.Message = missed
-				changed = true
-			default:
 			}
 		}
 	}
-	if changed {
-		instance.Status.Replicas = streamingReplicas(status.Replicas)
-	}
 	return changed
+}
+
+// markMissedChanges records that the replica name missed changes, as
+// applyReplicationLogErrors describes, with message as its status message,
+// reporting whether status changed.
+func markMissedChanges(instance *kubebirdv1.Instance, name, message string) bool {
+	status := instance.Status.Replication
+	i := slices.IndexFunc(status.Replicas, func(replica kubebirdv1.ReplicaStatus) bool { return replica.Name == name })
+	if i < 0 {
+		return false
+	}
+	replica := &status.Replicas[i]
+	message = truncate(message, replicationLogMessageLimit)
+	switch replica.State {
+	case kubebirdv1.ReplicaStateStreaming:
+	case kubebirdv1.ReplicaStateSeeding:
+		if status.Seed == nil {
+			return false
+		}
+		if !status.Seed.Released {
+			j := slices.IndexFunc(status.Seed.Replicas, func(target kubebirdv1.ReplicaSeedTarget) bool { return target.Name == name })
+			if j < 0 {
+				return false
+			}
+			// Its whole data is replaced, as for a Failed replica.
+			status.Seed.Replicas[j].Databases = replicatedDatabases(instance)
+			replica.Databases = droppedReplicaDatabases(instance, replica.Databases)
+			replica.Message = message
+			return true
+		}
+		// Its copy is installed and the primary serves again: it missed
+		// changes after the copy, as a streaming one.
+	default:
+		return false
+	}
+	replica.State = kubebirdv1.ReplicaStateFailed
+	replica.Message = message
+	instance.Status.Replicas = streamingReplicas(status.Replicas)
+	return true
 }
 
 // truncate cuts s to at most n bytes, marking the cut.
@@ -262,23 +288,21 @@ func (r *InstanceReconciler) reconcileReplicationLog(ctx context.Context, instan
 	default:
 		return nil
 	}
-	out, err := r.execScript(ctx, instance.Namespace, pod.Name, container, replicationLogReadScript,
-		replicationLogPath, strconv.FormatInt(status.LogOffset, 10), strconv.Itoa(replicationLogReadLimit))
+	text, next, size, more, err := r.readReplicationLog(ctx, pod, container, status.LogOffset)
 	if err != nil {
 		return fmt.Errorf("failed to read the primary's replication.log: %w", err)
 	}
-	offset, size, text, err := parseReplicationLogRead(out)
-	if err != nil {
-		return err
+	if size >= replicationLogTrimSize {
+		if err := r.trimReplicationLog(ctx, pod, container, next, asyncReplication(instance)); err != nil {
+			return fmt.Errorf("failed to trim the primary's replication.log: %w", err)
+		}
+		next = 0
 	}
-	more := offset+int64(len(text)) < size && len(text) == replicationLogReadLimit
-	// Only whole lines: the rest is read again next time.
-	if end := strings.LastIndexByte(text, '\n'); end >= 0 || len(text) < replicationLogReadLimit {
-		text = text[:end+1]
-	}
-	next := offset + int64(len(text))
 
 	errs := parseReplicationLog(text)
+	if asyncReplication(instance) {
+		errs = slices.DeleteFunc(errs, transientAsyncLogError)
+	}
 	changed := applyReplicationLogErrors(instance, errs)
 	if !changed && next == status.LogOffset {
 		return nil
@@ -294,6 +318,50 @@ func (r *InstanceReconciler) reconcileReplicationLog(ctx context.Context, instan
 	if more {
 		return waiting("Reading the primary's replication.log")
 	}
+	return nil
+}
+
+// readReplicationLog reads, in pod's container, the replication.log kept
+// at replicationLogPath from offset, returning its whole lines, the offset
+// to read from next time, the log's size, and whether more is left past
+// replicationLogReadLimit. A line still being written is read again next
+// time, and so is an entry cut by the limit, so its error is never parsed
+// without its database.
+func (r *InstanceReconciler) readReplicationLog(ctx context.Context, pod *corev1.Pod, container string,
+	offset int64) (text string, next, size int64, more bool, err error) {
+	out, err := r.execScript(ctx, pod.Namespace, pod.Name, container, replicationLogReadScript,
+		replicationLogPath, strconv.FormatInt(offset, 10), strconv.Itoa(replicationLogReadLimit))
+	if err != nil {
+		return "", 0, 0, false, err
+	}
+	offset, size, text, err = parseReplicationLogRead(out)
+	if err != nil {
+		return "", 0, 0, false, err
+	}
+	more = offset+int64(len(text)) < size && len(text) == replicationLogReadLimit
+	if end := strings.LastIndex(text, "\n\n"); more && end >= 0 {
+		text = text[:end+2]
+	} else if end := strings.LastIndexByte(text, '\n'); end >= 0 || len(text) < replicationLogReadLimit {
+		text = text[:end+1]
+	}
+	return text, offset + int64(len(text)), size, more, nil
+}
+
+// trimReplicationLog keeps only what's past byte read of the
+// replication.log kept at replicationLogPath, in pod's container, dropping
+// failing archive commands' entries from it when filter is set (see
+// replicationLogTrimScript): the caller reads on from offset 0.
+func (r *InstanceReconciler) trimReplicationLog(ctx context.Context, pod *corev1.Pod, container string,
+	read int64, filter bool) error {
+	mode := ""
+	if filter {
+		mode = "filter"
+	}
+	if _, err := r.execScript(ctx, pod.Namespace, pod.Name, container, replicationLogTrimScript,
+		replicationLogPath, strconv.FormatInt(read, 10), mode); err != nil {
+		return err
+	}
+	logf.FromContext(ctx).Info("Trimmed replication.log", "pod", pod.Name, "read", read)
 	return nil
 }
 

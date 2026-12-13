@@ -141,6 +141,7 @@ func TestAsyncArchiveScript(t *testing.T) {
 		if err := runArchiveScript(t, root, segment); err == nil {
 			t.Error("archive script succeeded although the copy failed")
 		}
+
 	}
 }
 
@@ -371,6 +372,14 @@ func TestMutateReplicaStatefulSetAsync(t *testing.T) {
 	}) {
 		t.Errorf("volumes = %+v, want the replication PVC", spec.Volumes)
 	}
+	if init := spec.InitContainers[0]; !strings.HasSuffix(init.Command[2], replicationLogInitScript()) {
+		t.Errorf("replica security-database-init doesn't create replication.log:\n%s", init.Command[2])
+	}
+	if !hasVolumeMount(spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+		Name: replicaDataVolumeName, MountPath: replicationLogMountPath, SubPath: replicationLogFileName,
+	}) {
+		t.Errorf("replica firebird mounts = %+v, want replication.log from its data PVC", spec.Containers[0].VolumeMounts)
+	}
 	seed := spec.InitContainers[1]
 	if seed.Name != replicaSeedContainerName || seed.Command[2] != replicaSeedScript(true) {
 		t.Errorf("init container %s doesn't run the async seed script", seed.Name)
@@ -448,6 +457,12 @@ func TestReplicaSeedScriptAsync(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(filepath.Join(repl, "b.fdb")); err != nil || len(entries) != 0 {
 		t.Errorf("b.fdb's directory = %v (err %v), want it empty", entries, err)
+	}
+	// Each install is recorded in the replica's log, so the errors about
+	// the copies it replaced are ignored.
+	installed := parseReplicaReplicationLog(asyncReplicaLogMissing + readFile(t, filepath.Join(data, replicationLogFileName)))
+	if len(installed) != 0 {
+		t.Errorf("errors before the install = %+v, want them ignored", installed)
 	}
 
 	// Seeded already: a segment waiting is kept, a directory missing from

@@ -1726,6 +1726,12 @@ spec:
                           items:
                             type: string
                           type: array
+                        logOffset:
+                          description: |-
+                            logOffset is how far the operator has read the replica's own
+                            replication.log, in bytes (async mode only).
+                          format: int64
+                          type: integer
                         message:
                           description: |-
                             message is a human-readable detail of the state, e.g. why the replica

@@ -781,6 +781,10 @@ type ReplicaStatus struct {
 	// failed.
 	// +optional
 	Message string `json:"message,omitempty"`
+	// logOffset is how far the operator has read the replica's own
+	// replication.log, in bytes (async mode only).
+	// +optional
+	LogOffset int64 `json:"logOffset,omitempty"`
 }
 
 // UserStatus records a regular user Kubebird manages in the security
