@@ -67,6 +67,14 @@
 - The manager now watches the Firebird and replica pods, reconciling an `Instance` as soon as one of
   its pods changes (e.g. a replica reaching its seed init container).
 
+### Fixed
+
+- Restoring a `shadow: true` database from its backup no longer fails once with "Shadow 1 already
+  exists" (recorded in `status.error` until the next reconcile): `gbak` restores the shadow itself, so
+  Kubebird only creates it when the backup had none. A database without `shadow: true` is restored
+  without the backup's shadows, which previously came back with it (or failed the restore without a
+  shadow volume).
+
 ## 0.5.0
 
 ### Added

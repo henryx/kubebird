@@ -57,6 +57,10 @@ const (
 	flagUser     = "-user"
 	flagPassword = "-password"
 	flagVerify   = "-verify"
+
+	// flagGbakKill makes gbak -create skip the backup's shadows (see
+	// restoreDatabaseIfBackedUp).
+	flagGbakKill = "-kill"
 )
 
 // reconcileDatabases exec's isql inside the Firebird pod, once it is
@@ -568,20 +572,53 @@ func (r *InstanceReconciler) restoreDatabaseIfBackedUp(ctx context.Context, inst
 	}
 	dbPath := path.Join(primaryDataMountPath, db.Name)
 	if _, err := r.execInPodWithSecrets(ctx, instance.Namespace, podName, "",
-		binGbak, "-create", flagVerify, flagUser, owner, flagPassword, secret(ownerPassword), backupPath, dbPath); err != nil {
+		gbakRestoreArgs(db, owner, ownerPassword, backupPath, dbPath)...); err != nil {
 		return false, fmt.Errorf("gbak restore failed: %w", err)
 	}
 
 	if db.Shadow {
-		shadowPath := path.Join(shadowDataMountPath, db.Name)
-		script := fmt.Sprintf("CREATE SHADOW 1 '%s';\nQUIT;\n", shadowPath)
-		if _, err := r.execInPodWithSecrets(ctx, instance.Namespace, podName, script,
+		if _, err := r.execInPodWithSecrets(ctx, instance.Namespace, podName, restoredShadowScript(db),
 			binIsql, flagUser, sysdbaUsername, flagPassword, secret(password), dbPath); err != nil {
 			return false, fmt.Errorf("failed to recreate shadow file after restore: %w", err)
 		}
 	}
 
 	return true, nil
+}
+
+// gbakRestoreArgs returns the command restoreDatabaseIfBackedUp execs to
+// restore db from backupPath into dbPath, as owner. gbak -create restores
+// the shadows the backup records, creating their files (confirmed against
+// the 3.0.14, 4.0.3 and 5.0.4 images), so a database without shadow: true
+// is restored with -kill: a backup taken while it had one would otherwise
+// get it back, or fail when the shadow volume isn't mounted.
+func gbakRestoreArgs(db kubebirdv1.DatabaseSpec, owner, ownerPassword, backupPath, dbPath string) []any {
+	args := []any{binGbak, "-create", flagVerify}
+	if !db.Shadow {
+		args = append(args, flagGbakKill)
+	}
+	return append(args, flagUser, owner, flagPassword, secret(ownerPassword), backupPath, dbPath)
+}
+
+// restoredShadowScript renders the isql script that gives a restored
+// shadow: true database its shadow. gbak -create has already recreated it
+// when the backup had one (see gbakRestoreArgs), and CREATE SHADOW would
+// then fail with "Shadow 1 already exists", so it only runs when
+// RDB$FILES has no shadow 1, which also makes it safe to run again.
+// Confirmed against the 3.0.14, 4.0.3 and 5.0.4 images.
+func restoredShadowScript(db kubebirdv1.DatabaseSpec) string {
+	shadowPath := path.Join(shadowDataMountPath, db.Name)
+	createShadow := fmt.Sprintf("CREATE SHADOW 1 '%s'", strings.ReplaceAll(shadowPath, "'", "''"))
+	return fmt.Sprintf(`SET TERM ^ ;
+EXECUTE BLOCK AS
+BEGIN
+  IF (NOT EXISTS(SELECT 1 FROM RDB$FILES WHERE RDB$SHADOW_NUMBER = 1)) THEN
+    EXECUTE STATEMENT '%s';
+END^
+SET TERM ; ^
+COMMIT;
+QUIT;
+`, strings.ReplaceAll(createShadow, "'", "''"))
 }
 
 // databaseBackupPodName returns the name of the short-lived helper Pod

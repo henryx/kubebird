@@ -130,28 +130,40 @@ spec:
 				g.Expect(strings.Fields(output)).To(ConsistOf("b.fdb", "c.fdb"))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
+			// status.error and status.message are written by later steps of
+			// the same and following reconciles (a waiting step's progress
+			// message, a transient conflict), so they may still be settling
+			// when status.databases first matches.
 			By("not reporting any reconcile error")
-			cmd = exec.Command("kubectl", "get", "instance", orphanInstanceName, "-n", namespace,
-				"-o", "jsonpath={.status.error}")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).To(BeEmpty())
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "instance", orphanInstanceName, "-n", namespace,
+					"-o", "jsonpath={.status.error}")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(BeEmpty())
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("warning that a.fdb's backup wasn't restored, since a.fdb is no longer in spec.databases")
-			cmd = exec.Command("kubectl", "get", "instance", orphanInstanceName, "-n", namespace,
-				"-o", "jsonpath={.status.warning}")
-			warning, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(warning).To(ContainSubstring("a.fdb"))
+			var warning string
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "instance", orphanInstanceName, "-n", namespace,
+					"-o", "jsonpath={.status.warning}")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(ContainSubstring("a.fdb"))
+				warning = output
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 			Expect(warning).NotTo(ContainSubstring("b.fdb"), "b.fdb was restored, so it shouldn't be reported as orphaned")
 			Expect(warning).NotTo(ContainSubstring("c.fdb"), "c.fdb was never backed up, so it shouldn't be reported as orphaned")
 
 			By("surfacing that same warning through status.message")
-			cmd = exec.Command("kubectl", "get", "instance", orphanInstanceName, "-n", namespace,
-				"-o", "jsonpath={.status.message}")
-			message, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(message).To(Equal(warning))
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "instance", orphanInstanceName, "-n", namespace,
+					"-o", "jsonpath={.status.message}")
+				message, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(message).To(Equal(warning))
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 			podName := orphanInstanceName + "-0"
 

@@ -81,3 +81,40 @@ func gbakCalls(t *testing.T, r *s3ScriptRun) []string {
 	}
 	return strings.Split(strings.TrimSpace(string(data)), "\n")
 }
+
+// TestGbakRestoreArgs checks a restore skips the backup's shadows (-kill)
+// unless the database asks for one, since gbak -create restores them.
+func TestGbakRestoreArgs(t *testing.T) {
+	for _, shadow := range []bool{false, true} {
+		db := kubebirdv1.DatabaseSpec{Name: streamingTestDatabaseA, Shadow: shadow}
+		args := gbakRestoreArgs(db, "OWNER", "pw", "/b/a.fbk", "/d/a.fdb")
+		hasKill := false
+		for _, a := range args {
+			if a == flagGbakKill {
+				hasKill = true
+			}
+		}
+		if hasKill == shadow {
+			t.Errorf("shadow %v: -kill present = %v, want %v (args %v)", shadow, hasKill, !shadow, args)
+		}
+		if last := args[len(args)-1]; last != "/d/a.fdb" {
+			t.Errorf("shadow %v: last argument = %v, want the database path", shadow, last)
+		}
+	}
+}
+
+// TestRestoredShadowScript checks the shadow is only created when the
+// restore didn't bring one back, and quotes are doubled at both levels
+// (the CREATE SHADOW literal, then the EXECUTE STATEMENT string).
+func TestRestoredShadowScript(t *testing.T) {
+	script := restoredShadowScript(kubebirdv1.DatabaseSpec{Name: "o'k.fdb", Shadow: true})
+	for _, want := range []string{
+		"IF (NOT EXISTS(SELECT 1 FROM RDB$FILES WHERE RDB$SHADOW_NUMBER = 1)) THEN",
+		"EXECUTE STATEMENT 'CREATE SHADOW 1 ''" + shadowDataMountPath + "/o''''k.fdb''';",
+		"COMMIT;\nQUIT;\n",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script lacks %q:\n%s", want, script)
+		}
+	}
+}
