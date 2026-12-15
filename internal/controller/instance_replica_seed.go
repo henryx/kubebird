@@ -268,6 +268,32 @@ mkdir -p "$1"
 rm -f "$1/` + replicaSeedManifestName + `" "$1/` + replicaSeedManifestName + `.tmp" "$1/` + replicaSeedIDName + `" "$1"/*.partial
 `
 
+	// replicaSeedCleanScript removes, from a replica's data directory ($1),
+	// every regular file that isn't hidden (Kubebird's markers, logs and
+	// seed directory are) and isn't one of the rest of the arguments: in a
+	// full seed, the databases copied to it. What's left is a database the
+	// replica held that the primary no longer has, e.g. one dropped while
+	// the replica was Failed and never ready (dropReplicaDatabases only
+	// drops through a ready replica's server).
+	replicaSeedCleanScript = `set -e
+DATA=$1
+shift
+find "$DATA" -mindepth 1 -maxdepth 1 -type f ! -name '.*' | while IFS= read -r f; do
+	name=${f##*/}
+	keep=
+	for k in "$@"; do
+		if [ "$k" = "$name" ]; then
+			keep=1
+			break
+		fi
+	done
+	if [ -z "$keep" ]; then
+		rm -f "$f"
+		echo "Removed $name, which the primary no longer replicates"
+	fi
+done
+`
+
 	// replicaSeedChecksumScript prints the sha256 of $1, or nothing when
 	// it doesn't exist.
 	replicaSeedChecksumScript = `if [ -f "$1" ]; then ` + binSha256sum + ` < "$1"; fi
@@ -876,7 +902,8 @@ func (r *InstanceReconciler) startSeedRunIfNeeded(ctx context.Context, instance 
 	r.seeds.runs[key] = run
 	r.seeds.mu.Unlock()
 
-	plan := seedCopy{namespace: instance.Namespace, primaryPod: firebirdPodName(instance), seedID: seedID, targets: targets}
+	plan := seedCopy{namespace: instance.Namespace, primaryPod: firebirdPodName(instance), seedID: seedID, targets: targets,
+		replicated: replicatedDatabases(instance)}
 	logger.Info("Copying databases to replicas", "seedID", seedID, "replicas", run.targets)
 	go func() {
 		defer close(run.done)
@@ -949,6 +976,18 @@ type seedCopy struct {
 	primaryPod string
 	seedID     string
 	targets    []kubebirdv1.ReplicaSeedTarget
+	// replicated lists every database the primary replicates: a target
+	// copied all of them gets a full seed, which also removes any other
+	// database file from it (see replicaSeedCleanScript).
+	replicated []string
+}
+
+// fullSeed reports whether target is copied every replicated database
+// (the security database included, which only a full seed copies).
+func (plan seedCopy) fullSeed(target kubebirdv1.ReplicaSeedTarget) bool {
+	return len(plan.replicated) > 0 && !slices.ContainsFunc(plan.replicated, func(name string) bool {
+		return !slices.Contains(target.Databases, name)
+	})
 }
 
 // copySeed copies every target's databases from the primary, one target
@@ -956,7 +995,8 @@ type seedCopy struct {
 // "<file>.partial", renamed only once its sha256 matches the primary's (a
 // verified copy left by an earlier attempt is kept when it still matches),
 // then the seed ID and the manifest are written, which the target's init
-// container installs. Throughput is bound by the API server's exec streams
+// container installs. A full seed first removes the database files the
+// primary no longer replicates from the target. Throughput is bound by the API server's exec streams
 // (about 75 MB/s on a single-node Kind cluster).
 func (r *InstanceReconciler) copySeed(ctx context.Context, plan seedCopy, progress map[string]*seedProgress) error {
 	sums := map[string]string{}
@@ -980,6 +1020,16 @@ func (r *InstanceReconciler) copySeedTo(ctx context.Context, plan seedCopy, targ
 	}
 	if _, err := replica(replicaSeedPrepareScript, replicaSeedDir); err != nil {
 		return fmt.Errorf("failed to prepare the seed directory: %w", err)
+	}
+	if plan.fullSeed(target) {
+		// Held, so its server isn't running.
+		out, err := replica(replicaSeedCleanScript, append([]string{primaryDataMountPath}, target.Databases...)...)
+		if err != nil {
+			return fmt.Errorf("failed to remove the databases the primary no longer replicates: %w", err)
+		}
+		if out = strings.TrimSpace(out); out != "" {
+			logf.FromContext(ctx).Info("Removed stale database files from replica", "pod", target.Name, "output", out)
+		}
 	}
 	for i, name := range target.Databases {
 		source := path.Join(primaryDataMountPath, name)

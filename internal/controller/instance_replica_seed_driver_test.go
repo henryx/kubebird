@@ -881,3 +881,54 @@ func TestFormatBytes(t *testing.T) {
 		}
 	}
 }
+
+// TestCopySeedRemovesStaleDatabases checks a full seed removes the database
+// files the primary no longer replicates from the replica, keeping hidden
+// files and directories, and a partial one (a database added to a
+// streaming replica) removes nothing.
+func TestCopySeedRemovesStaleDatabases(t *testing.T) {
+	ctx := context.Background()
+	const stale, added = "dropped.fdb", "c.fdb"
+	instance := seedTestInstance([]string{seedTestDatabase, added},
+		kubebirdv1.ReplicaStatus{Name: testReplica0, State: kubebirdv1.ReplicaStateSeeding})
+	env := newSeedTestEnv(t, instance, []string{testReplica0})
+	for _, name := range []string{testSecurityDatabase4, seedTestDatabase, added} {
+		writeFile(t, filepath.Join(env.primary, name), "primary "+name)
+	}
+	replica := env.roots[testReplica0]
+	writeFile(t, filepath.Join(replica, testSecurityDatabase4), "old security")
+	writeFile(t, filepath.Join(replica, stale), "stale")
+	writeFile(t, filepath.Join(replica, "name with spaces.fdb"), "stale too")
+	writeFile(t, filepath.Join(replica, replicaSeededMarkerName), "seed")
+	if err := os.MkdirAll(filepath.Join(replica, "lost+found"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	replicated := []string{testSecurityDatabase4, seedTestDatabase, added}
+
+	// Partial: c.fdb added to a streaming replica.
+	plan := seedCopy{namespace: resourceNamespace, primaryPod: seedTestPrimaryPod, seedID: seedTestID, replicated: replicated,
+		targets: []kubebirdv1.ReplicaSeedTarget{{Name: testReplica0, Databases: []string{added}}}}
+	if err := env.r.copySeed(ctx, plan, map[string]*seedProgress{}); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(filepath.Join(replica, stale)) {
+		t.Fatal("a partial seed removed a database file")
+	}
+
+	// Full: every replicated database.
+	plan.targets[0].Databases = replicated
+	if err := env.r.copySeed(ctx, plan, map[string]*seedProgress{}); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{
+		stale: false, "name with spaces.fdb": false,
+		testSecurityDatabase4: true, replicaSeededMarkerName: true, "lost+found": true,
+	} {
+		if got := exists(filepath.Join(replica, name)); got != want {
+			t.Errorf("%s exists = %v after a full seed, want %v", name, got, want)
+		}
+	}
+	if got := readFile(t, filepath.Join(replica, replicaSeedDirName, replicaSeedManifestName)); got != strings.Join(replicated, "\n")+"\n" {
+		t.Errorf("manifest = %q", got)
+	}
+}

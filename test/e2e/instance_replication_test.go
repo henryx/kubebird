@@ -281,6 +281,12 @@ spec:
 			repl.waitForPrimaryServing()
 			revision := repl.primaryRevision()
 
+			By("planting a database file the primary doesn't have on the replica, which its full reseed removes")
+			cmd = exec.Command("kubectl", "exec", repl.replicaPodName(1), "-n", namespace, "-c", firebirdContainer,
+				"--", "touch", replicationDataPath+"stale.fdb")
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+
 			By("deleting a replica's pod while the primary takes writes, every commit succeeding until it's Failed")
 			cmd = exec.Command("kubectl", "delete", "pod", repl.replicaPodName(1), "-n", namespace, "--wait=false")
 			_, err = utils.Run(cmd)
@@ -326,6 +332,8 @@ spec:
 			// The seed's hold only: the Failed replica stayed in the
 			// primary's replication.conf until its seed.
 			Expect(repl.primaryRevision()).To(Equal(revision+1), "the primary restarted more than once")
+			Expect(repl.replicaHasFile(1, "stale.fdb")).To(BeFalse(), "the full reseed left a stale database file")
+			Expect(repl.replicaHasFile(1, replicationDatabase)).To(BeTrue())
 			repl.waitForPrimaryServing()
 			count := repl.sql(Default, "localhost", replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")
 			Eventually(func(g Gomega) {
