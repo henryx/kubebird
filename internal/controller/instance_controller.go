@@ -74,7 +74,8 @@ const phaseDeleting = "Deleting"
 
 // phaseUpgrading is the value Reconcile reports in status.phase while
 // spec.version is being upgraded to a new Firebird major version (see
-// reconcileMajorUpgrade).
+// reconcileMajorUpgrade), or rolled onto another release with sync replicas
+// (see reconcileVersionRollout).
 const phaseUpgrading = "Upgrading"
 
 // phaseSeeding is status.phase while replicas are seeded from the primary
@@ -518,12 +519,13 @@ func (r *InstanceReconciler) setError(ctx context.Context, instance *kubebirdv1.
 }
 
 // reconcileReplicasWithPhase runs reconcileReplicas, reporting the Seeding
-// phase while a seed runs: reconcileReplicas waits throughout one, so
-// reconcileInstance never reaches its own phase update meanwhile.
+// phase while a seed runs, and Upgrading while a rollout with sync replicas
+// does: reconcileReplicas waits throughout either, so reconcileInstance
+// never reaches its own phase update meanwhile.
 func (r *InstanceReconciler) reconcileReplicasWithPhase(ctx context.Context, instance *kubebirdv1.Instance, sts *appsv1.StatefulSet) error {
 	err := r.reconcileReplicas(ctx, instance, sts)
-	if replicaSeedInProgress(instance) {
-		if perr := r.setPhase(ctx, instance, phaseSeeding); perr != nil {
+	if phase := readyPhase(instance); phase != phaseReady {
+		if perr := r.setPhase(ctx, instance, phase); perr != nil {
 			return perr
 		}
 	}
@@ -531,10 +533,14 @@ func (r *InstanceReconciler) reconcileReplicasWithPhase(ctx context.Context, ins
 }
 
 // readyPhase is the phase of an Instance whose pod is ready with every
-// database created: Seeding while a seed runs, else Ready.
+// database created: Seeding while a seed runs, Upgrading while a rollout
+// with sync replicas does, else Ready.
 func readyPhase(instance *kubebirdv1.Instance) string {
-	if replicaSeedInProgress(instance) {
+	switch {
+	case replicaSeedInProgress(instance):
 		return phaseSeeding
+	case replicaRollout(instance) != nil:
+		return phaseUpgrading
 	}
 	return phaseReady
 }

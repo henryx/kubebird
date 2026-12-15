@@ -78,8 +78,13 @@
 - With async replicas, a version change within a major version moves the two sides in turn, so a
   replica is never older than the primary: on an upgrade the replicas restart on the new image one
   at a time, the primary keeping its writes, then the primary follows; on a downgrade the primary
-  goes first. Neither side moves while replicas are being seeded. Sync replicas still move with the
-  primary.
+  goes first. Neither side moves while replicas are being seeded.
+- With sync replicas, a version change within a major version (either direction) no longer leaves the
+  replicas to be seeded again: the primary restarts on the new image held before its server starts
+  (`status.replication.rollout`, phase `Upgrading`), the replicas restart on it one at a time while
+  `<name>-ro` keeps serving reads, and the primary's server only starts once every streaming replica
+  is ready again. The primary serves nothing until then, and no replica misses a change. Without a
+  streaming replica, both sides still move at once.
 
 ### Fixed
 

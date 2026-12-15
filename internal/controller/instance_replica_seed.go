@@ -205,13 +205,15 @@ rm -rf "$SEED"
 // primary PVC (the major upgrade's Restoring stage): it holds no done
 // marker, so the primary's replica-seed init container would wait for one
 // forever, and the replicas need seeding anew anyway. The fresh PVC's
-// replication.log starts empty too.
+// replication.log starts empty too. A rollout with sync replicas, which
+// holds the primary the same way, is dropped with it.
 func forgetReplicaSeed(instance *kubebirdv1.Instance) {
 	if instance.Status.Replication == nil {
 		return
 	}
 	instance.Status.Replication.SeedID = ""
 	instance.Status.Replication.Seed = nil
+	instance.Status.Replication.Rollout = nil
 	instance.Status.Replication.LogOffset = 0
 }
 
@@ -447,7 +449,7 @@ func replicaSeedDatabases(instance *kubebirdv1.Instance, replica kubebirdv1.Repl
 // would keep it down.
 func (r *InstanceReconciler) startReplicaSeed(ctx context.Context, instance *kubebirdv1.Instance, primary *appsv1.StatefulSet) error {
 	status := instance.Status.Replication
-	if status == nil || instance.Status.Upgrade != nil || !podTemplateRolledOut(primary) {
+	if status == nil || status.Rollout != nil || instance.Status.Upgrade != nil || !podTemplateRolledOut(primary) {
 		return nil
 	}
 	for _, db := range instance.Spec.Databases {

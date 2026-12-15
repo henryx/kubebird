@@ -53,7 +53,9 @@ const (
 // seeded to both and, once removed from spec.databases, dropped from both,
 // a replica whose pod was deleted while the primary took writes marked
 // Failed (the primary's commits carrying on) and seeded again with every
-// row, both replicas serving reads during a major upgrade to 5.0.4 (from
+// row, a move to another release of the same major version and back with
+// the primary held while the replicas restart (no seed, reads served
+// through "<name>-ro" meanwhile), both replicas serving reads during a major upgrade to 5.0.4 (from
 // 4.x only) and seeded again on it, and everything removed again once scaled to 0 through the scale
 // subresource.
 //
@@ -328,6 +330,91 @@ spec:
 						To(Equal(count), "replica %d", n)
 				}
 			}, time.Minute, 2*time.Second).Should(Succeed())
+		})
+
+		It("should roll a version change within the major version with the primary held, and back", func() {
+			other := otherPatchRelease(replicationFirebirdVersion)
+			if other == "" {
+				Skip("no other release of Firebird " + replicationFirebirdVersion + " to move to")
+			}
+			repl.waitForPrimaryServing()
+			rows := 1000
+			for _, version := range []string{other, replicationFirebirdVersion} {
+				By("moving to " + version)
+				seedID := repl.jsonPath(Default, "{.status.replication.seedID}")
+				password, err := getSecretField(repl.sysdbaSecret(), "password")
+				Expect(err).NotTo(HaveOccurred())
+				cmd := exec.Command("kubectl", "patch", "instance", replicationInstanceName, "-n", namespace,
+					"--type=merge", "-p", fmt.Sprintf(`{"spec":{"version":%q}}`, version))
+				_, err = utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred())
+
+				By("reporting Upgrading, with reads served through " + repl.roService() + " while the replicas restart")
+				readDuringRestart, sawUpgrading := false, false
+				Eventually(func(g Gomega) {
+					if repl.jsonPath(g, "{.status.phase}") == "Upgrading" {
+						sawUpgrading = true
+					}
+					if repl.jsonPath(g, "{.status.replication.rollout.stage}") == "Restarting" && !readDuringRestart {
+						// isql runs in a replica's pod: the primary's is held
+						// in its init container, with no firebird container
+						// to exec into.
+						for n := range 2 {
+							cmd := exec.Command("kubectl", "exec", "-i", repl.replicaPodName(n), "-n", namespace,
+								"-c", firebirdContainer, "--", "isql", "-q", "-user", "SYSDBA", "-password", password,
+								repl.roHost()+":"+replicationDataPath+replicationDatabase)
+							cmd.Stdin = strings.NewReader("SET BAIL ON;\nSELECT COUNT(*) FROM MARKER;\nQUIT;\n")
+							if _, err := utils.Run(cmd); err == nil {
+								readDuringRestart = true
+								break
+							}
+						}
+					}
+					for n := range 2 {
+						// Checked on every poll, so StopTrying fails at once.
+						if state := repl.jsonPath(g, fmt.Sprintf("{.status.replication.replicas[%d].state}", n)); state != "Streaming" {
+							StopTrying(fmt.Sprintf("replica %d is %s during the rollout", n, state)).Now()
+						}
+						g.Expect(podVersion(g, repl.replicaPodName(n))).To(Equal(version), "replica %d", n)
+					}
+					g.Expect(podVersion(g, repl.podName())).To(Equal(version))
+					g.Expect(repl.jsonPath(g, "{.status.replication.rollout}")).To(BeEmpty())
+					g.Expect(repl.jsonPath(g, "{.status.phase}")).To(Equal("Ready"))
+					g.Expect(repl.jsonPath(g, "{.status.firebirdVersion}")).To(Equal(version))
+				}, 10*time.Minute, time.Second).Should(Succeed())
+				Expect(sawUpgrading).To(BeTrue(), "the Upgrading phase was never reported")
+				Expect(readDuringRestart).To(BeTrue(), "no read served through %s while the replicas restarted", repl.roService())
+				Expect(repl.jsonPath(Default, "{.status.replication.seedID}")).NotTo(Equal(seedID), "the primary was never held")
+
+				By("having started the primary's server only once both replicas were recreated")
+				started := repl.podField(Default,
+					fmt.Sprintf(`{.status.containerStatuses[?(@.name=="%s")].state.running.startedAt}`, firebirdContainer))
+				primaryStart, err := time.Parse(time.RFC3339, started)
+				Expect(err).NotTo(HaveOccurred())
+				for n := range 2 {
+					cmd := exec.Command("kubectl", "get", "pod", repl.replicaPodName(n), "-n", namespace,
+						"-o", "jsonpath={.metadata.creationTimestamp}")
+					output, err := utils.Run(cmd)
+					Expect(err).NotTo(HaveOccurred())
+					created, err := time.Parse(time.RFC3339, output)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(created).To(BeTemporally("<=", primaryStart), "replica %d recreated after the primary's server started", n)
+				}
+
+				By("streaming new rows to both replicas, with no seed")
+				repl.waitForPrimaryServing()
+				rows++
+				repl.sql(Default, "localhost", replicationDatabase, fmt.Sprintf("INSERT INTO MARKER VALUES (%d);\nCOMMIT;", rows))
+				count := repl.sql(Default, "localhost", replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")
+				Eventually(func(g Gomega) {
+					for n := range 2 {
+						g.Expect(repl.sql(g, repl.replicaHost(n), replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")).
+							To(Equal(count), "replica %d", n)
+					}
+				}, time.Minute, 2*time.Second).Should(Succeed())
+				repl.expectStreaming(Default, 2, securityDatabase, replicationDatabase)
+				expectNoReconcileError(replicationInstanceName)
+			}
 		})
 
 		It("should reseed every replica on the new version after a major upgrade", func() {

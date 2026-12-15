@@ -274,8 +274,9 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 // than 0 (deleted once it's not, the StatefulSet taking its PVCs along),
 // and one status.replication.replicas entry per replica pod, Pending until
 // seeded, then drops the databases dropped on the primary from them
-// (dropReplicaDatabases) and seeds them (reconcileReplicaSeed). primary is
-// the primary's StatefulSet.
+// (dropReplicaDatabases), rolls them onto another release with the primary
+// (reconcileVersionRollout) and seeds them (reconcileReplicaSeed). primary
+// is the primary's StatefulSet.
 func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *kubebirdv1.Instance, primary *appsv1.StatefulSet) error {
 	if !replicationEnabled(instance) {
 		r.stopSeedRun(client.ObjectKeyFromObject(instance), "")
@@ -322,6 +323,9 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 		return err
 	}
 	if err := r.dropReplicaDatabases(ctx, instance); err != nil {
+		return err
+	}
+	if err := r.reconcileVersionRollout(ctx, instance, primary, sts); err != nil {
 		return err
 	}
 	return r.reconcileReplicaSeed(ctx, instance, primary)

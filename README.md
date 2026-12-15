@@ -460,8 +460,15 @@ does depends on how the version changes, compared with the version the `Stateful
   while the primary ships changes to it: on an upgrade, the replicas restart on the new image one at
   a time while the primary keeps taking writes, then the primary follows; on a downgrade, the primary
   goes first. A replica restarting meanwhile catches up on what the primary journaled, with no new
-  seed. Neither side moves while replicas are being seeded. With **sync replicas**, both still move
-  at once, and a replica restarted while the primary takes writes misses changes and is seeded again.
+  seed. Neither side moves while replicas are being seeded.
+
+  With **sync replicas**, a replica restarted while the primary takes writes would miss changes, so
+  the primary is held instead: it restarts on the new image but waits, its server stopped, while the
+  replicas restart on it one at a time (`<name>-ro` keeps serving reads, from one replica at a time),
+  and its server starts once every streaming replica is ready again. The primary serves
+  nothing for the whole rollout, rather than for one restart, but no replica needs seeding again.
+  `status.replication.rollout` shows its progress (`Holding`, `Restarting`, `Releasing`), and
+  `status.phase` is `Upgrading` meanwhile. Neither side moves while replicas are being seeded.
 - **To a newer major version** (e.g. `3.0.14` to `4.0.3`, or `4.0.3` to `5.0.4`): the on-disk
   structure changes between major versions, so Kubebird moves the data the same way deleting and
   recreating the `Instance` would, without deleting it. This needs a backup destination

@@ -1757,6 +1757,28 @@ spec:
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                  rollout:
+                    description: |-
+                      rollout is the move to another release of the same major version in
+                      progress with sync replicas, if any: the primary waits on the new
+                      release, its server stopped, while the replicas restart on it one at
+                      a time, so no change is written while their versions differ.
+                    properties:
+                      stage:
+                        description: stage is the step the rollout is at.
+                        enum:
+                        - Holding
+                        - Restarting
+                        - Releasing
+                        type: string
+                      version:
+                        description: version is the Firebird version the primary and
+                          the replicas move to.
+                        type: string
+                    required:
+                    - stage
+                    - version
+                    type: object
                   seed:
                     description: |-
                       seed is the seed in progress, if any: the databases being copied to
@@ -1801,7 +1823,8 @@ spec:
                       starting a seed restarts the primary into a copy window, while
                       finishing one doesn't restart it again. Random rather than a counter,
                       so it never matches a marker left on the primary's volume by an
-                      earlier seed.
+                      earlier seed. A rollout with sync replicas (rollout) holds the
+                      primary the same way, under a new seedID.
                     type: string
                 type: object
               upgrade:

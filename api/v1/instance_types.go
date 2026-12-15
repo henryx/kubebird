@@ -705,7 +705,8 @@ type ReplicationStatus struct {
 	// starting a seed restarts the primary into a copy window, while
 	// finishing one doesn't restart it again. Random rather than a counter,
 	// so it never matches a marker left on the primary's volume by an
-	// earlier seed.
+	// earlier seed. A rollout with sync replicas (rollout) holds the
+	// primary the same way, under a new seedID.
 	// +optional
 	SeedID string `json:"seedID,omitempty"`
 
@@ -721,6 +722,37 @@ type ReplicationStatus struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	LogOffset int64 `json:"logOffset,omitempty"`
+
+	// rollout is the move to another release of the same major version in
+	// progress with sync replicas, if any: the primary waits on the new
+	// release, its server stopped, while the replicas restart on it one at
+	// a time, so no change is written while their versions differ.
+	// +optional
+	Rollout *ReplicaRollout `json:"rollout,omitempty"`
+}
+
+// ReplicaRolloutStage is the step a rollout with sync replicas is at.
+// +kubebuilder:validation:Enum=Holding;Restarting;Releasing
+type ReplicaRolloutStage string
+
+const (
+	// ReplicaRolloutStageHolding restarts the primary on the new release,
+	// held before its server starts.
+	ReplicaRolloutStageHolding ReplicaRolloutStage = "Holding"
+	// ReplicaRolloutStageRestarting restarts the replicas on the new
+	// release, one at a time, while the primary is held.
+	ReplicaRolloutStageRestarting ReplicaRolloutStage = "Restarting"
+	// ReplicaRolloutStageReleasing lets the primary's server start, and
+	// waits for it to be ready.
+	ReplicaRolloutStageReleasing ReplicaRolloutStage = "Releasing"
+)
+
+// ReplicaRollout is a rollout with sync replicas in progress.
+type ReplicaRollout struct {
+	// version is the Firebird version the primary and the replicas move to.
+	Version string `json:"version"`
+	// stage is the step the rollout is at.
+	Stage ReplicaRolloutStage `json:"stage"`
 }
 
 // ReplicaSeed is a seed of replicas in progress.
