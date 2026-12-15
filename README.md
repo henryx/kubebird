@@ -411,8 +411,11 @@ the primary's PVC (`.kubebird-replication.log`, mounted at `/opt/firebird/replic
 reads every 30 seconds while there are replicas (the manager's `--replication-log-poll-interval`
 flag, at least `1s`; with the Helm chart, add it to `manager.args`, e.g.
 `--replication-log-poll-interval=2m`). A replica it names is set `Failed` (with the error
-in its message), taken out of `<name>-ro` and of the primary's `replication.conf` (restarting the
-primary), and seeded again with every database once its pod is back. A seed's target named there
+in its message, and when in `failedAt`), taken out of `<name>-ro`, and seeded again with every
+database once its pod is back, which restarts the primary once, into the seed. The primary keeps
+sending it changes meanwhile (they're of no use, but it's how the seed avoids a second restart);
+if the replica's server isn't back within 3 minutes, Kubebird takes it out of the primary's
+`replication.conf` (restarting the primary), so that the primary stops trying to reach it. A seed's target named there
 before the primary stopped for its copy gets every database copied too; one named after the copy,
 while the primary is starting again, is set `Failed` like a streaming one.
 

@@ -27,6 +27,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
@@ -196,8 +198,10 @@ func replicasForLogError(instance *kubebirdv1.Instance, entry replicationLogErro
 
 // applyReplicationLogErrors records what the errors mean for the replicas
 // they're about, reporting whether status changed:
-//   - a Streaming replica missed changes: it's Failed, which drops it from
-//     replication.conf, and the next seed copies every database to it;
+//   - a Streaming replica missed changes: it's Failed, and the next seed
+//     copies every database to it. It stays in replication.conf meanwhile
+//     (its failedAt), so the seed restarts the primary only once, unless
+//     its pod doesn't come back in time (see detachUnreachableReplicas);
 //   - a Seeding one missed changes to the databases it already held, before
 //     the primary stopped for the seed (the server isn't running during
 //     the copy, so it logs nothing then): its seed copies every database.
@@ -246,12 +250,23 @@ func markMissedChanges(instance *kubebirdv1.Instance, name, message string) bool
 			return true
 		}
 		// Its copy is installed and the primary serves again: it missed
-		// changes after the copy, as a streaming one.
+		// changes after the copy, as a streaming one. It holds the seed's
+		// databases too, so replication.conf keeps listing them.
+		if j := slices.IndexFunc(status.Seed.Replicas, func(target kubebirdv1.ReplicaSeedTarget) bool {
+			return target.Name == name
+		}); j >= 0 {
+			for _, db := range status.Seed.Replicas[j].Databases {
+				if !slices.Contains(replica.Databases, db) {
+					replica.Databases = append(replica.Databases, db)
+				}
+			}
+		}
 	default:
 		return false
 	}
 	replica.State = kubebirdv1.ReplicaStateFailed
 	replica.Message = message
+	replica.FailedAt = ptr.To(metav1.Now())
 	instance.Status.Replicas = streamingReplicas(status.Replicas)
 	return true
 }
@@ -403,6 +418,62 @@ func (r *InstanceReconciler) fenceFailedReplicas(ctx context.Context, instance *
 		logf.FromContext(ctx).Info("Took a failed replica out of the read-only Service", "pod", pod.Name)
 	}
 	return nil
+}
+
+// replicaRejoinTimeout is how long the primary's replication.conf keeps
+// listing a replica that missed its changes (ReplicaStatus.FailedAt) while
+// the replica's server isn't back: each fresh attachment of a database on
+// the primary meanwhile tries to reach it, up to ~5s when its name doesn't
+// resolve (confirmed against 4.0.3 and 5.0.4), and logs an error.
+const replicaRejoinTimeout = 3 * time.Minute
+
+// replicaServerRunning reports whether pod's firebird container is
+// running, or the pod is held in its replica-seed init container, about to
+// be seeded.
+func replicaServerRunning(pod *corev1.Pod) bool {
+	switch seedPodStateOf(pod) {
+	case seedPodHeld:
+		return true
+	case seedPodServing:
+		for _, s := range pod.Status.ContainerStatuses {
+			if s.Name == containerName {
+				return s.State.Running != nil
+			}
+		}
+	}
+	return false
+}
+
+// detachUnreachableReplicas leaves out of the primary's replication.conf
+// (restarting the primary) every replica that missed the primary's changes
+// more than replicaRejoinTimeout ago and whose server still isn't back,
+// clearing its failedAt. Until then, a Failed replica stays listed, so the
+// seed that follows (once its pod is back) changes only the primary's hold,
+// restarting it once rather than twice.
+func (r *InstanceReconciler) detachUnreachableReplicas(ctx context.Context, instance *kubebirdv1.Instance) error {
+	changed := false
+	for i := range instance.Status.Replication.Replicas {
+		replica := &instance.Status.Replication.Replicas[i]
+		if replica.State != kubebirdv1.ReplicaStateFailed || replica.FailedAt == nil ||
+			time.Since(replica.FailedAt.Time) < replicaRejoinTimeout {
+			continue
+		}
+		pod, err := r.getPod(ctx, instance, replica.Name)
+		if err != nil {
+			return err
+		}
+		if replicaServerRunning(pod) {
+			continue
+		}
+		replica.FailedAt = nil
+		changed = true
+		logf.FromContext(ctx).Info("Left an unreachable replica out of the primary's replication.conf",
+			"pod", replica.Name, "timeout", replicaRejoinTimeout)
+	}
+	if !changed {
+		return nil
+	}
+	return r.Status().Update(ctx, instance)
 }
 
 // replicationLogPoll is how soon Reconcile runs again after a successful

@@ -325,6 +325,9 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 	if err := r.fenceFailedReplicas(ctx, instance); err != nil {
 		return err
 	}
+	if err := r.detachUnreachableReplicas(ctx, instance); err != nil {
+		return err
+	}
 	if err := r.dropReplicaDatabases(ctx, instance); err != nil {
 		return err
 	}

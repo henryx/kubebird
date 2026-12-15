@@ -55,9 +55,10 @@
   its PVC (`.kubebird-replication.log`, mounted at `/opt/firebird/replication.log`) and read every 30
   seconds while there are replicas (the manager's new `--replication-log-poll-interval` flag, at
   least `1s`), recording how far in `status.replication.logOffset`. A replica
-  it reports unreachable is set `Failed`, taken out of `<name>-ro` and of the primary's
-  `replication.conf` (restarting the primary), and seeded again with every database once its pod is
-  back. Adding the log's mount restarts the primary of an Instance that already has replicas.
+  it reports unreachable is set `Failed` (recording when in `status.replication.replicas[].failedAt`),
+  taken out of `<name>-ro`, and seeded again with every database once its pod is back. The primary's
+  `replication.conf` keeps listing it until then, so the seed restarts the primary only once; only
+  a replica whose server isn't back within 3 minutes is taken out of it (restarting the primary). Adding the log's mount restarts the primary of an Instance that already has replicas.
 - Major upgrades with replicas: the replicas keep the old version and serve reads while the primary
   is backed up, then, once the new version restores onto fresh storage, are set `Failed` (their
   copies can't follow the restored databases), restart on the new version and are seeded again in

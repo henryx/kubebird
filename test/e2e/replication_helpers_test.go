@@ -185,6 +185,24 @@ func compareVersions(a, b string) int {
 	return 0
 }
 
+// primaryRevision returns the newest revision number of the primary's
+// StatefulSet: every change to its pod template adds one, and so restarts
+// the primary.
+func (r replicationInstance) primaryRevision() int {
+	cmd := exec.Command("kubectl", "get", "controllerrevisions", "-n", namespace,
+		"-l", "kubebird.github.io/instance="+string(r)+",app.kubernetes.io/component=firebird",
+		"-o", "jsonpath={.items[*].revision}")
+	output, err := utils.Run(cmd)
+	Expect(err).NotTo(HaveOccurred())
+	newest := 0
+	for field := range strings.FieldsSeq(output) {
+		n, err := strconv.Atoi(field)
+		Expect(err).NotTo(HaveOccurred())
+		newest = max(newest, n)
+	}
+	return newest
+}
+
 // podVersionLabel returns pod's kubebird.github.io/firebird-version label,
 // the version its server reported, empty when unlabelled or missing.
 func podVersionLabel(g Gomega, pod string) string {

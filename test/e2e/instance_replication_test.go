@@ -279,6 +279,7 @@ spec:
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			repl.waitForPrimaryServing()
+			revision := repl.primaryRevision()
 
 			By("deleting a replica's pod while the primary takes writes, every commit succeeding until it's Failed")
 			cmd = exec.Command("kubectl", "delete", "pod", repl.replicaPodName(1), "-n", namespace, "--wait=false")
@@ -322,6 +323,9 @@ spec:
 			Eventually(func(g Gomega) {
 				repl.expectStreaming(g, 2, securityDatabase, replicationDatabase)
 			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+			// The seed's hold only: the Failed replica stayed in the
+			// primary's replication.conf until its seed.
+			Expect(repl.primaryRevision()).To(Equal(revision+1), "the primary restarted more than once")
 			repl.waitForPrimaryServing()
 			count := repl.sql(Default, "localhost", replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")
 			Eventually(func(g Gomega) {

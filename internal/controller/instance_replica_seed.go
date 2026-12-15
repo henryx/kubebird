@@ -490,6 +490,7 @@ func (r *InstanceReconciler) startReplicaSeed(ctx context.Context, instance *kub
 		}
 		replica.State = kubebirdv1.ReplicaStateSeeding
 		replica.Message = "Seeding from the primary"
+		replica.FailedAt = nil
 		changed = true
 	}
 	if len(targets) == 0 {

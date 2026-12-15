@@ -817,6 +817,14 @@ type ReplicaStatus struct {
 	// replication.log, in bytes (async mode only).
 	// +optional
 	LogOffset int64 `json:"logOffset,omitempty"`
+	// failedAt is when a replica that missed the primary's changes was set
+	// Failed. While it's set, the primary's replication.conf keeps listing
+	// the replica, so seeding it again restarts the primary only once; it's
+	// cleared once the replica is seeded again, or once its pod hasn't come
+	// back within a few minutes, which leaves it out of replication.conf
+	// (restarting the primary) until it's back.
+	// +optional
+	FailedAt *metav1.Time `json:"failedAt,omitempty"`
 }
 
 // UserStatus records a regular user Kubebird manages in the security

@@ -29,6 +29,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
 )
@@ -162,8 +163,13 @@ func TestApplyReplicationLogErrors(t *testing.T) {
 	if instance.Status.Replicas != 0 {
 		t.Fatalf("status.replicas = %d, want 0", instance.Status.Replicas)
 	}
-	if slices.Contains(replicaTargets(instance)[seedTestDatabase], testReplica0) {
-		t.Fatal("the Failed replica is still in replication.conf")
+	// It stays in replication.conf until its seed, so that restarts the
+	// primary only once.
+	if r0 := status.Replicas[0]; r0.FailedAt == nil {
+		t.Fatal("failedAt not set")
+	}
+	if !slices.Contains(replicaTargets(instance)[seedTestDatabase], testReplica0) {
+		t.Fatal("the Failed replica left replication.conf")
 	}
 
 	// The Seeding replica, named through its database only: its seed now
@@ -186,14 +192,17 @@ func TestApplyReplicationLogErrors(t *testing.T) {
 	// Once the seed is released (the primary serves again), the Seeding
 	// replica's copy is installed: it fails, like a streaming one.
 	status.Seed.Released = true
+	before = replicaTargets(instance)
 	if !applyReplicationLogErrors(instance, []replicationLogError{{database: testSecurityDatabase4, message: "lost"}}) {
 		t.Fatal("a released Seeding replica's error changed nothing")
 	}
 	if r1 := status.Replicas[1]; r1.State != kubebirdv1.ReplicaStateFailed || !strings.Contains(r1.Message, "lost") {
 		t.Fatalf("replica 1 = %+v, want Failed with the error", r1)
 	}
-	if slices.Contains(replicaTargets(instance)[testSecurityDatabase4], testReplica1) {
-		t.Fatal("the Failed replica is still in replication.conf")
+	// Still listed for every database its seed installed.
+	if after := replicaTargets(instance); !slices.Equal(after[seedTestDatabase], before[seedTestDatabase]) ||
+		!slices.Equal(after[testSecurityDatabase4], before[testSecurityDatabase4]) {
+		t.Fatalf("replication.conf targets changed: %v, then %v", before, after)
 	}
 }
 
@@ -373,5 +382,66 @@ func TestForgetReplicaSeedResetsLogOffset(t *testing.T) {
 	forgetReplicaSeed(instance)
 	if instance.Status.Replication.LogOffset != 0 {
 		t.Fatal("forgetReplicaSeed kept the log offset of the old PVC")
+	}
+}
+
+// TestMissedChangesRestartPrimaryOnce checks that a streaming replica that
+// missed changes, then the seed started for it once its pod is back, leave
+// the primary's replication.conf as it was: only the seed's hold restarts
+// the primary.
+func TestMissedChangesRestartPrimaryOnce(t *testing.T) {
+	ctx := context.Background()
+	instance := seedTestInstance([]string{seedTestDatabase},
+		kubebirdv1.ReplicaStatus{Name: testReplica0, State: kubebirdv1.ReplicaStateStreaming,
+			Databases: []string{testSecurityDatabase4, seedTestDatabase}})
+	env := newSeedTestEnv(t, instance, []string{testReplica0},
+		seedTestPod(testReplica0, seedPodServing, false, ""))
+	want := replicationConfig(instance, replicationTestPassword)
+
+	if !applyReplicationLogErrors(instance, []replicationLogError{{database: seedTestDatabase,
+		host: testReplicaLogHost(instance, testReplica0), message: "Unable to complete network request"}}) {
+		t.Fatal("the error changed nothing")
+	}
+	if got := replicationConfig(instance, replicationTestPassword); got != want {
+		t.Fatalf("replication.conf changed once the replica failed:\n%s\nwant\n%s", got, want)
+	}
+
+	wantWaiting(t, env.r.startReplicaSeed(ctx, instance, rolledOutStatefulSet(true)), "starting the seed")
+	replica := instance.Status.Replication.Replicas[0]
+	if replica.State != kubebirdv1.ReplicaStateSeeding || replica.FailedAt != nil || instance.Status.Replication.SeedID == "" {
+		t.Fatalf("replica = %+v, seedID %q; want Seeding, failedAt cleared, a seed", replica, instance.Status.Replication.SeedID)
+	}
+	if got := replicationConfig(instance, replicationTestPassword); got != want {
+		t.Fatalf("replication.conf changed when the seed started:\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestDetachUnreachableReplicas(t *testing.T) {
+	ctx := context.Background()
+	const replica2, replica3 = "test-replica-2", "test-replica-3"
+	long := metav1.NewTime(time.Now().Add(-2 * replicaRejoinTimeout))
+	recent := metav1.Now()
+	failed := func(name string, at metav1.Time) kubebirdv1.ReplicaStatus {
+		return kubebirdv1.ReplicaStatus{Name: name, State: kubebirdv1.ReplicaStateFailed,
+			Databases: []string{testSecurityDatabase4, seedTestDatabase}, FailedAt: &at}
+	}
+	instance := seedTestInstance([]string{seedTestDatabase},
+		failed(testReplica0, long), // no pod: detached
+		failed(testReplica1, long), // held for a seed: kept
+		failed(replica2, recent),   // no pod, but recent: kept
+		failed(replica3, long))     // crashlooping: detached
+	crashing := seedTestPod(replica3, seedPodServing, false, "")
+	crashing.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: containerName, RestartCount: 3,
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}
+	env := newSeedTestEnv(t, instance, nil, seedTestPod(testReplica1, seedPodHeld, false, ""), crashing)
+
+	if err := env.r.detachUnreachableReplicas(ctx, instance); err != nil {
+		t.Fatal(err)
+	}
+	targets := replicaTargets(instance)[seedTestDatabase]
+	for name, listed := range map[string]bool{testReplica0: false, testReplica1: true, replica2: true, replica3: false} {
+		if slices.Contains(targets, name) != listed {
+			t.Errorf("%s in replication.conf = %v, want %v", name, !listed, listed)
+		}
 	}
 }

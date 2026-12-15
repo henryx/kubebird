@@ -122,8 +122,10 @@ func replicatedDatabases(instance *kubebirdv1.Instance) []string {
 // replicaTargets returns, per database file name, the sorted names of the
 // replicas the primary sends that database's changes to: a Streaming
 // replica for the databases it holds (status.replication.replicas[].databases),
-// a Seeding one for those plus the ones the seed in progress copies to it.
-// A seeding replica is listed before its copy is done because the
+// a Seeding one for those plus the ones the seed in progress copies to it,
+// and a Failed one that missed changes (failedAt set) for the databases it
+// held, so that seeding it again lists the same replicas and only changes
+// the primary's hold. A seeding replica is listed before its copy is done because the
 // primary's server only starts once it is (TODO.md, section 4): it then
 // streams right away, and finishing the seed leaves replication.conf, and
 // so the primary's pod, alone. A database no replica holds yet has none,
@@ -147,6 +149,14 @@ func replicaTargets(instance *kubebirdv1.Instance) map[string][]string {
 			databases = replica.Databases
 		case kubebirdv1.ReplicaStateSeeding:
 			databases = append(slices.Clone(replica.Databases), seeding[replica.Name]...)
+		case kubebirdv1.ReplicaStateFailed:
+			// Missed changes, and kept listed until its seed (see
+			// detachUnreachableReplicas): its copies are diverged, but it's
+			// out of "<name>-ro", and the seed replaces them.
+			if replica.FailedAt == nil {
+				continue
+			}
+			databases = replica.Databases
 		default:
 			continue
 		}
