@@ -376,6 +376,7 @@ spec:
 							StopTrying(fmt.Sprintf("replica %d is %s during the rollout", n, state)).Now()
 						}
 						g.Expect(podVersion(g, repl.replicaPodName(n))).To(Equal(version), "replica %d", n)
+						g.Expect(podVersionLabel(g, repl.replicaPodName(n))).To(Equal(version), "replica %d's label", n)
 					}
 					g.Expect(podVersion(g, repl.podName())).To(Equal(version))
 					g.Expect(repl.jsonPath(g, "{.status.replication.rollout}")).To(BeEmpty())

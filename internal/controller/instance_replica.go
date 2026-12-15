@@ -328,6 +328,7 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 	if err := r.dropReplicaDatabases(ctx, instance); err != nil {
 		return err
 	}
+	r.labelReplicaVersions(ctx, instance)
 	if err := r.reconcileVersionRollout(ctx, instance, primary, sts); err != nil {
 		return err
 	}

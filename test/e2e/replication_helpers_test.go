@@ -185,6 +185,16 @@ func compareVersions(a, b string) int {
 	return 0
 }
 
+// podVersionLabel returns pod's kubebird.github.io/firebird-version label,
+// the version its server reported, empty when unlabelled or missing.
+func podVersionLabel(g Gomega, pod string) string {
+	cmd := exec.Command("kubectl", "get", "pod", pod, "-n", namespace, "--ignore-not-found",
+		"-o", `jsonpath={.metadata.labels.kubebird\.github\.io/firebird-version}`)
+	output, err := utils.Run(cmd)
+	g.Expect(err).NotTo(HaveOccurred())
+	return output
+}
+
 // podVersion returns the Firebird version pod's firebird container runs,
 // the tag of its image, or "" when the pod doesn't exist.
 func podVersion(g Gomega, pod string) string {

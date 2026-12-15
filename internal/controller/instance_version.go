@@ -105,35 +105,75 @@ func (r *InstanceReconciler) reconcileFirebirdVersion(ctx context.Context, insta
 		return fmt.Errorf("failed to get Firebird pod: %w", err)
 	}
 
-	version := pod.Labels[firebirdVersionLabelKey]
-	if version == "" {
+	if pod.Labels[firebirdVersionLabelKey] == "" {
 		password, err := r.sysdbaPassword(ctx, instance)
 		if err != nil {
 			return err
 		}
-		output, err := r.execInPodWithSecrets(ctx, instance.Namespace, pod.Name, "",
-			serviceManagerCommand(password, "-info_server_version")...)
-		if err != nil {
-			return fmt.Errorf("failed to query Firebird server version: %w", err)
+		if err := r.detectPodFirebirdVersion(ctx, instance, pod, password); err != nil {
+			return err
 		}
-		if version, err = parseServerVersion(output); err != nil {
-			return fmt.Errorf("failed to parse Firebird server version: %w", err)
-		}
-
-		patch := client.MergeFrom(pod.DeepCopy())
-		if pod.Labels == nil {
-			pod.Labels = map[string]string{}
-		}
-		pod.Labels[firebirdVersionLabelKey] = version
-		if err := r.Patch(ctx, pod, patch); err != nil {
-			return fmt.Errorf("failed to label Firebird pod with its version: %w", err)
-		}
-		logf.FromContext(ctx).Info("Detected Firebird server version", "pod", pod.Name, "version", version)
 	}
+	version := pod.Labels[firebirdVersionLabelKey]
 
 	if instance.Status.FirebirdVersion == version {
 		return nil
 	}
 	instance.Status.FirebirdVersion = version
 	return r.Status().Update(ctx, instance)
+}
+
+// detectPodFirebirdVersion asks the Firebird server in pod for its version
+// (see reconcileFirebirdVersion) and labels the pod with it.
+func (r *InstanceReconciler) detectPodFirebirdVersion(ctx context.Context, instance *kubebirdv1.Instance,
+	pod *corev1.Pod, password string) error {
+	output, err := r.execInPodWithSecrets(ctx, instance.Namespace, pod.Name, "",
+		serviceManagerCommand(password, "-info_server_version")...)
+	if err != nil {
+		return fmt.Errorf("failed to query the Firebird server version of pod %s: %w", pod.Name, err)
+	}
+	version, err := parseServerVersion(output)
+	if err != nil {
+		return fmt.Errorf("failed to parse the Firebird server version of pod %s: %w", pod.Name, err)
+	}
+	patch := client.MergeFrom(pod.DeepCopy())
+	if pod.Labels == nil {
+		pod.Labels = map[string]string{}
+	}
+	pod.Labels[firebirdVersionLabelKey] = version
+	if err := r.Patch(ctx, pod, patch); err != nil {
+		return fmt.Errorf("failed to label pod %s with its Firebird version: %w", pod.Name, err)
+	}
+	logf.FromContext(ctx).Info("Detected Firebird server version", "pod", pod.Name, "version", version)
+	return nil
+}
+
+// labelReplicaVersions labels every ready replica pod not labelled yet with
+// the version its own server reports, the way reconcileFirebirdVersion
+// labels the primary's: once per pod, a recreated one (e.g. rolled onto
+// another release) coming back without it. Only ready replicas are asked:
+// they're seeded, so they hold the primary's security database and SYSDBA's
+// password. Best effort: a failure is logged, and retried on the next
+// reconcile, without holding up seeding or a rollout.
+func (r *InstanceReconciler) labelReplicaVersions(ctx context.Context, instance *kubebirdv1.Instance) {
+	if instance.Status.Replication == nil {
+		return
+	}
+	var password string
+	for _, replica := range instance.Status.Replication.Replicas {
+		pod, err := r.getPod(ctx, instance, replica.Name)
+		if err != nil || seedPodStateOf(pod) != seedPodServing || !podReady(pod) ||
+			pod.Labels[firebirdVersionLabelKey] != "" {
+			continue
+		}
+		if password == "" {
+			if password, err = r.sysdbaPassword(ctx, instance); err != nil {
+				logf.FromContext(ctx).Error(err, "Failed to read the SYSDBA password to detect the replicas' Firebird version")
+				return
+			}
+		}
+		if err := r.detectPodFirebirdVersion(ctx, instance, pod, password); err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to label replica pod with its Firebird version", "pod", pod.Name)
+		}
+	}
 }

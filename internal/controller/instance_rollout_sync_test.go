@@ -330,3 +330,63 @@ func TestFenceBeforeMajorChange(t *testing.T) {
 		t.Fatalf("fenceBeforeMajorChange within a major = %v, fenced %v; want nothing", err, fenced)
 	}
 }
+
+// TestLabelReplicaVersions checks that every ready replica pod not labelled
+// yet is labelled with the version its server reports, and that a labelled,
+// not ready or failing one holds nothing up.
+func TestLabelReplicaVersions(t *testing.T) {
+	ctx := context.Background()
+	const replica2 = "test-replica-2"
+	instance := replicaTestInstance(3)
+	instance.Status.Replication = &kubebirdv1.ReplicationStatus{Replicas: []kubebirdv1.ReplicaStatus{
+		{Name: testReplica0, State: kubebirdv1.ReplicaStateStreaming},
+		{Name: testReplica1, State: kubebirdv1.ReplicaStateStreaming},
+		{Name: replica2, State: kubebirdv1.ReplicaStateSeeding},
+	}}
+	asked := map[string]int{}
+	reply := func(pod, output string) fakeExecHandler {
+		return func(_ context.Context, _ url.Values, opts remotecommand.StreamOptions) error {
+			asked[pod]++
+			_, err := opts.Stdout.Write([]byte(output))
+			return err
+		}
+	}
+	r, _ := fakeExecReconciler(t, map[string]fakeExecHandler{
+		testReplica0 + "/" + containerName: reply(testReplica0, "Server version: LI-V5.0.4.1693 Firebird 5.0\n"),
+		testReplica1 + "/" + containerName: reply(testReplica1, "garbage"),
+		replica2 + "/" + containerName:     reply(replica2, "Server version: LI-V5.0.4.1693 Firebird 5.0\n"),
+	})
+	objs := make([]client.Object, 0, 4)
+	objs = append(objs, instance)
+	for name, ready := range map[string]bool{testReplica0: true, testReplica1: true, replica2: false} {
+		pod := seedTestPod(name, seedPodServing, ready, "")
+		pod.Namespace = instance.Namespace
+		objs = append(objs, pod)
+	}
+	base := replicationTestReconciler(t, instance, objs...)
+	r.Client, r.Scheme = base.Client, base.Scheme
+
+	r.labelReplicaVersions(ctx, instance)
+	label := func(name string) string {
+		pod := &corev1.Pod{}
+		if err := r.Get(ctx, client.ObjectKey{Name: name, Namespace: instance.Namespace}, pod); err != nil {
+			t.Fatal(err)
+		}
+		return pod.Labels[firebirdVersionLabelKey]
+	}
+	if got := label(testReplica0); got != testFirebird5Version {
+		t.Errorf("%s label = %q, want %s", testReplica0, got, testFirebird5Version)
+	}
+	if got := label(testReplica1); got != "" {
+		t.Errorf("%s label = %q with an unparseable version, want none", testReplica1, got)
+	}
+	if asked[replica2] != 0 {
+		t.Errorf("asked %s, not ready, for its version", replica2)
+	}
+
+	// Labelled: never asked again; the failing one is asked again.
+	r.labelReplicaVersions(ctx, instance)
+	if asked[testReplica0] != 1 || asked[testReplica1] != 2 {
+		t.Errorf("asked = %v, want %s once and %s twice", asked, testReplica0, testReplica1)
+	}
+}

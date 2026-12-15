@@ -299,6 +299,7 @@ spec:
 							}
 						}
 						g.Expect(replica).To(Equal(version), "replica %d", n)
+						g.Expect(podVersionLabel(g, repl.replicaPodName(n))).To(Equal(version), "replica %d's label", n)
 					}
 					g.Expect(primary).To(Equal(version))
 					g.Expect(repl.jsonPath(g, "{.status.firebirdVersion}")).To(Equal(version))

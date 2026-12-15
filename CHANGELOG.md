@@ -85,6 +85,10 @@
   `<name>-ro` keeps serving reads, and the primary's server only starts once every streaming replica
   is ready again. The primary serves nothing until then, and no replica misses a change. Without a
   streaming replica, both sides still move at once.
+- Each replica pod gets the `kubebird.github.io/firebird-version` label too, with the version its
+  own server reports (detected once the replica serves reads, and again when its pod is recreated,
+  e.g. rolled onto another release), so a rollout's progress shows in `kubectl get pods -L
+  kubebird.github.io/firebird-version`.
 
 ### Fixed
 
