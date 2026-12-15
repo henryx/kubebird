@@ -301,6 +301,9 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 	}); err != nil {
 		return fmt.Errorf("failed to reconcile read-only Service: %w", err)
 	}
+	if err := r.fenceBeforeMajorChange(ctx, instance); err != nil {
+		return err
+	}
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: replicaServiceName(instance), Namespace: instance.Namespace}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sts, func() error {
 		return r.mutateReplicaStatefulSet(sts, instance, primary)
@@ -329,6 +332,34 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 		return err
 	}
 	return r.reconcileReplicaSeed(ctx, instance, primary)
+}
+
+// fenceBeforeMajorChange fences the Failed replicas (fenceFailedReplicas)
+// before the replicas' StatefulSet moves to another major version than the
+// one it runs, i.e. in a major upgrade's Restoring stage, where every
+// replica is Failed (failReplicasForUpgrade). Fenced after the move
+// instead, a pod the StatefulSet controller restarts in between keeps its
+// seeded marker, and comes back on the new version serving its old copies
+// through "<name>-ro" until the next reconcile fences it. A pod that isn't
+// ready can't be fenced here: the fence after the move still catches it.
+func (r *InstanceReconciler) fenceBeforeMajorChange(ctx context.Context, instance *kubebirdv1.Instance) error {
+	if instance.Status.Replication == nil {
+		return nil
+	}
+	sts := &appsv1.StatefulSet{}
+	err := r.Get(ctx, client.ObjectKey{Name: replicaServiceName(instance), Namespace: instance.Namespace}, sts)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get replica StatefulSet: %w", err)
+	}
+	from, okFrom := firebirdMajorVersion(statefulSetFirebirdVersion(sts))
+	to, okTo := firebirdMajorVersion(instance.Spec.Version)
+	if !okFrom || !okTo || from == to {
+		return nil
+	}
+	return r.fenceFailedReplicas(ctx, instance)
 }
 
 // syncReplicaStatuses keeps one status.replication.replicas entry per

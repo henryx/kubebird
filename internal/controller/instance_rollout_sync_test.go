@@ -18,12 +18,15 @@ package controller
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/tools/remotecommand"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
 )
@@ -260,5 +263,70 @@ func TestMajorUpgradeForgetsRollout(t *testing.T) {
 	forgetReplicaSeed(instance)
 	if instance.Status.Replication.Rollout != nil {
 		t.Fatal("rollout kept on a fresh primary PVC")
+	}
+}
+
+// TestFenceBeforeMajorChange checks that, in a major upgrade's Restoring
+// stage, the Failed replicas are fenced before the replicas' StatefulSet
+// takes the new major version, so no pod restarted on it keeps its seeded
+// marker; and that nothing is fenced early within a major version.
+func TestFenceBeforeMajorChange(t *testing.T) {
+	ctx := context.Background()
+	instance := replicaTestInstance(2)
+	instance.Spec.Version = testFirebird5Version
+	instance.Status.Upgrade = &kubebirdv1.UpgradeStatus{FromVersion: rolloutOld, ToVersion: testFirebird5Version,
+		Stage: kubebirdv1.UpgradeStageRestoring}
+	instance.Status.Replication = &kubebirdv1.ReplicationStatus{Replicas: []kubebirdv1.ReplicaStatus{
+		{Name: testReplica0, State: kubebirdv1.ReplicaStateFailed},
+		{Name: testReplica1, State: kubebirdv1.ReplicaStateFailed},
+	}}
+	old := rolloutTestStatefulSet(instance, rolloutOld, 2, 2, true)
+	old.Name, old.Namespace, old.Generation = testReplicaSTS, instance.Namespace, 0
+
+	var r *InstanceReconciler
+	var fenced []string
+	handler := func(pod string) fakeExecHandler {
+		return func(ctx context.Context, query url.Values, _ remotecommand.StreamOptions) error {
+			sts := &appsv1.StatefulSet{}
+			if err := r.Get(ctx, client.ObjectKey{Name: testReplicaSTS, Namespace: instance.Namespace}, sts); err != nil {
+				return err
+			}
+			fenced = append(fenced, pod+"@"+statefulSetFirebirdVersion(sts))
+			return nil
+		}
+	}
+	r, _ = fakeExecReconciler(t, map[string]fakeExecHandler{
+		testReplica0 + "/" + containerName: handler(testReplica0),
+		testReplica1 + "/" + containerName: handler(testReplica1),
+	})
+	pods := make([]client.Object, 0, 4)
+	pods = append(pods, instance, old)
+	for _, name := range []string{testReplica0, testReplica1} {
+		pod := seedTestPod(name, seedPodServing, true, "")
+		pod.Namespace = instance.Namespace
+		pods = append(pods, pod)
+	}
+	base := replicationTestReconciler(t, instance, pods...)
+	r.Client, r.Scheme = base.Client, base.Scheme
+
+	if err := r.reconcileReplicas(ctx, instance, &appsv1.StatefulSet{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fenced) < 2 || fenced[0] != testReplica0+"@"+rolloutOld || fenced[1] != testReplica1+"@"+rolloutOld {
+		t.Fatalf("fenced = %v, want both replicas fenced while their StatefulSet still ran %s", fenced, rolloutOld)
+	}
+	stored := &appsv1.StatefulSet{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(old), stored); err != nil {
+		t.Fatal(err)
+	}
+	if got := statefulSetFirebirdVersion(stored); got != testFirebird5Version {
+		t.Errorf("replica StatefulSet = %s, want %s after the fence", got, testFirebird5Version)
+	}
+
+	// Within a major version, nothing is fenced before the StatefulSet.
+	fenced = nil
+	instance.Spec.Version = "5.0.3"
+	if err := r.fenceBeforeMajorChange(ctx, instance); err != nil || len(fenced) != 0 {
+		t.Fatalf("fenceBeforeMajorChange within a major = %v, fenced %v; want nothing", err, fenced)
 	}
 }

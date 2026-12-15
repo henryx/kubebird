@@ -241,7 +241,8 @@ func (r *InstanceReconciler) startMajorUpgrade(ctx context.Context, instance *ku
 // Restoring, reconcileInstance stops at the upgrade, so the replicas'
 // StatefulSet keeps the old version and they keep serving reads of what
 // the primary held when it stopped; from then on, they restart on the new
-// version and fenceFailedReplicas takes them out of the read-only Service.
+// version and fenceFailedReplicas takes them out of the read-only Service,
+// before their StatefulSet moves (fenceBeforeMajorChange).
 // No database is still to be dropped from them either: a full seed
 // replaces their data. The databases published on the old primary PVC are
 // forgotten too.
