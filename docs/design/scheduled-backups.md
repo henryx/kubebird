@@ -1,15 +1,308 @@
 # Scheduled backups
 
-> Cross-references such as "see 'Finalizer and deletion' below" or "step 10" name a section of the reconcile flow, which may be in another file of this directory: see [README.md](README.md) for the index.
-
 ## 9. Scheduled backups (`spec.backup.retention`)
 
-`internal/controller/instance_backup_schedule.go`. Independent of `backupOnDelete`/deletion entirely — this runs for as long as the `Instance` is `Ready` (i.e. once `reconcileInstance` sees `sts.Status.ReadyReplicas > 0`), gated the same way as everything else backup-related on `backupVolumeSpec(instance) != nil`; `spec.backup.retention`'s five fields (`hour`, `day`, `week`, `month`, `year`) are otherwise independently empty/disabled by default. Each field is both the switch (empty, or a zero duration like `0d`, disables that frequency) and a time-based retention window, `<n><unit>` with unit `h`/`d`/`w`/`m`/`y` (hours/days/weeks/months/years; the CRD enforces `^([0-9]+[hdwmy])?$`), parsed by `parseRetention` into a `retentionDuration` whose `dateAgo()` renders it as a GNU `date -d` expression (`"3 days ago"`), so months and years follow the calendar. Scheduling itself is delegated to a native `batch/v1` `CronJob` per enabled frequency — Kubebird's own `Reconcile` loop doesn't compute due times or poll individual runs the way it does for the delete-time flow.
+Scheduled backups copy every database of a running `Instance` at fixed intervals, without stopping
+it, and delete the copies once they're older than the configured retention. They're implemented in
+`internal/controller/instance_backup_schedule.go`. They have nothing to do with `backupOnDelete` and
+the backup taken on deletion (see [Backup-and-release on deletion](reconcile-flow.md)): the two flows
+share the backup volume, in separate directories, and nothing else.
 
-- **Reconciling the CronJobs** — `backupFrequencies` (a `[]backupFrequency` table, one entry per field: `hour`/`day`/`week`/`month`/`year`, via the matching `backupFrequencyHour` etc. constants) pairs each field with its fixed cron `schedule` string (`"0 * * * *"` for hourly, ... `"0 0 1 1 *"` for yearly — Kubernetes interprets these in UTC by default). `reconcileScheduledBackups` walks the table every reconcile: for a frequency whose retention isn't `enabled()` (or no backup volume at all), it deletes that frequency's CronJob (`<name>-backup-<frequency>`, e.g. `test-backup-hour`) if one exists — so turning retention off removes its schedule instead of leaving it to keep firing; otherwise `reconcileScheduledBackupCronJob` creates or updates it via `controllerutil.CreateOrUpdate`, first `execInPod`ing `mkdir -p` into the instance's own pod (`firebirdPodName`, e.g. `test-0`) the very first time that frequency's CronJob is created (retention can be turned on for an already-`Ready` `Instance` at any time, long after `security-database-init` last ran, so nothing else guarantees its backup subdirectory exists yet).
-- **The backup itself** — `backupOnDelete`'s delete-time backup runs `gbak` locally against the database files, which can't touch a database a live server has open, so it stops the pod first. Scheduled backups instead have the *live, already-running* server run `gbak` itself: each CronJob's `JobTemplate` shells out to `fbsvcmgr <name>/<port>:service_mgr -action_backup -dbname <path> -bkp_file <path>` per entry in `status.databases` (see `scheduledBackupScript`). The Services API resolves *both* paths against the server, not the client, so the backup lands directly in the backup volume as already mounted into the live `firebird` container. The backup itself therefore needs only the SYSDBA password via the same Secret `mutateStatefulSet` already wires up, and network access to the instance's own `Service`; the Job template mounts the backup PVC (at `backupDataMountPath`) solely so it can compress (when `spec.backup.compress` is true) and prune expired backups afterwards, and has a required `PodAffinity` on `firebirdPodSelector` with topology key `kubernetes.io/hostname` (`firebirdNodeTopologyKey`), since that PVC is `ReadWriteOnce` and so can only be mounted by pods on the Firebird pod's own node. `gbak` reads the database inside one snapshot transaction, so, confirmed against the actual `3.0.14` and `4.0.3` images with a ~550 MB database under a constant stream of commits plus an open read/write transaction, it never enters physical backup mode (`MON$BACKUP_STATE` stays 0), commit latency doesn't change, DDL during the backup isn't blocked, the restored copy holds the database as of the backup's start, and three concurrent `-action_backup` calls on the same database all succeed and restore. That's why scheduled backups switched from `-action_nbak` (nbackup), which Kubebird 0.3.1 and earlier used: concurrent `-action_nbak` calls on one database failed with "Database is already in the physical backup mode" or hung until the server restarted, which needed a shared `flock` to serialize every frequency's Jobs. No lock is taken any more. `ConcurrencyPolicy: Forbid` skips a run outright rather than queueing or overlapping it with one still in flight, but only within that one CronJob, so different frequencies firing at the same instant (hourly and daily at 00:00 UTC, etc.) simply run side by side. What two runs must not share is `$TS`: two runs of the *same* frequency (a scheduled run and a Job created from its CronJob by hand, which `Forbid` doesn't cover) can start within one second, so `scheduledBackupUniqueTimestampScript` claims the timestamp first by creating the empty file `<dir>/.claim-$TS` (`scheduledBackupClaimPrefix`) under `set -C` (noclobber), which the shell opens with `O_EXCL`, so only one run gets it — not with `mkdir`, since the uutils coreutils `mkdir` on Ubuntu 26.04 (the CI runner) returns success to every process racing to create the same directory, which let two runs share a claim and broke `TestScheduledBackupRunsConcurrently`, also skipping a timestamp a backup file already carries (a run that finished within the second it started has dropped its claim already), sleeping a second and retrying otherwise; an `EXIT` trap removes the claim. `BackoffLimit: 0` means a failed run isn't retried by the Job controller either (rather than the default 6 retries): a failure this period should just wait for the next scheduled tick, not have the Job controller immediately re-run (and, most of the time, re-fail the same way) the same script. `ActiveDeadlineSeconds` (`scheduledBackupActiveDeadline`, 6h, counted from the Job's start) makes the Job controller kill a hung run and mark it Failed: without it, a hung Job would, via `Forbid`, stop its own CronJob for good, with nothing visibly failing. It's deliberately generous, since killing a slow-but-healthy backup of a large database loses that period's backup. `SuccessfulJobsHistoryLimit`/`FailedJobsHistoryLimit` are 1/3 — a single successful Job is enough to inspect a normal run, but a few failed ones are kept around since troubleshooting a real failure benefits from seeing more than just the latest one. Unlike `backupDatabases`' delete-time `gbak` backup, `scheduledBackupScript` deliberately never attempts the security database: confirmed against the actual image, it can't be backed up while the server has it open, neither locally (`"Database already opened with engine instance, incompatible with current"`) nor remotely through the Services API (`"no permission for remote access to database"`, for `-action_backup` and `-action_nbak` alike) — the same dual restriction `backupDatabasesOffline` only gets around by stopping the pod first (see "Backup-and-release on deletion" above), which this live, zero-downtime scheduled flow can't do. Since the script runs under `set -e`, attempting it anyway would fail every single scheduled run outright; the security database is therefore only ever covered by the delete-time `backupOnDelete` backup, not by `spec.backup.retention`.
-- **Paths, computed without any state of Kubebird's own** — `scheduledBackupDir(frequency)` is `<backup mount>/<frequency>` (e.g. `.../hour`, a sibling of the delete-time flow's fixed `base` subdirectory, so the two never collide). Each database's destination is `<dir>/<database>-$TS.fbk`, where `$TS` is the UTC time the run claimed, rendered by `date -u +%Y%m%dT%H%M%SZ` (`scheduledBackupTimestampDate`, which must stay in sync with `scheduledBackupTimestampSedPattern` and with the `"20060102T150405Z"` Go layout the unit tests use to build and parse such names). A per-run timestamp makes every file name unique — with `scheduledBackupUniqueTimestampScript`'s claim covering the one case it alone doesn't, two same-frequency runs within one second — so no pre-run cleanup is needed. (History: the earlier count-based `-<n>` rotation computed its slot with `ls` and cleared it with `rm -f` from a Job that mounted no volumes, so both ran against the Job's own empty filesystem — the slot was always `1` and the server-side file was never removed, making every second run fail.) After every `fbsvcmgr` call succeeds, `scheduledBackupScript` appends `pruneScheduledBackupsScript`: `CUTOFF=$(date -u -d "<n> <unit> ago" +%Y%m%dT%H%M%SZ)`, then for each `*.fbk`/`*.fbk.gz` in `dir` — plus `*.nbk`/`*.nbk.gz`, left by 0.3.1 and earlier, which the sed pattern's `\.[fn]bk` also matches so they expire under the same retention — it extracts the file name's timestamp with `sed` (`scheduledBackupTimestampSedPattern`; non-matching names are skipped, so nothing else is ever deleted) and `rm -f`s it when `expr "$FTS" \< "$CUTOFF"` — the fixed-width, most-significant-first timestamp format compares correctly as a plain string, and `expr` (not `[ \< ]`) is used because it's POSIX, the image's `sh` being `dash`. The same way, it `rm -rf`s `.claim-<timestamp>` entries older than the cutoff (files, or directories left by `:dev` builds before 0.4.0), left behind by a run killed before its `EXIT` trap could run (e.g. by the active deadline's SIGKILL). Under `set -e`, a failed backup exits before pruning, so a frequency whose runs keep failing never loses its older backups.
-- **`spec.backup.mode`** — `type: physical` swaps each `fbsvcmgr -action_backup` for a level 0 `-action_nbak` into `<dir>/<database>-$TS.nbk`, and (for physical only) brings back the shared `flock` on `scheduledBackupLockPath` (`<backup mount>/.scheduled-backup.lock`), taken before the timestamp claim, since concurrent nbackup runs on one database still fail. `incremental: true` (CEL: only with `type: physical`, and with at most one enabled retention frequency, since Firebird always bases a level 1 nbackup on the database's latest level 0 whichever frequency took it — the user chose this over `-nbk_guid`, which only Firebird 4+ has) renders `incrementalBackupScript` instead: the current pool is the newest `<dir>/pool-<timestamp>` (`scheduledBackupPoolPrefix`); a new pool (`pool-$TS`) is started when there's none, when its timestamp is older than retention (`POOL_CUTOFF`, computed once up front so a borderline pool can't expire mid-run), or when any database's latest level 0 in `RDB$BACKUP_HISTORY` (queried with remote `isql`) isn't the pool's own `<database>-level0.nbk` — e.g. after a gbak restore, which leaves no backup history and would make a level 1 fail outright ("Cannot find record for database ... backup level 0", confirmed against the image). A database with a level 0 in the pool gets a level 1 `<database>-level1-$TS.nbk`, one without gets its level 0. Other pools are `rm -rf`'d only after every backup of the run succeeded. On Firebird 4+ (`canCleanBackupHistory`: major of `status.firebirdVersion` ≥ 4; empty means not yet, and the status update re-triggers a reconcile that re-renders the CronJob), every level 0 also carries `nbackupCleanHistoryArgs` (`-nbk_clean_history -nbk_keep_rows 1`), pruning `RDB$BACKUP_HISTORY` down to the level 0 just taken. Firebird 3.0 can't prune it: there's no Services API option, and confirmed against the 3.0.14 image, "DELETE operation is not allowed for system table RDB$BACKUP_HISTORY" even for SYSDBA. Non-incremental modes prune leftover pools under the normal retention (`pruneExpiredPoolsScript`). The timestamp claim also treats `.nbk` files, `pool-$TS` and level 1 files inside pools as taken. Covered by `TestIncrementalBackupScript` (runs the snippet under `sh` with stub `fbsvcmgr`/`isql` on `PATH`), `TestScheduledBackupScriptPhysical`, `TestIncrementalBackupScriptCleansHistory`, `TestPruneExpiredPoolsScript`, the envtest `Context("When validating spec.backup.mode", ...)` for both CEL rules, and e2e `instanceScheduledBackupIncrementalSpecs`.
-- **gzip, in the same Job** — since `fbsvcmgr` has no compression option of its own, when `spec.backup.compress` is true (defaults to false — gzip being the only compressor the `firebirdsql/firebird` image ships) `scheduledBackupScript` follows each `fbsvcmgr` call with `gzip -f <dst>`, run by the Job itself through its own mount of the backup PVC, before pruning; Kubebird's own `Reconcile` never execs into the pod or polls to compress anything. With `compress` false, scheduled backups stay plain `.fbk` files (pruning handles both suffixes regardless). The delete-time `gbak` `.fbk` backups in `base/` are never compressed.
-- Adds a `+kubebuilder:rbac:groups=batch,...,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete` marker (Kubebird never touches the CronJob-spawned Jobs themselves, so there's no separate `jobs` marker) and `Owns(&batchv1.CronJob{})`.
-- Testing: `internal/controller/instance_backup_schedule_test.go` is a plain (non-Ginkgo, no envtest) `_test.go` covering the pure logic — it covers `parseRetention` (every unit, empty/zero as disabled, malformed values rejected), `dateAgo` per unit, actually executes `pruneScheduledBackupsScript`'s rendered snippet under `set -e` via `sh -c` against a real temporary directory (a mix of expired/kept/compressed/legacy `.nbk`/foreign file names and expired/kept claim directories, with timestamps relative to the real clock, plus an empty directory where every glob stays literal), checks the `backupFrequencies` schedule strings, exercises `reconcileScheduledBackups` removing an already-existing CronJob once its retention is disabled against a `sigs.k8s.io/controller-runtime/pkg/client/fake` client, and checks `scheduledBackupScript`'s rendered command, both without and with `spec.backup.compress` (gzip after each `fbsvcmgr`, before pruning), including the timestamp claim coming before any `fbsvcmgr` call and no `flock`/`-action_nbak` left. It also executes `scheduledBackupUniqueTimestampScript` against a directory already holding backups for the current and next two seconds plus another run's claim on the third (the chosen `$TS` must be none of them, and its own claim must be gone afterwards), and runs three claim-plus-timestamp runs at once, each of which must succeed with its own file and leave no claim behind. `instance_controller_test.go`'s own `Context("When spec.backup.retention has a frequency enabled", ...)` covers what doesn't need a real pod: `mutateScheduledBackupCronJob`'s built `CronJob` (called directly, bypassing the `mkdir` exec step — including its prune command, backup-PVC-only volume and node pod affinity) and that a missing pod fails the reconcile cleanly instead of creating an orphaned CronJob — for that, its `InstanceReconciler` is built with a real `ClientSet`/`RestConfig` against the envtest apiserver (`kubernetes.NewForConfig(cfg)`) so the exec attempt gets a proper 404 instead of a nil-pointer panic. The full round-trip (a CronJob-spawned Job actually succeeding, `gzip` actually running, a real file landing in the backup volume) is covered against a real cluster by `test/e2e/instance_scheduled_backup_test.go` (`instanceScheduledBackupSpecs`, wired into `e2e_test.go` after `instanceSecurityDatabaseSpecs`) — since even the fastest schedule (hourly) is far too slow for an e2e run, it never waits on a real CronJob tick: it asserts the hourly CronJob and its backup directory get created once the Instance is ready, with `spec.backup.compress: true`, then runs `kubectl create job --from=cronjob/<name>` to trigger an immediate run (the same way an operator would force an out-of-band backup) and waits for that Job to succeed, asserts the resulting, already gzipped, `.fbk.gz` file (one, for the database — never the security database, which `scheduledBackupScript` deliberately excludes; see above), then plants a backup file with a year-2000 timestamp, triggers a second manual run (which must succeed alongside the first rather than colliding with it, and prunes as it goes) and asserts both recent backups remain gzipped while the planted one was deleted by the Job, and finally asserts that unsetting `spec.backup.retention.hour` removes the CronJob. Runs started at the same moment (side by side, without locking the database, the same-second timestamp claim, and the backups' content afterwards) are covered separately by `test/e2e/instance_scheduled_backup_concurrency_test.go` (`instanceScheduledBackupConcurrencySpecs`, wired in right after `instanceScheduledBackupSpecs`; see "e2e coverage" below).
+### Retention values
+
+`spec.backup.retention` has five fields, `hour`, `day`, `week`, `month` and `year`, each empty, and so
+disabled, by default. A field is both the switch for its frequency and that frequency's retention
+window, written `<n><unit>` with the unit `h`, `d`, `w`, `m` or `y` (hours, days, weeks, months,
+years). The CRD enforces the shape with the pattern `^([0-9]+[hdwmy])?$`. An empty value, or a zero
+one such as `0d`, disables the frequency.
+
+`parseRetention` turns a value into a `retentionDuration` (an amount and a unit), whose `enabled()`
+is true for any amount above zero. `frequencyRetention` treats a value it can't parse as disabled;
+the CRD's pattern already rejects such values, so that only guards against one that bypassed it.
+`dateAgo()` renders the duration as a GNU `date -d` expression such as `"3 days ago"`, which the
+backup scripts use to compute their cutoff. Because `date` does the arithmetic, months and years
+follow the calendar rather than a fixed length.
+
+### One CronJob per frequency
+
+Kubebird doesn't compute due times or poll individual runs itself, as it does for the backup taken on
+deletion. Each enabled frequency gets a native `batch/v1` `CronJob`, `<name>-backup-<frequency>`
+(e.g. `test-backup-hour`, `scheduledBackupCronJobName`), and Kubernetes' own CronJob controller runs
+it. The `backupFrequencies` table pairs each `spec.backup.retention` field (through the
+`backupFrequencyHour` to `backupFrequencyYear` constants) with a fixed cron schedule:
+
+| Field | Schedule | Runs |
+| --- | --- | --- |
+| `hour` | `0 * * * *` | every hour, on the hour |
+| `day` | `0 0 * * *` | every day at 00:00 |
+| `week` | `0 0 * * 0` | every Sunday at 00:00 |
+| `month` | `0 0 1 * *` | on the 1st of every month at 00:00 |
+| `year` | `0 0 1 1 *` | on January 1st at 00:00 |
+
+Kubernetes interprets a CronJob's schedule in UTC unless a `CRON_TZ` prefix or `spec.timeZone` says
+otherwise, so every time above is UTC and the schedules need no time zone handling.
+
+`reconcileInstance` calls `reconcileScheduledBackups` on every reconcile in which the StatefulSet has
+a ready pod (`sts.Status.ReadyReplicas > 0`), after the database, publication and replica steps and
+before the version detection. It walks the whole table each time, so both directions are reconciled.
+For a frequency that isn't enabled, or for every frequency when the `Instance` has no backup
+destination at all (`hasBackupDestination`: `spec.backup.enabled` with a `local` or an `s3` entry),
+it deletes the frequency's CronJob if there is one, so turning retention off removes its schedule
+instead of leaving it to keep firing. For an enabled frequency, `reconcileScheduledBackupCronJob`
+creates or updates the CronJob through `controllerutil.CreateOrUpdate`.
+
+The first time a frequency's CronJob is created, and only with a `local` destination
+(`backupVolumeSpec`), it first execs `mkdir -p` of that frequency's backup directory into the
+Firebird pod (`firebirdPodName`, e.g. `test-0`). The server writes the backups there and expects the
+directory to exist, and retention can be turned on for an `Instance` that has been ready for a long
+time, well after `security-database-init` last ran, so nothing else guarantees the directory is
+there. If the exec fails (e.g. the pod is gone), the reconcile fails before any CronJob is created.
+
+`mutateScheduledBackupCronJob` builds the CronJob. Its Job pod runs `spec.backup.image` if set, else
+the `firebird` container's own image (`backupImage`), with the script described below, the SYSDBA
+password from the SYSDBA Secret as `SYSDBA_PASSWORD`, and the backup PVC mounted at
+`backupDataMountPath`. The CronJob, its Job template and its pod template carry the instance's labels
+and, once known, the `kubebird.github.io/firebird-version` label (see
+[Firebird version label](reconcile-flow.md)), and the CronJob is owner-referenced to the `Instance`.
+Several of its settings follow from how runs relate to each other:
+
+`ConcurrencyPolicy: Forbid` skips a run outright rather than queueing it or overlapping it with one
+still in flight. A skipped run only means that period's backup waits for the next one, since each
+run names its files after its own start time and doesn't depend on the previous run's state.
+`BackoffLimit: 0` means the Job controller doesn't retry a failed run either, instead of the default
+six retries: a failure should wait for the next scheduled run, not be re-run at once (and, most of
+the time, fail the same way again).
+
+`ActiveDeadlineSeconds` (`scheduledBackupActiveDeadline`, 6 hours, counted from the Job's start)
+makes the Job controller kill a hung run and mark it `Failed`. Without it, a hung Job would, through
+`Forbid`, stop its own CronJob for good, with nothing visibly failing. The deadline is deliberately
+generous, since killing a slow but healthy backup of a large database loses that period's backup, and
+a backup of a large database, gzip included, can take hours.
+
+`SuccessfulJobsHistoryLimit` is 1 and `FailedJobsHistoryLimit` is 3: a single successful Job is
+enough to inspect a normal run, while troubleshooting a real failure benefits from seeing more than
+the latest one.
+
+### How the live server takes the backup
+
+The backup taken on deletion runs `gbak` locally against the database files, which can't touch a
+database a live server has open, so it stops the pod first. Scheduled backups can't stop anything,
+so they have the running server take the backup itself. For each database in `status.databases`,
+the Job's script (`scheduledBackupScript`) runs
+
+```sh
+fbsvcmgr <name>/<port>:service_mgr -user SYSDBA -password "$SYSDBA_PASSWORD" \
+  -action_backup -dbname <path> -bkp_file <path>
+```
+
+which asks the server, through its Services API, to run a gbak backup. The connection string comes
+from `backupServiceConnection`: the instance's own Service by short name (the Job runs in the same
+namespace) and `spec.service.port`, defaulting to 3050. The server resolves both `-dbname` and
+`-bkp_file` against its own filesystem, not the Job's, so the backup lands directly in the backup
+volume as the `firebird` container mounts it. Taking the backup therefore needs only the SYSDBA
+password and network access to the Service.
+
+The Job still mounts the backup PVC, but only to compress and prune the backups after the server has
+written them. Since that PVC is `ReadWriteOnce`, only pods on the Firebird pod's node can mount it, so
+the Job's pod has a required `PodAffinity` on `firebirdPodSelector` with the topology key
+`kubernetes.io/hostname` (`firebirdNodeTopologyKey`).
+
+gbak reads the whole database inside one snapshot transaction. Confirmed against the `3.0.14` and
+`4.0.3` images, with a database of about 550 MB under a constant stream of commits plus an open
+read/write transaction, it never puts the database into physical backup mode (`MON$BACKUP_STATE`
+stays 0), commit latency doesn't change, DDL isn't blocked during the backup, the restored copy holds
+the database as it was when the backup started, and three concurrent `-action_backup` calls on the
+same database all succeed and restore.
+
+That is why scheduled backups switched from nbackup (`-action_nbak`), which Kubebird 0.3.1 and
+earlier used. Concurrent `-action_nbak` calls on one database failed with "Database is already in the
+physical backup mode", or hung until the server restarted, so every frequency's Jobs had to be
+serialized with a shared `flock`. With gbak, no lock is taken any more (physical mode, below, still
+takes one).
+
+The script never backs up the security database, unlike the backup taken on deletion. Confirmed
+against the image, the server refuses to let it be backed up while it has it open, both locally
+("Database already opened with engine instance, incompatible with current") and through the Services
+API ("no permission for remote access to database", for `-action_backup` and `-action_nbak` alike).
+`backupDatabasesOffline` only gets around this by stopping the pod first, which a live, zero-downtime
+backup can't do. Since the script runs under `set -e`, attempting it anyway would fail every
+scheduled run, so the security database is only ever covered by the backup taken on deletion, never
+by `spec.backup.retention`.
+
+### File names and the timestamp claim
+
+Each frequency writes into its own directory, `scheduledBackupDir`: `<backup mount>/<frequency>`
+(e.g. `/var/lib/firebird/backup/hour`), a sibling of the `base` directory the backup taken on
+deletion uses, so the two never collide. Each database's backup is `<dir>/<database>-$TS.fbk`, where
+`$TS` is the UTC time the run claimed, rendered by `date -u +%Y%m%dT%H%M%SZ`
+(`scheduledBackupTimestampDate`). The format must stay in step with
+`scheduledBackupTimestampSedPattern`, which reads it back, and with the `"20060102T150405Z"` Go
+layout the unit tests use to build and parse such names. Being fixed width and most significant
+first, two such timestamps compare correctly as plain strings, which pruning relies on.
+
+The paths are computed without any state of Kubebird's own, and a timestamp per run makes every file
+name unique, so no cleanup is needed before a run. This replaced a count-based `-<n>` rotation, whose
+script computed its slot with `ls` and cleared it with `rm -f` from a Job that mounted no volumes:
+both ran against the Job's own empty filesystem, so the slot was always `1` and the server-side file
+was never removed, which made every second run fail.
+
+Runs need no serializing, but two of them must never share a `$TS`. `Forbid` only keeps one CronJob
+from overlapping with itself: different frequencies routinely fire at the same instant (hourly and
+daily at 00:00 UTC, for instance) and simply run side by side. Two runs of the same frequency can
+also start within the same second, when a Job is created from the CronJob by hand
+(`kubectl create job --from`) next to a scheduled one, which `Forbid` doesn't cover.
+
+So `scheduledBackupUniqueTimestampScript` claims the timestamp before using it. It creates the empty
+file `<dir>/.claim-$TS` (`scheduledBackupClaimPrefix`) under `set -C` (noclobber), which makes the
+shell open it with `O_EXCL`, so of several runs starting within the same second only one gets it. It
+deliberately doesn't use `mkdir`: the uutils coreutils `mkdir` on Ubuntu 26.04, the CI runner,
+reports success to every process racing to create the same directory, which let two runs share a
+claim (and one's exit remove the other's) and broke `TestScheduledBackupRunsConcurrently`. Having the
+claim, the run also checks that no backup file in the directory already carries the timestamp, nor a
+`pool-$TS` directory or a level 1 backup inside a pool (see "Physical and incremental mode"): a run
+that started and finished within the same second has already dropped its claim. If either check
+fails, the script waits a second and tries the next timestamp. An `EXIT` trap removes the claim when
+the script ends.
+
+### Pruning
+
+Once every backup of the run has succeeded, `scheduledBackupScript` appends
+`pruneScheduledBackupsScript`, which runs through the Job's mount of the backup PVC. It computes
+`CUTOFF=$(date -u -d "<n> <unit> ago" +%Y%m%dT%H%M%SZ)`, then goes through every `*.fbk`, `*.fbk.gz`,
+`*.nbk` and `*.nbk.gz` file in the frequency's directory. It extracts each file name's timestamp with
+`sed` (`scheduledBackupTimestampSedPattern`) and deletes the file with `rm -f` when
+`expr "$FTS" \< "$CUTOFF"`. A name that doesn't match the pattern yields no timestamp and is skipped,
+so nothing but scheduled backups is ever deleted. The pattern's `\.[fn]bk` also matches the `.nbk`
+files left by Kubebird 0.3.1 and earlier, so they expire under the same retention as the `.fbk` files
+that replaced them. `expr` is used rather than `[ \< ]` because it's POSIX, and the image's `sh` is
+`dash`.
+
+The same pass removes, with `rm -rf`, `.claim-<timestamp>` entries older than the cutoff: claims left
+behind by a run killed before its `EXIT` trap could run (e.g. by the active deadline's SIGKILL),
+whether files or the directories `:dev` builds before 0.4.0 created. Finally,
+`pruneExpiredPoolsScript` deletes incremental pools older than the cutoff (see below).
+
+Because the script runs under `set -e`, a failed backup exits before pruning, so a frequency whose
+runs keep failing never loses its older backups.
+
+### Compression
+
+`fbsvcmgr` has no compression option, so when `spec.backup.compress` is true (it defaults to false),
+`scheduledBackupScript` follows each `fbsvcmgr` call with `gzip -f <dst>` (`writeGzip`), run by the
+Job through its mount of the backup PVC, before pruning. gzip is the only compressor the
+`firebirdsql/firebird` image ships. Kubebird's own reconcile never execs into the pod or polls to
+compress anything. With `compress` false, scheduled backups stay plain `.fbk` files; pruning handles
+both suffixes either way. The backups taken on deletion, in `base/`, are never compressed.
+
+### Physical and incremental mode
+
+`spec.backup.mode.type: physical` replaces each `-action_backup` with a level 0 `-action_nbak`
+(`nbackupCommand`) into `<dir>/<database>-$TS.nbk`, gzipped too when `compress` is set. Since
+concurrent nbackup runs on one database still fail, physical mode brings back the shared lock: the
+script holds a `flock` on `scheduledBackupLockPath` (`<backup mount>/.scheduled-backup.lock`) for its
+whole run, taken before the timestamp claim. The lock works across the Jobs of every frequency
+because they all run on the Firebird pod's node and so share one kernel mount of the backup PVC, and
+the kernel releases it when a Job's shell exits, however it exits.
+
+`incremental: true` keeps a pool of backups per frequency, a level 0 plus level 1 backups taken
+against it, rendered by `incrementalBackupScript`. Two CEL rules guard it: it's only allowed with
+`type: physical`, and with at most one enabled retention frequency. Firebird always bases a level 1
+backup on the database's latest level 0, whichever frequency took it, so two frequencies would base
+their level 1 backups on each other's level 0. The user chose this restriction over nbackup's
+`-nbk_guid`, which only Firebird 4 and later have.
+
+A pool is a directory `<dir>/pool-<timestamp>` (`scheduledBackupPoolPrefix`), named after the run
+that started it, and the current pool is the newest one by name. The script starts a new pool,
+`pool-$TS`, when there is none, when the current one's timestamp is older than the retention
+(`POOL_CUTOFF`, computed once at the start of the run so a pool on the edge can't expire mid-run), or
+when any database's latest level 0 in `RDB$BACKUP_HISTORY` (queried with a remote `isql`) isn't the
+pool's own `<database>-level0.nbk`. The last case covers, for instance, a database restored with
+gbak, which leaves no backup history: confirmed against the image, a level 1 backup then fails
+outright with "Cannot find record for database ... backup level 0". A database that has a level 0 in
+the pool then gets a level 1 backup, `<database>-level1-$TS.nbk`, and one without gets its level 0.
+Only once every backup of the run has succeeded are the other pools deleted with `rm -rf`; under
+`set -e` a failed run leaves them alone, and the next run carries on with whatever the new pool holds.
+Expired single files in the directory are pruned as in the other modes.
+
+The backup history would otherwise grow by a row per run for as long as the database lives. On
+Firebird 4.0 and later (`canCleanBackupHistory`: the major version of `status.firebirdVersion` is at
+least 4), every level 0 backup also carries `nbackupCleanHistoryArgs`,
+`-nbk_clean_history -nbk_keep_rows 1`, which prunes `RDB$BACKUP_HISTORY` down to the level 0 just
+taken, the only one later level 1 backups are based on. Confirmed against the 4.0.3 image, a level 1
+backup works right after. While the version isn't detected yet, the history is left alone; detecting
+it updates the status, and the reconcile that triggers re-renders the CronJob. Firebird 3.0 can't
+prune the history: it has no Services API option for it, and, confirmed against the 3.0.14 image,
+even SYSDBA gets "DELETE operation is not allowed for system table RDB$BACKUP_HISTORY".
+
+In the non-incremental modes, `pruneExpiredPoolsScript` deletes pools older than the cutoff, so the
+pools left behind after switching away from incremental mode expire under the same retention as any
+other backup.
+
+### With an S3 destination
+
+The flow above is the one for a `local` destination. With an `s3` destination next to it, the backup
+container moves to the Job's init containers and an AWS CLI container uploads the frequency's
+directory once the backup has succeeded. With an `s3` destination and no `local` one, there is no
+backup PVC: the Job streams each backup straight into the bucket, with no volume and no pod affinity,
+and claims its timestamp with a conditional upload instead of a file. Physical mode needs a `local`
+destination. All of this is described in [S3 backup destination](s3-backups.md).
+
+### RBAC and ownership
+
+The CronJobs need the marker
+`+kubebuilder:rbac:groups=batch,namespace=kubebird-system,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete`,
+and the controller watches them with `Owns(&batchv1.CronJob{})`. Kubebird never touches the Jobs
+the CronJobs spawn, so there is no separate `jobs` marker.
+
+### Testing
+
+`internal/controller/instance_backup_schedule_test.go` is a plain Go test file (no Ginkgo, no
+envtest) covering the logic that needs no cluster. `TestParseRetention` checks every unit, empty and
+zero values as disabled, and malformed values rejected; `TestRetentionDateAgo` checks `dateAgo` per
+unit; `TestBackupFrequencySchedules` checks the schedule strings. `TestPruneScheduledBackupsScript`
+runs the rendered pruning snippet under `set -e` with `sh -c` against a real temporary directory
+holding a mix of expired and kept backups, compressed ones, legacy `.nbk` ones, names that don't
+follow the naming, and expired and kept claims (one of them a directory), with timestamps relative to
+the real clock since the script's own cutoff is; `TestPruneScheduledBackupsScriptEmptyDir` runs it
+on an empty directory, where every glob stays literal.
+
+`TestScheduledBackupUniqueTimestampScript` runs the claim against a directory already holding backups
+for the current second and the next two, another run's claim on the third, an incremental pool
+started on the fourth and a level 1 backup in it on the fifth: the `$TS` it settles on must be none of
+them, and its own claim must be gone once it exits. `TestScheduledBackupRunsConcurrently` starts
+three claim-plus-backup runs at once, each of which must succeed with its own file and leave no claim
+behind. `TestReconcileScheduledBackupsRemovesADisabledFrequencysCronJob` checks, against a fake
+client, that an existing CronJob is deleted once its retention is disabled. `TestScheduledBackupScript`
+and `TestScheduledBackupScriptCompress` check the rendered script without and with `compress` (gzip
+after each `fbsvcmgr` call, before pruning), including the claim coming before any `fbsvcmgr` call
+and no `flock` or `-action_nbak` left.
+
+For physical and incremental mode, `TestScheduledBackupScriptPhysical` checks the nbackup commands
+and the lock, `TestIncrementalBackupScript` runs the incremental snippet under `sh` with stub
+`fbsvcmgr` and `isql` on `PATH`, `TestIncrementalBackupScriptCleansHistory` checks that every level 0
+backup, and only those, prunes the history on Firebird 4.0 and later, and none does on 3.0 or before
+the version is known, and `TestPruneExpiredPoolsScript` covers pool expiry.
+
+`instance_controller_test.go`'s envtest `Context("When spec.backup.retention has a frequency enabled",
+...)` covers what needs an API server but no real pod: the `CronJob` `mutateScheduledBackupCronJob`
+builds, called directly to bypass the `mkdir` exec (its prune command, its only volume being the
+backup PVC, and its node pod affinity), and that a missing pod fails the reconcile cleanly instead of
+leaving an orphaned CronJob. For that, its `InstanceReconciler` gets a real `ClientSet` and
+`RestConfig` for the envtest API server (`kubernetes.NewForConfig(cfg)`), so the exec attempt gets a
+proper 404 instead of a nil-pointer panic. `Context("When validating spec.backup.mode", ...)` covers
+both CEL rules of incremental mode.
+
+The full round trip runs on Kind (see [e2e and envtest coverage](testing.md)). Since even the
+hourly schedule is far too slow for an e2e run, no spec waits for a real tick; they trigger runs with
+`kubectl create job --from=cronjob/<name>`, the way an operator forces an out-of-band backup.
+`instanceScheduledBackupSpecs` (`test/e2e/instance_scheduled_backup_test.go`) enables hourly
+retention with `compress: true` and checks the CronJob and its directory are created once the
+`Instance` is ready. It then triggers a run, waits for the Job to succeed and checks exactly one
+`.fbk.gz` file was written, for the database and never the security database. It plants a backup
+with a year-2000 timestamp and triggers a second run, which must succeed alongside the first and
+prune the planted file while both recent backups stay. Finally, unsetting `spec.backup.retention.hour`
+must remove the CronJob. `instanceScheduledBackupConcurrencySpecs`
+(`test/e2e/instance_scheduled_backup_concurrency_test.go`, run right after it) covers runs started at
+the same moment: side by side, without locking the database, with same-second timestamps claimed,
+and the backups' content afterwards. `instanceScheduledBackupIncrementalSpecs`, run for `4.0.3` and
+`5.0.4`, covers incremental mode.

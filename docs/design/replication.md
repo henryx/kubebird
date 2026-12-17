@@ -1,23 +1,548 @@
 # Read-only replicas
 
-> Cross-references such as "see 'Finalizer and deletion' below" or "step 10" name a section of the reconcile flow, which may be in another file of this directory: see [README.md](README.md) for the index.
-
 ## 11. Read-only replicas (`spec.replicas`, `spec.replication`)
 
-Read-only replicas through Firebird's own replication (4.0+), sync and async modes: the API, the primary side, the replica pods, seeding them, reseeding one that missed changes, and major upgrades with replicas (below). Still to come ([replication-research.md](replication-research.md), section 6): failover. Agreed with the user: `spec.replicas` (0-8, not counting the primary; `+kubebuilder:subresource:scale`, so `kubectl scale instance` works) and `spec.replication` (`mode` sync/async, default sync; `storage`, defaulting to `storage.primary`; `service` for `<name>-ro`; `async.archiveTimeoutSeconds`/`async.maxPendingSegments` (Firebird's `journal_segment_count`, default 64, minimum 1: user decision after the async Phase 0, since `0` behaves like 8 on 5.0.4)/`async.storage`, an RWX volume). CEL: `replicas > 0` refused when `version` starts with `3.` (a reconcile-time check from `status.firebirdVersion` is still to come, for tags like `latest`); `async` set exactly when `mode: async`; the effective mode (unset = sync) can't change while `oldSelf.replicas > 0`, a transition rule on `InstanceSpec`, since one on `ReplicationSpec` wouldn't run when `replication` was omitted before. `status.replicas` is the count of streaming replicas (the scale subresource's status path, and a printer column), per-replica details in `status.replication.replicas[]` (`Pending`/`Seeding`/`Streaming`/`Failed`), plus `status.replication.publishedDatabases`. Like `spec.service`, an omitted `replication.service` gets no CRD defaults (`omitzero`), so the controller must default it. envtest: `Context("When validating spec.replicas and spec.replication", ...)`.
+Kubebird can run read-only replicas of an `Instance`, kept up to date by Firebird's own replication
+(Firebird 4.0 and later), in either of Firebird's two modes: sync, where the primary pushes every
+change to each replica over the network, and async, where it ships journal segments through a shared
+volume. This section explains the API, what the primary and the replica pods are given, how a
+replica is seeded with a copy of the primary's databases, how databases dropped on the primary leave
+the replicas, how Kubebird notices a replica that missed changes and seeds it again, and how all of
+it is tested. Version changes with replicas, both within a major version (the ordered rollouts) and
+across one (the major upgrade), are described with the other version changes in
+[version-upgrades.md](version-upgrades.md). Failover is still to come
+([replication-research.md](replication-research.md), section 6).
 
-**Primary side** (`internal/controller/instance_replication.go`, sync mode only). Every Firebird fact below was confirmed against the 4.0.3 and 5.0.4 images with two containers (details in [replication-research.md](replication-research.md)):
+Every Firebird behaviour this section relies on was confirmed against the 4.0.3 and 5.0.4 images
+before the code relying on it was written, mostly with two containers standing in for the primary
+and a replica. The experiments, the designs considered and rejected, and the decisions taken along
+the way are recorded in [replication-research.md](replication-research.md), whose numbered sections
+the code comments cite.
 
-- `checkReplicationSupported` (in `reconcileInstance` after the major-upgrade step, before anything else is touched, like the downgrade refusal) refuses, while `spec.replicas > 0`: a detected `status.firebirdVersion` older than 4.0 (CEL only catches a `spec.version` starting with `3.`), and, in sync mode only, a SYSDBA password with any of `@#"{}` or leading/trailing spaces (`replicationPasswordUnsupportedChars`: `#` starts a comment, `"{}` make the line illegal, 4.0 splits `sync_replica` at the first `@`; quoting doesn't help; generated base64url passwords are always fine).
-- `replicationConfig` renders `/opt/firebird/replication.conf`: one `database = <path> { sync_replica = SYSDBA:<pw>@<pod>.<name>-replica.<ns>.svc/3050:<path> }` block per replicated database some replica holds (`replicatedDatabases`: the relocated security database's file name, then `status.databases`, all under the primary's data path; replicas keep the same paths), with one `sync_replica` per replica `replicaTargets` lists for it (the headless `<name>-replica` Service is section 3's): a `Streaming` replica for the databases in its `status.replication.replicas[].databases`, a `Seeding` one also for those the seed in progress (`status.replication.seed.replicas[].databases`) copies to it, nothing for `Pending`/`Failed`. Listing a seeding replica before its copy is done is deliberate: the primary's server only starts once the copy is ([replication-research.md](replication-research.md), section 4), so it streams right away, and finishing the seed renders the same file, leaving the pod alone. A database no replica holds yet (just created, or no replica at all) gets no block, so creating one doesn't restart the pod; a dropped one a replica still lists is left out. `status.replication.seedID` (random, never a counter: `status.replication` is cleared at `replicas: 0`, and a counter would match a marker an earlier seed left on the primary PVC) identifies the latest seed, in progress or finished, for the primary's pod template to carry; `status.replication.seed` is only set while one runs, from its start until the primary is ready again after the copy (`released` once the done marker is written). Covered by `TestReplicationConfigSeeding`. It lives in the owner-referenced `<name>-replication` Secret (it holds SYSDBA's password; `reconcileReplicationSecret`, created/updated while `replicas > 0`, deleted at 0 after a cache `Get`, hence `update;delete` on the `secrets` RBAC marker), mounted via `SubPath`, and hashed into `kubebird.github.io/replication-config-hash` on the pod template (`addReplicationToPodTemplate`): Firebird reads it only when a database is attached, which a running server may never do again, so a change restarts the pod.
-- Publication: `ALTER DATABASE ENABLE PUBLICATION` + `INCLUDE ALL TO PUBLICATION` (`replicationPublishScript`, idempotent, confirmed; `INCLUDE ALL` also auto-publishes tables created later, `RDB$AUTO_ENABLE = 1`). `reconcilePublications` (after `reconcileDatabases`) runs it over the server (`isql localhost:<path>`) for every `status.databases` entry not in `status.replication.publishedDatabases` and records them; `reconcileDatabases` drops a removed, created or restored database from that list (`forgetPublications`), so a new file is published again. The security database can't be published over the server ("no permission for remote access", alias or path), only embedded with no server running, so `security-database-init` runs `securityDatabasePublishScript` on every start while `replicas > 0` (after seeding it, under the same `set -e`); `reconcilePublications` records it once the ready pod runs the current template (`podTemplateRolledOut`). A published database with no (or an empty) `replication.conf` block replicates nothing and logs no error (confirmed). At `replicas: 0`, `status.replication` is cleared and the Secret, mount and init step go (one restart), but databases stay published (harmless).
-- Confirmed behavior that drives the rest of the plan (user decisions): with Firebird's defaults (`disable_on_error = true`, `report_errors = false`, kept), an unreachable sync replica doesn't fail the primary's commits (~5s on a DNS failure), but disables replication of that database until it's next attached afresh, and the replica silently misses what changed meanwhile: Kubebird must reseed any replica the primary's `replication.log` reports an error for. Seeding stops the primary's server for the copy (reads included; user decision, replacing an earlier plan of shutting each database with gfix, see [replication-research.md](replication-research.md), section 4). Replica pods must not set `FIREBIRD_ROOT_PASSWORD` (the entrypoint exits 1 on the read-only replica security database), and the replica's `security.db` alias needs `RemoteAccess = true`, since `sync_replica` connects to it remotely.
-- **Async mode** (`internal/controller/instance_replication_async.go`; Phase 0, design and user decisions in [replication-research.md](replication-research.md), "Async mode"; first run on real pods in the e2e spec, which found `asyncReplicationInitScript` chowning a journal root it never created when no database was journaled yet, i.e. before every first seed). Confirmed against 4.0.3 and 5.0.4: a replica deletes every segment it applies and keeps its progress in a `{<GUID>}` control file in its source directory, so replicas can't share one; online copies (`BEGIN BACKUP` + `nbackup -F`, or `nbackup -B 0`/`-R`) lose the header's replication sequence, so async seeds hold the primary like sync ones; a replica that was down catches up with no gap. `asyncReplicationConfig` (what `replicationConfig` returns in async mode, so the Secret, its mount and the config hash are shared with sync) has one block per database `asyncJournaledDatabases` lists (the same as sync's `replicaTargets`, so it only changes when a seed restarts the primary anyway): `journal_directory` on the primary PVC (`.kubebird-journal/<db>`, `replicationJournalDir`), `journal_archive_command` running `asyncArchiveScript` (`kubebird-archive.sh`, a second key of the `<name>-replication` Secret, mounted executable, `replicationArchiveScriptMode`, and hashed with the config, `replicationConfigHash`; the whole Secret is mounted as a directory at `replicationAsyncDir`, so its third key, `replicas`, the replica pod names from `spec.replicas`, unhashed, follows scaling without a restart), `journal_archive_timeout` and `journal_segment_count` from `async.archiveTimeoutSeconds`/`async.maxPendingSegments` (`asyncReplicationSettings`, defaulted). No password, so the SYSDBA password character check is sync-only. The script copies a segment into every `archive/<replica pod>/<db>/` on the replication volume holding a `.kubebird-receive` marker (`replicaReceiveMarkerName`, written by the replica side), through a hidden `.tmp` file renamed into place (a replica ignores hidden files), skipping a copy already there; a failure fails the command, which Firebird retries. It deletes (best effort) the directory of any replica missing from `replicas` (scaled away), so nothing piles up there; without a readable list it deletes nothing. A failed copy fails the command at once, never pausing or retrying in the script: commits wait for the archiver to go through the waiting segments, so a pause is paid once per segment by every commit (confirmed against 4.0.3 and 5.0.4 on images built 2026-12-08: a 1s pause made commits take up to ~20s with 20 segments waiting, 20s of retries ~90s; failing at once, 0.2s). The cost is the log: Firebird 5.0 retries a failed command in a tight loop, logging each failure (80 MB of `replication.log` in 15 minutes of the replication volume being unavailable), so the operator trims the log (below). Firebird runs as root in the image (and Kubebird's pods), so on an NFS replication volume what matters is root squashing, not uid 84. Firebird creates neither the journal nor the archive directory (a missing one is an `ERROR` and commits made meanwhile are never journaled), so `security-database-init` runs `asyncReplicationInitScript` (`mkdir -p`/`chown firebird`, the archive root included), with the replication volume mounted (`addAsyncReplicationToPodTemplate`, which also mounts it at `replicationDataMountPath` in the `firebird` container). The `<name>-replication` PVC (`reconcileReplicationPVC`, from `reconcilePVCs`; `ReadWriteMany` through `reconcilePVCWithAccessMode`, size and class from `async.storage`, create-only, not owner-referenced) exists while `asyncReplication`, deleted otherwise (cache `Get` first) and on the Instance's deletion (`releaseReplicationStorage`, after `releasePrimaryAndShadowStorage`; not on a major upgrade). Replica side (same file): each replica mounts its own `archive/<pod>/` of the replication volume at `replicationDataMountPath` (`subPathExpr` on a downward API `POD_NAME`, into `replica-seed` and `firebird`), and a `replication.conf` with a `journal_source_directory` per database file the replica holds, which `replicaSeedScript(true)` (`replicaAsyncSeedScript`'s `async_dirs`, the last init container, so right before the server starts, on both its paths) writes onto the replica's data PVC (`replicaReplicationConfFileName`, `.kubebird-replication.conf`, through a temporary file) and the `firebird` container mounts with `subPath`, creating each directory (`chown firebird`; a block whose directory is missing logs an `ERROR` every ~30s). It used to be a key of the `<name>-replica-aliases` ConfigMap rendered from `status.databases`: a ConfigMap mounted with `subPath` is never updated, and the replica pods are created with the Instance, before its database, so CI found a replica (2 legs of 6) whose server started without `repl.fdb` and silently never applied its segments; the e2e spec now checks the replica's file. Replicas only read it when they start, which seeding a database into one does (the pod is deleted). The replicas' `databases.conf` is still a `subPath` of that ConfigMap, with the same staleness for aliases on a replica's first start; when not seeded, first removes the directories of databases the replica has no file of (stale ones from an earlier replica of the same name; a partial seed keeps the others' pending segments and markers); and, installing each file of the manifest, empties its directory and writes `.kubebird-receive`, while the primary is still held, so no segment is missed or applied twice. `replicaDropScript` takes the source directory as `$3` in async mode: marker and segments removed, the directory kept (the running replica still lists it until it restarts). Missed changes (same file and `instance_replication_log.go`): on the primary's log, `transientAsyncLogError` drops archive command failures ("Unexpected result (256) while executing journal archive command: ..."; the segment waits and is retried), so what's left is, once `maxPendingSegments` segments wait, "Out of available space in journal segments" then "Replication is stopped due to critical error(s)" (confirmed on 4.0.3 and 5.0.4, each with the database's `Database:` line, repeated on every later attachment), which name no host, so `applyReplicationLogErrors` marks every replica the database is sent to. Each replica's own `replication.log` is kept on its data PVC (`replicationLogInitScript` in its `security-database-init`, mounted like the primary's), read by `reconcileReplicaLogs` (in `reconcileReplicas` after `reconcileReplicationLog`, async only) from every replica whose server runs, through `readReplicationLog` (shared with the primary), from `status.replication.replicas[].logOffset`; any error there goes through `markMissedChanges` (the per-replica rules `applyReplicationLogErrors` uses: `Streaming` or a released `Seeding` → `Failed`, an unreleased `Seeding` target widened to every database). Once a log (primary's or replica's) reaches `replicationLogTrimSize` (16 MiB), the reader trims it right after a read (`trimReplicationLog`, `replicationLogTrimScript`): only the unread part is kept, rewritten in place (`cat >`, since the file is bind-mounted into the `firebird` container), dropping failing archive commands' entries on an async primary (`mawk` paragraph mode, in both images), and reading goes on from offset 0; lines Firebird appends during the rewrite are lost (user decision, over a spool or a pause). A read that stops at `replicationLogReadLimit` (1 MiB; reads go on every `waitRequeueInterval`, 5s, so ~200 KB/s against the flood's ~90 KB/s) ends at an entry boundary, so an error is never parsed without its database. The async seed script appends a `replicaLogSeededPrefix` line (`Kubebird: installed a seeded copy of <db>`) for every database it installs, and `parseReplicaReplicationLog` drops the errors about that database logged before it: they're about the copy it replaced, which would otherwise fail a reseeded replica again. Tests: `instance_replication_async_log_test.go` (the primary's async log with real 4.0.3 entries, the replica log parser around an install line, `reconcileReplicaLogs`: a serving `Streaming` replica failed, a held one not read, an entry read once, nothing in sync mode); `instance_replication_async_log_test.go` also runs the trim script (same file kept, unread part only, archive failures filtered) and checks a reconcile trimming past the size and reading on from 0; `instance_replication_async_test.go` runs the archive script under `sh` (marked replicas only, no `.tmp` left, retries, no replica, a failed copy, a scaled away replica's directory deleted), the async seed script (stale directory removed, installed databases marked, an unseeded one's directory empty, a seeded restart keeping pending segments and creating new directories) and the drop script, and covers both configs, the init script, both pod templates, the Secret (replica list unhashed) and the PVC's lifecycle. All three rendered scripts were also run under dash in the 5.0.4 image.
-- **Replica side** (`internal/controller/instance_replica.go`, `reconcileReplicas` after `reconcilePublications`): while `replicas > 0`, a `<name>-replica` StatefulSet (`mutateReplicaStatefulSet`; `replicas: spec.replicas`, `Parallel` pod management so a replica waits for its own seed and not the ones before it, a `data` volumeClaimTemplate mounted at the primary's data path so every database keeps its path, sized by `replication.storage` or else `storage.primary`, with `persistentVolumeClaimRetentionPolicy` Delete/Delete; selector, pod management and claim templates only set on creation, as they're immutable), pods labelled `app.kubernetes.io/component: firebird-replica` (`replicaPodSelector`, so neither the primary's Service nor `firebirdPodSelector` matches them). Its pods don't set `FIREBIRD_ROOT_PASSWORD` (confirmed: the entrypoint exits 1 on a read-only replica security database; SYSDBA's password arrives through the replicated security database), keep `FIREBIRD_CONF_SecurityDatabase`, and get their own `security-database-init` (`replicaSecurityDatabaseInitScript`: the image default when there's none, which seeding replaces), then a `replica-seed` init container (`replicaSeedScript`, with `FIREBIRD_CONF_SecurityDatabase`). Probes (user decision): TCP liveness on 3050, and readiness on `replicaSeededMarker` (`/var/lib/firebird/data/.kubebird-replica-seeded`, written by seeding), so `<name>-ro` only routes to seeded replicas. Plus a `<name>-replica-aliases` ConfigMap (`aliasesConfig(instance, true)`: the primary's aliases with `security.db` at `RemoteAccess = true`, since `sync_replica` connects to it remotely), the headless `<name>-replica` Service (`PublishNotReadyAddresses`, for the DNS names in `replicaHost`) and `<name>-ro` (`replication.service`, defaulting like `spec.service`), and `spec.affinity` copied in. `syncReplicaStatuses` keeps one `status.replication.replicas` entry per pod (new ones `Pending`, existing states kept, entries beyond the count dropped) and `status.replicas` at the number of `Streaming` ones. Then `dropReplicaDatabases` and `reconcileReplicaSeed` (below). At `replicas: 0`, `deleteReplicaResources` deletes them (cache `Get` first), the StatefulSet taking its PVCs along. Nothing else lists pods or StatefulSets by `labelsForInstance` alone, so the replicas don't leak into existing flows.
-- **Seeding** (`internal/controller/instance_replica_seed.go`, user decisions; plan and Phase 0 findings in [replication-research.md](replication-research.md), section 4): a seed holds the primary and every target replica in a `replica-seed` init container while the operator copies the database files between them over `execRelay`. On the primary it runs after `security-database-init`, so with no server running a raw copy of every file (security database included) is consistent and keeps the database GUID, and its server only starts once the replicas hold their copies, with a `replication.conf` already listing them (`replicaTargets`). The scripts: `primaryReplicaSeedScript(seedID)` removes other seeds' `.kubebird-seed-done-<id>` markers and waits for its own (a restart after the seed finds it and goes straight on); `replicaSeedScript` goes straight on when `replicaSeededMarker` exists (the operator removes it to seed again), else waits for `.kubebird-seed/complete` (the manifest, one file name per line, written by the operator only once every `<file>.partial` checksum matched and was renamed), then per file: `mv` into place, `chown firebird:firebird`, `gfix -kill` with its failure ignored (a copy whose shadow file is missing fails the first attach, which drops the shadow, confirmed against 4.0.3 and 5.0.4) and `gfix -replica read_only`, then the marker, holding the seed's ID (copied from `.kubebird-seed/.seed-id`, `replicaSeedIDName`, before the seed directory goes), so the operator tells a replica this seed installed from an older one. Every step can run again, so a container stopped midway resumes.
-  - Driving it (`reconcileReplicaSeed`, every step read back from the pods so an operator restart resumes): `startReplicaSeed` waits for the primary to be rolled out (`podTemplateRolledOut`) with every spec database created and every replicated database published, and no upgrade; then every replica needing a seed (`Pending`/`Failed`/a `Seeding` one without a seed: every replicated database; `Streaming`: the ones it lacks, `replicaSeedDatabases`) whose pod is up (`seedPodStateOf`: held in `replica-seed`, or its `firebird` container started; never one still starting, which would hold the primary for a pod that may never come) becomes a target (`Seeding`), with a new random `seedID`. `addReplicaSeedToPodTemplate` then adds the primary's `replica-seed` init container (after `security-database-init`) and the `kubebird.github.io/replica-seed-id` annotation while `replicas > 0` and a `seedID` is set, so the primary restarts into the copy window. `driveReplicaSeed`: waits for the primary held for this seed; restarts each serving target whose marker isn't this seed's (`restartReplicaForSeed`: marker removed, pod deleted), but only once the primary is held, since a streaming target restarted while the primary takes writes would miss them in the databases it keeps; with every remaining target held, `startSeedRunIfNeeded` starts a `seedRun` goroutine for those without a manifest (`copySeed`: `replicaSeedPrepareScript`, then, for a full seed (every replicated database, `seedCopy.fullSeed`; a partial one never includes the security database), `replicaSeedCleanScript` removing every non-hidden regular file from the held replica's data directory that isn't one of them (e.g. a database dropped while the replica was `Failed` and never ready; done through exec rather than in the replica's own init script, since changing that script changes the replica pod template and restarts every replica on operator upgrade, `TestCopySeedRemovesStaleDatabases` and the e2e reseed step's planted `stale.fdb`), per file the primary's sha256, skipped when the replica's verified copy matches, `execRelay` into `<file>.partial` with a live byte counter, `replicaSeedVerifyScript` renaming it only when its sha256 matches, then `replicaSeedManifestScript` writing the ID and, through a temporary file, the manifest), its progress reported in the replicas' messages, a failure retried after `replicaSeedRetryDelay` (30s), and its end triggering a reconcile through `seedEvents` (`source.Channel`); once every target is ready with this seed's marker, it `touch`es the done marker and `releaseReplicaSeed` records `status.replication.seed.released`; the targets stay `Seeding` until the primary's pod is ready (user decision), when `finishReplicaSeedOnceServing` reads their markers and `finishReplicaSeed` sets them `Streaming` with their databases (any target without this seed's marker `Failed`, one already `Failed` kept so), clearing `seed`. A primary found serving for this seed without `released` recorded (done marker written, status not updated) is released the same way. Targets scaled away, and databases dropped since the seed started, leave the seed. `releaseStaleSeedHold` (in `reconcileInstance`, after the StatefulSet) deletes a primary pod held for a seed that isn't the current one (e.g. `replicas: 0` mid-seed): with `OrderedReady`, the StatefulSet controller never rolls an update onto a pod that isn't ready. The replicas are only reported `Streaming` once the primary's pod is ready (its TCP probe; isql may answer a moment later).
-  - Pod watch: nothing changes in a StatefulSet's status when a pod that isn't ready reaches an init container, so the controller watches pods (`findInstanceForPod`: the `firebird` and `firebird-replica` components only, mapped through `kubebird.github.io/instance`). Without it, found by e2e, a replica first seen still starting was never seeded.
-  - Dropped databases (user decision): a database removed from `spec.databases` stays in a replica's `databases` until `dropReplicaDatabases` drops it there, once the replica's pod is ready, through its server (`replicaDropScript`: `gfix -shut single -force 0`, status ignored, then `DROP DATABASE` over `localhost:`, skipped when the file is gone). Confirmed against 4.0.3 and 5.0.4: a `read_only` replica accepts `DROP DATABASE` as is, but not while anything is attached ("object ... is in use"), and a repeated shutdown fails ("Target shutdown mode is invalid") while the drop then works. A database created or restored on the primary leaves every replica's list (`forgetReplicaCopies`, in `reconcileDatabases`), so it's seeded again over an older copy; a full reseed keeps the names still to drop. `forgetReplicaSeed` clears `status.replication.seedID`/`seed` for a fresh primary PVC (user decision: the major upgrade's move to `Restoring`; a recreated Instance starts with an empty status anyway), which holds no done marker. Testing: `instance_replica_seed_test.go` runs both scripts under `sh` with stub `gfix`/`chown` on `PATH` and the data path moved into a temp dir (waiting, stale markers, resuming after a failed `gfix`, manifests with paths, hidden or missing files), and `TestMajorUpgradeForgetsReplicaSeed`. Both rendered scripts were also run in the 4.0.3 and 5.0.4 images (dash, real `gfix`).
-- **Missed changes** (`internal/controller/instance_replication_log.go`; [replication-research.md](replication-research.md), section 5). Confirmed against 4.0.3 and 5.0.4: a sync replica the primary can't reach (name not resolving, nothing listening, gone while attached) doesn't fail the commit, but the primary appends an entry to `/opt/firebird/replication.log` (fixed path, no setting) — blocks separated by an empty line, `Database: <path>` then `ERROR: Unable to complete network request to host "<replica host>".` plus continuation lines — and the next attachment replicates again without what changed meanwhile (a gap). Apply conflicts are only `WARNING`s in the replica's own log. While `replicas > 0`, `security-database-init` creates `.kubebird-replication.log` on the primary PVC (`replicationLogInitScript`: touch, chown, chmod, since a `subPath` of a missing file becomes a directory) and `addReplicationToPodTemplate` mounts it over the log's path, so it survives a restart and is readable from the primary's `replica-seed` container too. `reconcileReplicationLog` (in `reconcileReplicas`, after `syncReplicaStatuses`, before the drop and seed steps) execs `replicationLogReadScript` into the ready primary's `firebird` container or its held `replica-seed` one (neither: skipped, since no server writes meanwhile) from `status.replication.logOffset` (`LogOffset`; reset to 0 when the log is shorter, i.e. a fresh PVC, and by `forgetReplicaSeed`), whole lines only, up to `replicationLogReadLimit` (more left: `waitingError`, so a seed never starts on a stale read). `parseReplicationLog` keeps `ERROR` entries; `replicasForLogError` maps the quoted host to a replica (another host, e.g. one scaled away: ignored; no host: every replica `replicaTargets` sends the database to); `applyReplicationLogErrors`: `Streaming` → `Failed` (stamping `failedAt`; `startReplicaSeed` reseeds it in full, clearing it). A `Failed` replica with `failedAt` stays in `replicaTargets` for its databases (a released `Seeding` one set `Failed` keeps its seed's too), so the seed lists the same replicas and only the hold restarts the primary: one restart instead of two (user request, 2026-12-16; `TestMissedChangesRestartPrimaryOnce`, and the e2e reseed step checks the primary's StatefulSet gains exactly one ControllerRevision, `primaryRevision`). `detachUnreachableReplicas` (in `reconcileReplicas`, after the fence) clears `failedAt`, leaving it out of `replication.conf` (a restart), once it's older than `replicaRejoinTimeout` (3 minutes) and the replica's server isn't running nor held for a seed (`replicaServerRunning`): each fresh attachment on the primary tries to reach a listed replica, up to ~5s when its name doesn't resolve. `failReplicasForUpgrade` and a seed's unseeded target set `Failed` without `failedAt`, so they leave `replication.conf` as before; `Seeding` → its seed target widened to every database, its kept list emptied (the error predates the primary's hold, and the log is read before every seed step, so before any copy), or, once the seed is `released` (the primary serves again, the copy installed), `Failed` like a `Streaming` one; `Pending`/`Failed` ignored. `fenceFailedReplicas` then removes the seeded marker from every ready `Failed` replica, so its readiness probe drops it from `<name>-ro`. Nothing signals a new entry, so `Reconcile` requeues while `replicas > 0` (`replicationLogPoll`) after `InstanceReconciler.ReplicationLogPollInterval`, set from the manager's `--replication-log-poll-interval` flag (`cmd/main.go`, default `DefaultReplicationLogPollInterval` = 30s, below 1s refused at startup; zero, as in tests, means the default; with the chart, through `manager.args`). Tests: `instance_replication_log_test.go` (real log samples, the read script under `sh`, attribution, a released seed's target set `Failed`, reading from a held primary, a long log, fencing, the mount); e2e: the spec deleting a replica's pod under writes.
-- Not done yet: the `kubebird.github.io/role` labels (not needed until failover, since the replicas' `app.kubernetes.io/component: firebird-replica` keeps them out of the primary's Service and `firebirdPodSelector`).
-- Testing: `instance_replication_test.go` (plain, fake client) covers `replicationConfig`, `checkReplicationSupported`, the pod template (no trace without replicas, a seeding replica not changing the hash, a streaming one changing it), `reconcileReplicationSecret` (owner reference, deleted at 0), `reconcilePublications` without exec (the security database only recorded once rolled out, status cleared at 0), `forgetPublications`, and runs `securityDatabasePublishScript` under `sh` with a stub `isql` (embedded, no password, failure stops the script). `instance_replica_test.go` (plain, fake client) covers the replica StatefulSet (no `FIREBIRD_ROOT_PASSWORD`, probes, claim template from `storage.primary` or `replication.storage`, immutable fields kept on update, affinity), the aliases (`RemoteAccess` true only for replicas) and both Services, `reconcileReplicas` (statuses kept across scaling, everything deleted at 0; spec changes must be stored with `Update`, since the fake `Status().Update` reads the stored spec back) and runs `replicaSecurityDatabaseInitScript` under `sh`. `instance_replica_seed_driver_test.go` drives seeds on a fake client with every exec run on this machine against a temporary directory per pod (`podFS`, the data path moved there): a whole seed (start, primary template, copy, the real `replicaSeedScript` installing it, resuming without copying again after an operator restart, the release staying `Seeding` until the primary is ready, finish), a database added to a streaming replica, `copySeed` reusing verified copies and never renaming a corrupt one, what keeps a seed from starting, finishing after the window (released first, finished once the primary is ready), a target `Failed` after the release kept so, `replicaSeedInProgress`, scaled-down targets, `releaseStaleSeedHold`, `dropReplicaDatabases` with stub `gfix`/`isql`, and `findInstanceForPod`. e2e: `instanceReplicationSpecs`.
+### The API
+
+Two fields of `InstanceSpec`, agreed with the user, configure replication. `spec.replicas` is the
+number of read-only replicas, not counting the primary, from 0 (the default, which disables
+replication) to 8. The CRD declares the scale subresource on it
+(`+kubebuilder:subresource:scale`, with `status.replicas` as its status path), so
+`kubectl scale instance <name> --replicas=<n>` works. `spec.replication` configures how the replicas
+are kept up to date, and only takes effect while `spec.replicas` is greater than 0. Its `mode` is
+`sync` (the CRD default) or `async`. Its `storage` is each replica's own data volume, defaulting to
+the class and size of `storage.primary`. Its `service` configures the `<name>-ro` Service clients
+read from. Like `spec.service`, an omitted `replication.service` gets no CRD defaults (it's
+`omitzero`), so the controller applies `spec.service`'s defaults itself (`ClusterIP`, port 3050).
+Its `async` block is for async mode only: `archiveTimeoutSeconds` (default 60, minimum 1) is how long
+a partly filled journal segment waits before it's archived, `maxPendingSegments` (Firebird's
+`journal_segment_count`, default 64) is how many segments may wait on the primary's volume while the
+replication volume is unavailable, and `storage` is the `<name>-replication` volume, which needs a
+`ReadWriteMany` StorageClass. `maxPendingSegments` has a minimum of 1, a user decision taken after
+the async Phase 0, since `0`, documented as unlimited, behaves like 8 on 5.0.4.
+
+CEL rules guard the combinations Firebird can't run. `replicas` greater than 0 is refused when
+`version` starts with `3.`, since Firebird 3 has no replication. `replication.async` must be set
+exactly when `mode` is `async`. And the effective mode (an unset mode counting as `sync`) can't change
+while the old object's `replicas` is greater than 0. That last rule is a transition rule on
+`InstanceSpec` rather than on `ReplicationSpec`, because a rule on `ReplicationSpec` wouldn't run
+when `replication` was omitted from the old object. All of them are covered by the envtest
+`Context("When validating spec.replicas and spec.replication", ...)` in
+`instance_controller_test.go`.
+
+The CEL rule on `version` can't see through a tag such as `latest`, so `checkReplicationSupported`
+(in `reconcileInstance`, right after the major-upgrade step and before anything else is touched,
+like the downgrade refusal) refuses, while `spec.replicas` is greater than 0, a server whose detected
+`status.firebirdVersion` is older than 4.0. It ignores a detected version of another major version
+than `spec.version` (`detectedVersionStale`), which is the old server's during a version change, so a
+3.x Instance can be upgraded to 4.x with `replicas` added at once. In sync mode, it also refuses a
+SYSDBA password containing any of `@#"{}` (`replicationPasswordUnsupportedChars`) or leading or
+trailing spaces, since the password goes into `replication.conf`, which can't hold it: `#` starts a
+comment, `"{}` make the line illegal, Firebird 4.0 splits `sync_replica` at the first `@`, and quoting
+doesn't help. The passwords Kubebird generates (base64url) are always fine. Async mode puts no
+password in its configuration, so the check doesn't apply there.
+
+`status.replicas` is the number of replicas currently streaming, and the `REPLICAS` printer column.
+The details are in `status.replication`: `replicas[]` has one entry per replica pod with its state
+(`Pending`, `Seeding`, `Streaming` or `Failed`), the databases it holds (by file name, the security
+database included), a message, and, for the mechanisms described below, `logOffset` and `failedAt`.
+`publishedDatabases` lists the databases published on the primary, `seedID` and `seed` describe
+seeding, `logOffset` how far the primary's `replication.log` has been read, and `rollout` a version
+change with sync replicas in progress (see [version-upgrades.md](version-upgrades.md)).
+
+### Where replication fits in the reconcile
+
+Replication touches the primary's pod template and adds steps after the databases are provisioned.
+In `reconcileInstance`, `checkReplicationSupported` and `reconcileReplicationSecret` run before the
+primary's own resources; `mutateStatefulSet` adds replication to the primary's pod template;
+`releaseStaleSeedHold` runs right after the StatefulSet; then, after `reconcileDatabases`,
+`reconcilePublications` and `reconcileReplicas` (through `reconcileReplicasWithPhase`, which sets the
+`Seeding` or `Upgrading` phase as soon as it returns). `reconcileReplicas` itself runs these steps in
+order, each described in the sections below:
+
+| Step | What it does |
+| --- | --- |
+| `<name>-replica-aliases`, `<name>-replica`, `<name>-ro` | the replicas' `databases.conf` and both Services |
+| `fenceBeforeMajorChange` | fences `Failed` replicas before their StatefulSet moves to another major version (see [version-upgrades.md](version-upgrades.md)) |
+| `mutateReplicaStatefulSet` | the replica pods |
+| `syncReplicaStatuses` | one `status.replication.replicas` entry per pod |
+| `reconcileReplicationLog`, `reconcileReplicaLogs` | missed changes, from the primary's log and (async) the replicas' own |
+| `fenceFailedReplicas`, `detachUnreachableReplicas` | take `Failed` replicas out of `<name>-ro`, and out of `replication.conf` after a while |
+| `dropReplicaDatabases` | databases dropped on the primary |
+| `labelReplicaVersions`, `reconcileVersionRollout` | version label and rollouts (see [reconcile-flow.md](reconcile-flow.md), step 6a, and [version-upgrades.md](version-upgrades.md)) |
+| `reconcileReplicaSeed` | start or drive a seed |
+
+With `spec.replicas` at 0, `reconcileReplicas` instead stops any copy in progress and deletes the
+replica side (`deleteReplicaResources`).
+
+### The primary: replication.conf
+
+`internal/controller/instance_replication.go`. The primary's replication is configured by
+`/opt/firebird/replication.conf`, which `replicationConfig` renders. In sync mode it has one
+`database = <path> { ... }` block per replicated database some replica holds, with one
+`sync_replica = SYSDBA:<password>@<pod>.<name>-replica.<namespace>.svc/3050:<path>` line per replica
+receiving it. The databases are those `replicatedDatabases` returns: the relocated security database's
+file name, then every entry of `status.databases`, all in the primary's data directory; the replicas
+keep the same paths. Each replica is reached through the headless `<name>-replica` Service
+(`replicaHost`; [replication-research.md](replication-research.md), section 3).
+
+Which replicas a database is sent to comes from `replicaTargets`. A `Streaming` replica receives the
+databases it holds (`status.replication.replicas[].databases`); a `Seeding` one also those the seed in
+progress copies to it (`status.replication.seed.replicas[].databases`); a `Failed` replica that
+missed changes (with `failedAt` set) keeps receiving the databases it held until it's seeded again or
+detached (see "Missed changes"); a `Pending` replica, or a `Failed` one without `failedAt`, receives
+nothing. Listing a seeding replica before its copy is done is deliberate: the primary's server only
+starts once the copy is ([replication-research.md](replication-research.md), section 4), so the
+replica streams right away, and finishing the seed renders the same file, leaving the primary's pod
+alone. A database no replica holds yet (just created, or with no replica at all) gets no block, so
+creating one doesn't restart the pod either, and a database dropped from `status.databases` is left
+out even while a replica still lists it. `TestReplicationConfigSeeding` checks these properties.
+
+Firebird reads `replication.conf` only when a database is attached, which a running server may never
+do again, so a change has to restart the pod. The file lives in the owner-referenced
+`<name>-replication` Secret, since in sync mode it holds SYSDBA's password. `reconcileReplicationSecret`
+creates or updates it while `spec.replicas` is greater than 0 and deletes it at 0, after looking it up
+in the cache so an Instance that never had replicas costs no API call; hence `update` and `delete` on
+the `secrets` RBAC marker. `addReplicationToPodTemplate` mounts it over
+`/opt/firebird/replication.conf` with a `subPath`, and stamps the pod template with its hash
+(`replicationConfigHash`, in the `kubebird.github.io/replication-config-hash` annotation), so any
+change restarts the pod. Async mode renders its own configuration through the same function (see
+"Async mode"), so the Secret, the mount and the hash are shared between the two modes.
+
+### Publishing the databases
+
+A database only replicates once it's published: `ALTER DATABASE ENABLE PUBLICATION` and
+`ALTER DATABASE INCLUDE ALL TO PUBLICATION` (`replicationPublishScript`), both idempotent (confirmed).
+`INCLUDE ALL` also publishes tables created later (`RDB$AUTO_ENABLE = 1`). `reconcilePublications`,
+which runs after `reconcileDatabases` once the primary's pod is ready, runs it through the server
+(`isql localhost:<path>`, the password passed through `execInPodWithSecrets`) for every
+`status.databases` entry not yet in `status.replication.publishedDatabases`, and records them there.
+`reconcileDatabases` removes a dropped database, and one it has just created or restored, from that
+list (`forgetPublications`), so a new file is always published again.
+
+The security database can't be published through the server ("no permission for remote access",
+by alias or by path), only embedded, with no server running. So while `spec.replicas` is greater than
+0, `security-database-init` (see [reconcile-flow.md](reconcile-flow.md), step 2) runs
+`securityDatabasePublishScript` on every start, after seeding the security database and under the
+same `set -e`, and `reconcilePublications` records it once the ready pod runs the current pod
+template (`podTemplateRolledOut`). A published database with no block in `replication.conf`, or an
+empty one, replicates nothing and logs no error (confirmed), which is what makes publishing every
+database harmless.
+
+At `spec.replicas: 0`, `reconcilePublications` clears `status.replication`, and the Secret, the mount
+and the init step go away, restarting the pod once. The databases stay published, which is harmless.
+
+### The replica pods
+
+`internal/controller/instance_replica.go`. While `spec.replicas` is greater than 0,
+`reconcileReplicas` (after `reconcilePublications`) keeps a `<name>-replica` StatefulSet
+(`mutateReplicaStatefulSet`) of that many read-only Firebird servers. Its pod management is
+`Parallel`, so a replica waits for its own seed rather than for the replicas before it. Each pod has
+its own PVC from a `data` volumeClaimTemplate, mounted at the primary's data path so every database
+keeps its path, sized by `replication.storage` or else `storage.primary`, with a
+`persistentVolumeClaimRetentionPolicy` of `Delete` on both deletion and scale-down, since a replica's
+data is only a copy of the primary's. The selector, the pod management policy and the claim
+templates are immutable, so they're only set when the StatefulSet is created: a later change to
+`replication.storage`, like one to `storage.primary`, doesn't resize anything. The pods are labelled
+`app.kubernetes.io/component: firebird-replica` (`replicaPodSelector`), so neither the primary's
+Service nor `firebirdPodSelector` (which the scheduled backups' pod affinity uses) matches them, and
+nothing else in the controller lists pods or StatefulSets by `labelsForInstance` alone, so the
+replicas don't leak into existing flows. `spec.affinity` is copied into their pod template as into the
+primary's.
+
+The replica pods don't set `FIREBIRD_ROOT_PASSWORD`: the image's entrypoint exits 1 when it tries to
+change SYSDBA's password in a read-only replica security database (confirmed), and SYSDBA's password
+reaches the replicas through the replicated security database anyway. They keep
+`FIREBIRD_CONF_SecurityDatabase`, and have their own `security-database-init`
+(`replicaSecurityDatabaseInitScript`), which copies in the image's default security database when
+there's none yet, to be replaced by seeding, followed by a `replica-seed` init container
+(`replicaSeedScript`, with `FIREBIRD_CONF_SecurityDatabase` too; see "Seeding a replica"). Their
+probes are a user decision: a TCP liveness probe on port 3050, and a readiness probe on
+`replicaSeededMarker` (`/var/lib/firebird/data/.kubebird-replica-seeded`, written by seeding), so
+`<name>-ro` only routes to seeded replicas.
+
+Next to the StatefulSet, `reconcileReplicas` keeps three objects. The `<name>-replica-aliases`
+ConfigMap holds the replicas' `databases.conf` (`aliasesConfig(instance, true)`): the primary's
+aliases, but with the `security.db` alias at `RemoteAccess = true`, since `sync_replica` connects to
+a replica's security database remotely (confirmed: refused otherwise). The headless `<name>-replica`
+Service gives each replica pod the DNS name `replicaHost` renders, with `PublishNotReadyAddresses`,
+since a replica is reached while it's being seeded, before its readiness probe passes. And `<name>-ro`
+(`replication.service`) load-balances clients across the ready replicas.
+
+`syncReplicaStatuses` then keeps one `status.replication.replicas` entry per pod: a new pod's entry
+starts `Pending`, an existing entry keeps its state, and entries beyond the count are dropped.
+`status.replicas` follows the number of `Streaming` ones. At `spec.replicas: 0`,
+`deleteReplicaResources` deletes the StatefulSet, both Services and the ConfigMap (each looked up in
+the cache first), the StatefulSet taking its PVCs along, and sets `status.replicas` back to 0.
+
+### Seeding a replica
+
+`internal/controller/instance_replica_seed.go`; the plan, the Phase 0 findings and the user decisions
+behind it are in [replication-research.md](replication-research.md), section 4. A replica starts with
+no database and the image's default security database, and only serves once it holds a copy of each
+of the primary's databases. Firebird needs that copy to be physical, keeping each database's GUID,
+and taken while nothing changes. Online copies (`BEGIN BACKUP` with `nbackup -F`, or `nbackup -B 0`
+and `-R`) lose the replication sequence in the database header (confirmed for async mode), and
+seeding while the primary keeps writes flowing would leave a gap. So a seed holds the primary and
+every target replica in a `replica-seed` init container while the operator copies the database files
+between them over `execRelay` (see [reconcile-flow.md](reconcile-flow.md), step 4). The primary's
+`replica-seed` runs after `security-database-init`, so its server isn't running and a raw copy of
+every file, the security database included, is consistent and keeps its GUID; its server only starts
+once the replicas hold their copies, with a `replication.conf` already listing them (`replicaTargets`),
+so no write is missed. A replica's `replica-seed` installs the copies before its own server starts,
+which is the only way to replace its security database. Holding the primary stops its server for the
+whole copy, reads included: that's a user decision, replacing an earlier plan of shutting each
+database down with `gfix`, which the research log explains. Phase 0 confirmed that a raw copy of a
+cleanly stopped database, chowned to `firebird`, then marked with an embedded
+`gfix -replica read_only`, streams rows, DDL and users.
+
+Two init container scripts implement the hold. On the primary, `primaryReplicaSeedScript(seedID)`
+removes the done markers of other seeds (`.kubebird-seed-done-<id>`) and waits for its own, which the
+operator writes once every target holds its copy. The seed's ID stays in the pod template after the
+seed ends, so a later restart finds its marker and goes straight on: finishing a seed doesn't restart
+the primary. On a replica, `replicaSeedScript` goes straight on when `replicaSeededMarker` exists
+(the operator removes it to seed the replica again). Otherwise it waits for the manifest,
+`.kubebird-seed/complete`, one file name per line, which the operator only writes once every copied
+`<file>.partial` matched the primary's checksum and was renamed. It refuses a name with a path or a
+leading dot, then, for each file: moves it into place, `chown firebird:firebird`, runs `gfix -kill`
+with its failure ignored (a copy whose shadow file is missing fails its first attach, which drops the
+shadow; confirmed against 4.0.3 and 5.0.4, and why replicas carry no shadow), and
+`gfix -replica read_only`. Finally it writes the seeded marker, holding the seed's ID copied from
+`.kubebird-seed/.seed-id` (`replicaSeedIDName`) before the seed directory is removed, so the operator
+can tell a replica this seed installed from one seeded earlier. Every step can run again, so a
+container stopped midway resumes where it was.
+
+`reconcileReplicaSeed` drives a seed, reading every step back from the pods so an operator restart
+resumes where it was. `startReplicaSeed` waits until the primary's ready pod runs its current template
+(`podTemplateRolledOut`), every `spec.databases` entry is created, every replicated database is
+published, and neither a major upgrade nor a rollout is in progress. Then every replica needing a
+seed becomes a target, marked `Seeding`, under a new random `seedID`. A replica that isn't streaming
+(`Pending`, `Failed`, or `Seeding` with no seed recorded) needs every replicated database, and a
+`Streaming` one the ones it lacks (`replicaSeedDatabases`); only a replica whose pod is up counts
+(`seedPodStateOf`: held in `replica-seed`, or with its `firebird` container started), never one still
+starting, which would hold the primary for a pod that may never come. `seedID` is random rather than
+a counter: `status.replication` is cleared at `replicas: 0`, and a counter would then match a done
+marker an earlier seed left on the primary's PVC. It identifies the latest seed, in progress or
+finished, for the primary's pod template to carry, while `status.replication.seed` is only set while
+one runs, from its start until the primary is ready again after the copy (`released` once the done
+marker is written). With a `seedID` set and `spec.replicas` greater than 0,
+`addReplicaSeedToPodTemplate` adds the primary's `replica-seed` init container after
+`security-database-init` and the `kubebird.github.io/replica-seed-id` annotation, so the primary
+restarts into the copy window.
+
+`driveReplicaSeed` then moves the seed on. It drops from the seed the targets scaled away and the
+databases dropped since it started. It waits for the primary to be held for this seed. Only then does
+it restart each target still serving whose seeded marker isn't this seed's (`restartReplicaForSeed`:
+marker removed, pod deleted), since a streaming target restarted while the primary still takes writes
+would miss them in the databases it keeps. Once every remaining target is held, `startSeedRunIfNeeded`
+starts a `seedRun` goroutine copying to the targets that have no manifest yet, so a multi-gigabyte
+copy doesn't hold up the controller's worker. `copySeed` first runs `replicaSeedPrepareScript` in
+each target, clearing what an abandoned copy left except verified copies. For a full seed (every
+replicated database, `seedCopy.fullSeed`; a partial seed never includes the security database), it
+then runs `replicaSeedCleanScript`, which removes from the held replica's data directory every
+non-hidden regular file that isn't one of the copied databases, e.g. a database dropped while the
+replica was `Failed` and never ready. That's done through exec rather than in the replica's own init
+script, because changing that script changes the replica pod template and so restarts every replica
+on an operator upgrade. For each file, it takes the primary's sha256, skips the file when the
+replica's verified copy already matches, otherwise relays it into `<file>.partial` with a live byte
+counter, and `replicaSeedVerifyScript` renames it only when its sha256 matches. Last,
+`replicaSeedManifestScript` writes the seed's ID and, through a temporary file, the manifest, which the
+replica's init container installs. The copy's progress is reported in the targets' status messages,
+a failed copy is retried after `replicaSeedRetryDelay` (30s), and its end triggers a reconcile through
+`seedEvents`, a `source.Channel`. Throughput is bound by the API server's exec streams, about 75 MB/s
+on a single-node Kind cluster.
+
+Once every target is ready with this seed's marker, the operator `touch`es the primary's done marker
+and `releaseReplicaSeed` records `status.replication.seed.released`. The targets stay `Seeding` until
+the primary's pod is ready again (user decision), when `finishReplicaSeedOnceServing` reads their
+markers and `finishReplicaSeed` sets those holding this seed's ID `Streaming` with their databases and
+any other target `Failed` (a target already set `Failed` in between stays so), then clears `seed`.
+The replicas are only reported `Streaming` once the primary's pod is ready, i.e. its TCP probe passes;
+`isql` may answer a moment later. A primary found serving for this seed without `released` recorded
+(the done marker written, the status update lost) is released the same way. While a seed runs, the
+Instance's phase is `Seeding` (see [reconcile-flow.md](reconcile-flow.md), step 6).
+
+Two more pieces keep seeds from getting stuck. `releaseStaleSeedHold` (in `reconcileInstance`, after
+the primary's StatefulSet) deletes a primary pod held for a seed that isn't the current one, e.g.
+after `replicas: 0` mid-seed: the StatefulSet controller never replaces it itself, since with
+`OrderedReady` pod management it doesn't roll an update onto a pod that isn't ready. And the
+controller watches pods (`findInstanceForPod`, for the `firebird` and `firebird-replica` components
+only, mapped through `kubebird.github.io/instance`), since nothing changes in a StatefulSet's status
+when a pod that isn't ready reaches an init container. Without that watch, found by e2e, a replica
+first seen still starting was never seeded.
+
+`forgetReplicaSeed` clears `status.replication.seedID`, `seed` and `rollout`, and resets `logOffset`,
+for a fresh primary PVC, which holds no done marker: the major upgrade's move to `Restoring` (user
+decision; see [version-upgrades.md](version-upgrades.md)). A recreated Instance starts with an empty
+status anyway.
+
+### Dropped and recreated databases
+
+A database removed from `spec.databases` is dropped on the primary by `reconcileDatabases`, and leaves
+`replication.conf` with it, but stays in each replica's `databases` until `dropReplicaDatabases` drops
+it there too (user decision). That happens once the replica's server is running and its pod is ready,
+through the server, as SYSDBA (`replicaDropScript`): `gfix -shut single -force 0`, its status ignored,
+then `DROP DATABASE` over `localhost:`, skipped when the file is already gone. Confirmed against 4.0.3
+and 5.0.4: a `read_only` replica accepts `DROP DATABASE` as is, but not while anything is attached
+("object ... is in use"), which the shutdown takes care of; a repeated shutdown fails ("Target shutdown
+mode is invalid") while the drop then works. In async mode the script also removes the database's
+receive marker and pending segments (see "Async mode"). A replica that's down keeps the name listed
+until it's back; a full reseed keeps the names still to drop, and removes any such file it finds
+anyway (`replicaSeedCleanScript`).
+
+A database created or restored on the primary is a new file, whatever a replica held under that name,
+so `reconcileDatabases` removes it from every replica's list (`forgetReplicaCopies`), and the next
+seed copies it again over the older copy.
+
+### Missed changes
+
+`internal/controller/instance_replication_log.go`; [replication-research.md](replication-research.md),
+section 5. Firebird's defaults are `disable_on_error = true` and `report_errors = false`, which Kubebird
+keeps. With them, confirmed against 4.0.3 and 5.0.4, a sync replica the primary can't reach (its name
+not resolving, nothing listening, or gone while attached) doesn't fail the primary's commits (they
+take ~5s on a DNS failure), but replication of that database stops until it's next attached afresh,
+and the next attachment replicates again without what changed meanwhile: the replica silently has a
+gap, and has to be seeded again. A conflict applying a change on the replica (e.g. a row missing
+there) is only a `WARNING` in the replica's own log, never an error on the primary. What the primary
+does leave is an entry in `/opt/firebird/replication.log` (a fixed path, with no setting for it),
+entries being separated by an empty line:
+
+```
+<host> (primary) Sat Dec  5 17:10:30 2026
+	Database: /var/lib/firebird/data/test.fdb
+	ERROR: Unable to complete network request to host "<replica host>".
+	Failed to establish a connection.
+```
+
+So while `spec.replicas` is greater than 0, `security-database-init` creates
+`.kubebird-replication.log` on the primary's PVC (`replicationLogInitScript`: `touch`, `chown`,
+`chmod`, since a `subPath` mount of a missing file would be created as a directory), and
+`addReplicationToPodTemplate` mounts it over the log's path. The log survives a restart before the
+operator read it, and can be read from the primary's `replica-seed` container as well as from its
+server. `reconcileReplicationLog` (in `reconcileReplicas`, after `syncReplicaStatuses`, before the
+drop and seed steps) execs `replicationLogReadScript` into the ready primary's `firebird` container or
+its held `replica-seed` one; in neither state the read waits, since no server writes meanwhile. It
+reads from `status.replication.logOffset`, starting over at 0 when the log is shorter (a fresh PVC),
+whole lines only, up to `replicationLogReadLimit` (1 MiB). A read stopped by the limit ends at an
+entry boundary, so an error is never parsed without its database, and returns a `waitingError`, so a
+seed never starts on a stale read.
+
+`parseReplicationLog` keeps the `ERROR` entries, and `replicasForLogError` maps each to replicas: the
+one whose host the error quotes, none when it quotes another host (e.g. a replica scaled away), or,
+when it quotes none, every replica `replicaTargets` sends the database to. `applyReplicationLogErrors`
+then marks each through `markMissedChanges`. A `Streaming` replica becomes `Failed`, with `failedAt`
+stamped, and the next seed copies every database to it (`startReplicaSeed` clears `failedAt`). A
+`Seeding` replica whose seed isn't released yet missed changes to the databases it already held,
+before the primary stopped for the seed (the log is read before every seed step, so before any copy
+starts): its seed target is widened to every replicated database, and its own list keeps only the
+names still to drop. Once the seed is `released` (the primary serves again with the copy installed),
+a `Seeding` replica becomes `Failed` like a `Streaming` one, keeping its seed's databases too, so
+`replication.conf` doesn't change. A `Pending` or `Failed` replica is ignored: it's seeded in full
+anyway.
+
+A `Failed` replica with `failedAt` stays in `replicaTargets` for its databases, so the seed that
+follows lists the same replicas and only the primary's hold restarts it: one restart instead of two
+(user request, 2026-12-16; `TestMissedChangesRestartPrimaryOnce`, and the e2e reseed step checks the
+primary's StatefulSet gains exactly one ControllerRevision, `primaryRevision`). But each fresh
+attachment on the primary tries to reach every replica it lists, up to ~5s when its name doesn't
+resolve, so `detachUnreachableReplicas` (after the fence) clears `failedAt`, leaving the replica out of
+`replication.conf` (a restart), once it's older than `replicaRejoinTimeout` (3 minutes) and the
+replica's server is neither running nor held for a seed (`replicaServerRunning`).
+`failReplicasForUpgrade` and a seed's unseeded target set `Failed` without `failedAt`, so they leave
+`replication.conf` as before. `fenceFailedReplicas` then removes the seeded marker from every ready
+`Failed` replica, so its readiness probe takes it out of `<name>-ro`, since it may lack the primary's
+latest changes.
+
+Nothing signals a new log entry, so `Reconcile` requeues while `spec.replicas` is greater than 0
+(`replicationLogPoll`) after `InstanceReconciler.ReplicationLogPollInterval`. That comes from the
+manager's `--replication-log-poll-interval` flag (`cmd/main.go`): `DefaultReplicationLogPollInterval`
+(30s) by default, refused at startup below 1s, with zero (as in tests) meaning the default. With the
+Helm chart it's set through `manager.args`.
+
+### Async mode
+
+`internal/controller/instance_replication_async.go`; Phase 0, the design and the user decisions are
+in [replication-research.md](replication-research.md), "Async mode". In async mode the primary writes
+each replicated database's changes into journal segments, archives each one once it's full or after
+the archive timeout, and the replicas apply the archived segments from a directory of their own. Three
+findings, confirmed against 4.0.3 and 5.0.4, shape the design. A replica deletes every segment it
+applies and keeps its progress in a `{<GUID>}` control file in its source directory, so replicas can't
+share one. Online copies lose the replication sequence, so async seeds hold the primary exactly like
+sync ones. And a replica that was down catches up with no gap. Firebird runs as root in the image and
+in Kubebird's pods, so on an NFS replication volume what matters is root squashing, not uid 84.
+
+On the primary, `asyncReplicationConfig` is what `replicationConfig` returns in async mode. It has one
+block per database `asyncJournaledDatabases` lists, which are those `replicaTargets` sends somewhere,
+as in sync mode, so the file only changes when a seed restarts the primary anyway. Each block sets
+`journal_directory` on the primary's PVC (`.kubebird-journal/<db>`, `replicationJournalDir`);
+`journal_archive_command`, running `asyncArchiveScript`; and `journal_archive_timeout` and
+`journal_segment_count` from `async.archiveTimeoutSeconds` and `async.maxPendingSegments`
+(`asyncReplicationSettings`, falling back to 60 and 64 when the CRD defaults weren't applied). The
+archive script is a second key of the `<name>-replication` Secret, `kubebird-archive.sh`, hashed with
+the configuration (`replicationConfigHash`). In async mode the whole Secret is also mounted as a
+directory at `replicationAsyncDir` (`addAsyncReplicationToPodTemplate`), executable
+(`replicationArchiveScriptMode`), so its third key, `replicas`, the replica pod names from
+`spec.replicas`, unhashed, follows scaling without restarting the primary, which a `subPath` mount
+wouldn't.
+
+`asyncArchiveScript` copies a segment into every `archive/<replica pod>/<db>/` on the replication
+volume that holds a `.kubebird-receive` marker (`replicaReceiveMarkerName`, written by the replica
+side), through a hidden `.tmp` file renamed into place (a replica ignores hidden files), and skips a
+copy already there, so a retry goes on where it stopped. A failed copy fails the command at once, and
+Firebird retries it; the script never pauses or retries itself, because commits wait for the
+archiver to go through the waiting segments, so any pause is paid once per segment by every commit
+(confirmed against 4.0.3 and 5.0.4 on images built 2026-12-08: a 1s pause made commits take up to
+~20s with 20 segments waiting, 20s of retries ~90s; failing at once, 0.2s). The cost is the log:
+Firebird 5.0 retries a failed command in a tight loop, logging each failure (80 MB of `replication.log`
+in 15 minutes of the replication volume being unavailable), so the operator trims the log (see
+"Missed changes in async mode"). The script also deletes, best effort, the directory of any replica
+missing from `replicas` (scaled away), since nothing else would and segments would pile up there;
+without a readable list it deletes nothing.
+
+Firebird creates neither the journal nor the archive directory, and a missing one is an `ERROR`, with
+the commits made meanwhile never journaled. So `security-database-init` also runs
+`asyncReplicationInitScript` (`mkdir -p` and `chown firebird` of the archive root, the journal root
+and each journal directory), with the replication volume mounted, and `addAsyncReplicationToPodTemplate`
+mounts it at `replicationDataMountPath` in the `firebird` container too. The e2e spec, the first run
+on real pods, found the script chowning a journal root it never created when no database was journaled
+yet, i.e. before every first seed. The `<name>-replication` PVC itself is kept by
+`reconcileReplicationPVC`, from `reconcilePVCs`: `ReadWriteMany` through `reconcilePVCWithAccessMode`,
+size and class from `async.storage`, create-only and not owner-referenced, like the other PVCs. It
+exists while the Instance has async replicas and is deleted otherwise (after a cache `Get`), and on the
+Instance's deletion (`releaseReplicationStorage`, after `releasePrimaryAndShadowStorage`), but not on a
+major upgrade.
+
+On the replica side (`addAsyncReplicationToReplicaPodTemplate`, same file), each replica mounts its
+own `archive/<pod>/` of the replication volume at `replicationDataMountPath`, through a `subPathExpr`
+on a downward API `POD_NAME`, into `replica-seed` and `firebird`. Its `replication.conf` has a
+`journal_source_directory` per database file the replica holds. `replicaSeedScript(true)` writes it
+(`replicaAsyncSeedScript`'s `async_dirs`) onto the replica's data PVC as `.kubebird-replication.conf`
+(`replicaReplicationConfFileName`, through a temporary file), creating each directory owned by
+`firebird` (a block whose directory is missing logs an `ERROR` every ~30s), and the `firebird`
+container mounts it with a `subPath`. `replica-seed` is the last init container, so this runs right
+before the server starts, on both of the script's paths, already seeded or not. Replicas only read
+the file when they start, which seeding a database into one does, since the pod is deleted. It used to
+be a key of the `<name>-replica-aliases` ConfigMap rendered from `status.databases`, but a ConfigMap
+mounted with `subPath` is never updated, and the replica pods are created with the Instance, before
+its database, so CI found a replica (2 legs of 6) whose server started without `repl.fdb` and silently
+never applied its segments; the e2e spec now checks the replica's file. The replicas' `databases.conf`
+is still a `subPath` of that ConfigMap, with the same staleness for aliases on a replica's first start.
+
+The seed script has two more async steps. When the replica isn't seeded yet, it first removes the
+source directories of databases the replica has no file of (stale ones from an earlier replica of the
+same name), while a partial seed keeps the other databases' pending segments and markers. And
+installing each file of the manifest, it empties that database's directory and writes
+`.kubebird-receive`, while the primary is still held, so no segment is missed or applied twice. In
+async mode, `replicaDropScript` takes the database's source directory as `$3`: its marker and segments
+are removed, so the archive command stops delivering there, but the directory stays, since the
+running replica still lists it until it restarts.
+
+### Missed changes in async mode
+
+On the primary's log, `transientAsyncLogError` drops archive command failures ("Unexpected result
+(256) while executing journal archive command: ..."): the segment waits and the command is retried,
+nothing is lost. What's left is what happens once `maxPendingSegments` segments wait: "Out of available
+space in journal segments", then "Replication is stopped due to critical error(s)" (confirmed on 4.0.3
+and 5.0.4, each with the database's `Database:` line, and repeated on every later attachment).
+Replication of the database stops until it's next attached, so every replica holding it misses what
+changed meanwhile. These errors name no host, so `applyReplicationLogErrors` marks every replica the
+database is sent to.
+
+A replica's own `replication.log` reports what it can't apply, e.g. "Required segment N is missing".
+In async mode it's kept on the replica's data PVC (`replicationLogInitScript` in the replica's
+`security-database-init`, mounted like the primary's), and `reconcileReplicaLogs` (in
+`reconcileReplicas`, right after `reconcileReplicationLog`, async only) reads it from every replica
+whose server runs, through `readReplicationLog` (shared with the primary), from
+`status.replication.replicas[].logOffset`. Any error there goes through `markMissedChanges`, with the
+rules above. The async seed script appends a line starting with `replicaLogSeededPrefix`
+(`Kubebird: installed a seeded copy of <db>`) for every database it installs, and
+`parseReplicaReplicationLog` drops the errors about that database logged before it: they're about the
+copy it replaced, and would otherwise fail a reseeded replica again.
+
+Once a log, the primary's or a replica's, reaches `replicationLogTrimSize` (16 MiB), the reader trims
+it right after the read (`trimReplicationLog`, `replicationLogTrimScript`). Only the unread part is
+kept, rewritten in place with `cat >`, since the file is bind-mounted into the `firebird` container
+and replacing it would leave Firebird writing to the old one. On an async primary, the failing archive
+commands' entries are dropped from what's kept (`awk` in paragraph mode, `mawk` in both images).
+Reading then goes on from offset 0. Lines Firebird appends during the rewrite are lost, a user
+decision over a spool or a pause. The read limit keeps up with the flood: reads go on every
+`waitRequeueInterval` (5s) while more is left, so ~200 KB/s against the flood's ~90 KB/s.
+
+### Testing
+
+The unit tests are plain Go tests on a fake client, most of them running the rendered shell scripts
+under `sh` with stub binaries on `PATH`.
+
+`instance_replication_test.go` covers `replicationConfig` (`TestReplicationConfig`,
+`TestReplicationConfigSeeding`), `checkReplicationSupported`, the primary's pod template (no trace
+without replicas, a seeding replica not changing the hash, a streaming one changing it),
+`reconcileReplicationSecret` (owner reference, deleted at 0), `reconcilePublications` without exec
+(the security database only recorded once rolled out, status cleared at 0), `forgetPublications`, and
+runs `securityDatabasePublishScript` under `sh` with a stub `isql` (embedded, no password, a failure
+stopping the script). `instance_replica_test.go` covers the replica StatefulSet (no
+`FIREBIRD_ROOT_PASSWORD`, probes, the claim template from `storage.primary` or `replication.storage`,
+immutable fields kept on update, affinity), the aliases (`RemoteAccess` true only for replicas), both
+Services, `reconcileReplicas` (statuses kept across scaling, everything deleted at 0; spec changes must
+be stored with `Update`, since the fake `Status().Update` reads the stored spec back), and runs
+`replicaSecurityDatabaseInitScript` under `sh`.
+
+`instance_replica_seed_test.go` runs both seed scripts under `sh` with stub `gfix` and `chown` and the
+data path moved into a temporary directory: waiting, stale markers, resuming after a failed `gfix`,
+and manifests with paths, hidden or missing files. It also has `TestMajorUpgradeForgetsReplicaSeed`.
+Both rendered scripts were also run in the 4.0.3 and 5.0.4 images, under dash with the real `gfix`.
+`instance_replica_seed_driver_test.go` drives seeds on a fake client with every exec run on the test
+machine against a temporary directory per pod (`podFS`, the data path moved there): a whole seed
+(start, primary template, copy, the real `replicaSeedScript` installing it, resuming without copying
+again after an operator restart, the release staying `Seeding` until the primary is ready, finish), a
+database added to a streaming replica, `copySeed` reusing verified copies and never renaming a corrupt
+one, what keeps a seed from starting, finishing after the window (released first, finished once the
+primary is ready), a target `Failed` after the release staying so, `replicaSeedInProgress`,
+scaled-down targets, `releaseStaleSeedHold`, `dropReplicaDatabases` with stub `gfix` and `isql`,
+`findInstanceForPod`, and a full seed removing stale databases (`TestCopySeedRemovesStaleDatabases`).
+
+`instance_replication_log_test.go` covers missed changes: parsing real log samples, the read script
+under `sh`, attribution to replicas, a released seed's target set `Failed`, reading from a held
+primary, a log longer than one read, fencing, the log's mount, the poll interval,
+`forgetReplicaSeed` resetting the offset, `TestMissedChangesRestartPrimaryOnce` and
+`TestDetachUnreachableReplicas`. `instance_replication_async_test.go` runs the archive script under
+`sh` (marked replicas only, no `.tmp` left, retries, no replica, a failed copy, a scaled-away
+replica's directory deleted), the async seed script (stale directory removed, installed databases
+marked, an unseeded one's directory empty, a seeded restart keeping pending segments and creating new
+directories) and the drop script, and covers both configurations, the init script, both pod
+templates, the Secret (replica list unhashed) and the replication PVC's lifecycle.
+`instance_replication_async_log_test.go` covers the primary's async log with real 4.0.3 entries, the
+replica log parser around an install line, `reconcileReplicaLogs` (a serving `Streaming` replica
+failed, a held one not read, an entry read once, nothing in sync mode), the trim script (same file
+kept, unread part only, archive failures filtered), and a reconcile trimming past the size and reading
+on from 0. All three rendered async scripts were also run under dash in the 5.0.4 image. The rollout
+and version label tests (`TestFenceBeforeMajorChange`, `TestLabelReplicaVersions`) are described in
+[version-upgrades.md](version-upgrades.md) and [reconcile-flow.md](reconcile-flow.md), step 6a.
+
+The envtest `Context("When validating spec.replicas and spec.replication", ...)` covers the CEL
+rules. The e2e specs `instanceReplicationSpecs` (sync) and `instanceAsyncReplicationSpecs` (async)
+run every flow above on Kind, including deleting a replica's pod under writes; what each checks is in
+[testing.md](testing.md).
+
+### Not done yet
+
+The `kubebird.github.io/role` labels are deferred until failover: the replicas'
+`app.kubernetes.io/component: firebird-replica` label already keeps them out of the primary's Service
+and `firebirdPodSelector`. The open items are listed in
+[replication-research.md](replication-research.md), sections 2, 5 and 6.

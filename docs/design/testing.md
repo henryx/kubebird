@@ -1,28 +1,380 @@
 # e2e and envtest coverage
 
-> Cross-references such as "see 'Finalizer and deletion' below" or "step 10" name a section of the reconcile flow, which may be in another file of this directory: see [README.md](README.md) for the index.
+Kubebird is tested at four levels, each catching what the cheaper ones can't. This document explains
+how they fit together, the rules that keep the end-to-end suite reliable, and what each e2e spec
+group and the envtest deletion contexts check, and why.
 
-## e2e coverage
+## How the test layers fit together
 
-Split across `test/e2e/instance_lifecycle_test.go`, `instance_backup_orphan_test.go`, `instance_table_restore_test.go`, `instance_version_upgrade_test.go`, `instance_security_database_test.go`, `instance_scheduled_backup_test.go`, `instance_scheduled_backup_concurrency_test.go`, `instance_scheduled_backup_incremental_test.go`, `instance_inplace_upgrade_test.go`, `instance_users_test.go`, `instance_replication_test.go`, `instance_replication_async_test.go`, `instance_s3_backup_test.go`, and `instance_s3_streaming_load_test.go`, each wired into the `Describe("Manager", Ordered, ...)` block in `test/e2e/e2e_test.go` via its own `instance*Specs()` function (`instanceLifecycleSpecs()`, `instanceBackupOrphanSpecs()`, `instanceTableRestoreSpecs()`, `instanceVersionUpgradeSpecs()`, `instanceSecurityDatabaseSpecs()`, `instanceScheduledBackupSpecs()`, `instanceScheduledBackupConcurrencySpecs()`, `instanceScheduledBackupIncrementalSpecs()`, `instanceInPlaceUpgradeSpecs()`, `instanceUserSpecs()`, `instanceReplicationSpecs()`, `instanceAsyncReplicationSpecs()`, `instanceS3BackupSpecs()`, `instanceS3StreamingBackupSpecs()`, `instanceS3StreamingLoadSpecs()`), all called after CRDs/manager are deployed and before they're torn down. There is no dedicated coverage for a no-`spec.backup` deletion against a real cluster — `internal/controller/instance_controller_test.go`'s envtest suite covers that path (see below) — since every scenario worth exercising against a real Kind cluster here needs a backup volume to have anything left to assert after deletion.
+The bulk of the controller's logic is covered by plain Go tests in `internal/controller/*_test.go`,
+which run without any API server. They build objects with the functions the reconciler uses, drive
+reconcile steps against a `controller-runtime` fake client (`fake.NewClientBuilder`), and check what
+was written. Steps that `exec` into pods use `fakeExecReconciler` (`instance_exec_test.go`), which
+replaces the reconciler's SPDY executor so every exec runs on the test machine instead.
+`instance_replica_seed_driver_test.go` takes this furthest: `podFS` gives each pod its own temporary
+directory, with the Firebird data path moved there, so a whole replica seed runs end to end without
+a cluster.
 
-The hourly CronJob of an Instance a spec creates can fire for real mid-spec (one created at 23:59:43 ran at 00:00:00, failing a check for exactly one backup). Specs counting a frequency's backups wait for the CronJob to have no active Job (`expectNoActiveJobs`, `instance_helpers_test.go`) and accept a real tick's extra backup; `instanceScheduledBackupIncrementalSpecs`, whose pools depend on every run being its own, instead waits past the hour when it's less than 5 minutes away (`waitPastHourlyTick`).
+Much of Kubebird's behaviour lives in shell scripts the controller renders into init containers,
+Jobs and execs, which run under `dash` in the Firebird images. These are tested by running the
+rendered script under `sh` with stub binaries (`gbak`, `isql`, `gfix`, `fbsvcmgr`, `aws`) on `PATH`
+and the volumes moved into temporary directories, then checking the files left behind. The S3 tests
+in `instance_backup_s3_script_test.go` are the fullest example, with `awsStub` acting as a bucket on
+disk, `gbakStub` producing (or failing to produce) a backup, and `s3ScriptRun` setting up the run.
 
-Never assert `status.error` (or `status.message`) with a single read right after waiting for something else, such as `status.databases`: later steps of the same reconcile, and later reconciles, can record a transient error there (an optimistic-concurrency conflict, a step that fails once and recovers), and CI failed that way in three different specs. Use `expectNoReconcileError(<instance>)` (`instance_helpers_test.go`, which retries for up to 2 minutes), or check it inside an `Eventually`.
+The envtest suite (`suite_test.go`, `instance_controller_test.go`, written with Ginkgo and Gomega)
+runs the controller against a real API server without kubelets, so nothing ever runs in a pod. It
+covers what needs real API semantics: the CRD's CEL validation rules and defaults, finalizers and
+deletion, status updates, and the multi-step flows whose stages are recorded in status. It loads the
+CRD from `config/crd/bases/` with `ErrorIfCRDPathMissing: true`, so `make manifests` must have run
+first. Where a step would exec into a pod, the reconciler is built with a real `ClientSet` and
+`RestConfig` against the envtest API server (`kubernetes.NewForConfig`), so the attempt fails with a
+proper 404 instead of a nil-pointer panic.
 
-- **`instanceLifecycleSpecs`** exercises the `Instance` CRD end to end against a real Kind cluster: CRD cross-field validation (rejects `shadow: true` without `storage.shadow`); full deployment (Secret/ConfigMap/Service/StatefulSet, the primary/backup/shadow PVCs including the backup volume's mount, plus real database and shadow files created inside the pod via `exec`, not just checked via status); adding a database to a running `Instance` without disturbing existing ones or restarting the pod; a rotated SYSDBA password instead restarting the pod (its start time changes) and authenticating with the new password once it's back up; and garbage collection on deletion — owned objects (ConfigMap, Service, StatefulSet) removed, the backup PVC always retained (never owner-referenced), the SYSDBA Secret also retained (never owner-referenced) rather than garbage collected, and the primary/shadow PVCs released (`releasePrimaryAndShadowStorage` runs unconditionally on every deletion — see "Backup-and-release on deletion" above) after `backupDatabases` backs them up first since a local backup volume is configured here, with a throwaway verification Pod confirming `gbak` actually wrote a `.fbk` file per database, plus a `gbak`-backed-up `securityN.fbk` for the security database itself, into the backup volume's fixed `base/` subdirectory before they're released. As one further `It` in the same Ordered `Instance` Context, right after that deletion, it also covers restoring both databases (plus the shadow file) from those `.fbk` backups, and the security database from its own backup via the `security-database-init` initContainer, when the identical CR is re-applied under the same name, asserting no reconcile error and the actual files present in the pod — plus, since the surviving Secret is reused as-is across the delete/recreate (rather than being regenerated), that the password read afterwards is unchanged from the one captured just before deletion and that SYSDBA actually authenticates against the restored database with it.
-- **`instanceBackupOrphanSpecs`** exercises deleting and recreating an `Instance` under the same name with a changed `spec.databases`: a database dropped from the new generation is never restored and its backup file is left orphaned (surfaced via `status.warning`), a database kept in both generations is restored from its backup, and a database newly added has no backup to restore from and is created fresh.
-- **`instanceTableRestoreSpecs`** exercises that user data, not just the database file's existence, survives repeated delete/recreate cycles: a table created after first provisioning is still there after one backup/restore round, and a second table created after that restore joins the first after a second round.
-- **`instanceVersionUpgradeSpecs(from, to)`** exercises deleting and recreating an `Instance` under the same name with `spec.version` bumped to a new Firebird major version, once per major upgrade path (`3.0.14` → `4.0.3` and `4.0.3` → `5.0.4`, each in its own `e2e-version-upgrade-<from>-<to>` Instance): a marker table created before deletion is still present after the recreated `Instance` restores its backup, the recreated StatefulSet's pod runs the new image tag, `status.error` stays empty, and SYSDBA authenticates against the upgraded server with the SYSDBA Secret's password (the Secret is never owner-referenced, so it survives the delete/recreate and keeps the same password throughout) — proving the backup/restore path (and the security database relocation feeding into it) tolerates a major-version bump across the recreate. Since the init container now picks the older version's backup, the 3 → 4 path also goes through the Firebird 3 user migration; a regular user's login surviving it is asserted by `instanceInPlaceUpgradeSpecs` instead.
-- **`instanceSecurityDatabaseSpecs`** exercises the `security-database-init` init container's backup/restore path for the security database's own content specifically, as opposed to just the SYSDBA password: with a local backup volume configured, a Firebird user created directly in the security database (not the SYSDBA account synced from the Secret) survives deleting and recreating the `Instance` under the same name, restored via `gbak` from the backup `backupDatabases` took before the primary PVC was released — proving the backup/restore round-trip carries over arbitrary security database content, not just the well-known SYSDBA row the image's own entrypoint re-applies from the Secret on every start regardless (which is all `instanceLifecycleSpecs` above checks for the security database). Also confirms SYSDBA can still authenticate with the (unowned, and so unchanged) Secret's password against the restored security database, and that `status.error` stays empty across the recreate.
-- **`instanceUserSpecs`** exercises regular users and owners: generated user Secrets (`username` = key), each user logging in through the server (`localhost:`, since an embedded connection doesn't check passwords), `RDB$OWNER_NAME` of an owned and a SYSDBA-owned database, a rotated user password working (and the old one not) with the pod's start time unchanged, a marker table created by the owner surviving a delete/recreate with the database still owned by it, and a user removed from `spec.authentication` no longer logging in while its Secret is kept.
-- **`instanceReplicationSpecs`** (`test/e2e/instance_replication_test.go`, on `FIREBIRD_VERSION` when it's 4.0+, else 4.0.3) exercises sync replication: an Instance with `replicas: 1` and a regular user gets both its database and security database published, then the replica seeded (`Streaming`, ready, both databases listed, the primary's `replication.conf` naming it for both), without `FIREBIRD_ROOT_PASSWORD`, labelled `firebird-replica`, with `RemoteAccess = true` in its `databases.conf`, a bound PVC, the headless Service and a ready endpoint behind `<name>-ro`; a table and a row created on the primary read through `<name>-ro`, an insert there refused ("read-only"), the regular user logging in there; `kubectl scale --replicas=2` seeding the second (both holding the copied rows and a new one, each read through its headless DNS name); a database added to `spec.databases` seeded to both, its rows replicated; removed again, dropped from both replicas' volumes; then a replica's pod deleted while the primary commits a row every half second: every commit succeeding until the replica is `Failed` (with "Missed the primary's changes to"), the error in the primary's `.kubebird-replication.log`, and the replica seeded again holding as many rows as the primary; a move to another release of the same major version and back (`otherPatchRelease`): both replicas `Streaming` on every poll, a read through `<name>-ro` during `Restarting`, the hold's new `seedID`, both replica pods created before the primary's `firebird` container started, then a new row on both; on a 4.x Instance (the manifest has a local backup volume for it), a major upgrade to 5.0.4: a replica read while the primary is stopped, then both replicas `Streaming` on 5.0.4 with every row and a new one; then `kubectl scale --replicas=0` deleting the Secret and `status.replication`, restarting the pod without the mount or `replica-seed`, and deleting the replica StatefulSet, Services, ConfigMap and PVCs. Scaling to 2 also checks the `Seeding` phase, the primary's pod ready once both replicas stream, and the phase back to `Ready`. After a seed it waits for the primary to answer before writing (`waitForPrimaryServing`).
-- **`instanceAsyncReplicationSpecs`** (`test/e2e/instance_replication_async_test.go`, on `replicationFirebirdVersion` like the sync spec; both share the helpers in `test/e2e/replication_helpers_test.go`, methods of `replicationInstance`, the Instance's name) exercises async replication with a 5s archive timeout, its `<name>-replication` PVC on the suite's NFS storage class (`nfsStorageClass`, see below): the replica seeded and both its archive directories marked `.kubebird-receive`, the primary's `replication.conf` journaling both databases with no `sync_replica`; rows and DDL read through `<name>-ro`, a write there refused; a replica's pod deleted while the primary commits a row every half second, every commit succeeding and the replica staying `Streaming` throughout, then catching up on every row with the same `seedID` and the primary's start time unchanged; scaled to 2 (both holding every row); a database added (seeded to both, rows shipped) and removed (dropped from both, marker gone); a move to another release of the same major version and back (`otherPatchRelease`: 4.0.3 ↔ 4.0.5, 5.0.4 ↔ 5.0.3) while the primary commits a row on every poll, no replica pod ever on an older release than the primary's (`compareVersions`, `podVersion`), both streaming with the same `seedID` and every row; scaled to 1, the scaled-away replica's archive directory deleted (a commit per poll, since the archive command runs only when a segment is archived, and the kubelet refreshes the mounted replica list on its own schedule); scaled to 0, the replication PVC, Secret, replica StatefulSet and PVC deleted. A failed spec dumps what segments pass through (`dumpAsyncReplicationState`: the Instance's status, the primary's `replication.conf`, `replication.log`, journal directories and the replication volume, each replica's `replication.conf`, `replication.log` and archive directory, and the NFS server's log), since the operator deliberately doesn't report failed archive commands. The suite deploys the NFS server in `BeforeSuite` (`setupNFS`, `test/e2e/nfs_test.go`; removed in `AfterSuite`): NFS Ganesha through `registry.k8s.io/sig-storage/nfs-provisioner:v4.0.8`, which provisions a directory of its export per claim, with an in-memory export (Ganesha's VFS backend misbehaved on a btrfs host; it checks a claim against the export's free space, so the `sizeLimit` must exceed the claims), `-grace-period=0` (clients' requests fail during the default 90s grace period after a start, and the export doesn't survive a restart anyway), and `vers=4.0` mounts: with 4.1, getattr, readdir and chown failed intermittently with "Remote I/O error" in every one of six fresh pods (4.0 and 3: none). Kind's nodes ship `mount.nfs`; the export has `no_root_squash`.
-- **`instanceScheduledBackupSpecs`** exercises `spec.backup.retention`'s CronJob-driven scheduled backups end to end: the hourly CronJob (the fastest, and so only, frequency it enables) and its backup subdirectory get created once the `Instance` is ready; since even that fastest schedule is far too slow for an e2e run, it never waits on a real tick — instead it runs `kubectl create job --from=cronjob/<name>` to trigger an immediate run, the same way an operator would force an out-of-band backup, waits for that Job to succeed, and asserts the resulting `.fbk.gz` file (one, for the database, via `fbsvcmgr`'s remote `-action_backup` and gzipped by the Job itself since the test sets `spec.backup.compress: true`) — and that no file is ever written for the security database, since the server refuses to back it up while it has it open (confirmed against the actual image: `"no permission for remote access to database"` remotely, `"Database already opened with engine instance, incompatible with current"` locally); it then checks that a second manual run succeeds alongside the first (timestamped names never collide) while the Job itself prunes a planted backup older than the `2h` retention window, and finally asserts that unsetting `spec.backup.retention.hour` removes the CronJob.
-- **`instanceScheduledBackupConcurrencySpecs`** exercises scheduled backups started at the same moment (e.g. hourly and daily at 00:00 UTC), with all five frequencies enabled. While a writer started in the Firebird pod commits a row every half second (exiting on its first failed commit), one Job is created from every frequency's CronJob plus two extra from the hourly one (same-frequency runs `Forbid` can't keep apart), all at once — from each CronJob's template but without the owner reference `kubectl create job --from` adds, since the CronJob's `SuccessfulJobsHistoryLimit: 1` would otherwise delete all but the latest finished one mid-test. Every Job must succeed with one distinct `.fbk.gz` per run, the writer must still be alive and committing afterwards (the backups never locked the database), the database must never have entered physical backup mode (`MON$BACKUP_STATE = 0`), and every backup must `gbak -create` restore to a marker row.
-- **`instanceScheduledBackupIncrementalSpecs`** exercises `spec.backup.mode: {type: physical, incremental: true}` with hourly retention, called once per Firebird version that can prune the backup history (`instanceScheduledBackupIncrementalSpecs("4.0.3")` and `("5.0.4")`, each in its own `e2e-incremental-backup-<major>` Instance): the first manual run starts a pool with `incremental-level0.nbk`, the second adds a level 1 to the same pool and the two `nbackup -R` restore to the marker table's second row, then renaming the pool to a year-2000 timestamp makes the third run start a new pool (level 0 only), delete the old one and prune `RDB$BACKUP_HISTORY` down to the new level 0 (two rows before, one after).
-- **`instanceS3BackupSpecs`** exercises the s3 destination against Silo (an S3-compatible MinIO fork), which the suite deploys into the Kind cluster's `silo` namespace at start (`setupSilo` in `BeforeSuite`, `test/e2e/silo_test.go`; removed in `AfterSuite`) and reaches at `http://silo.silo.svc.cluster.local:9000`, checking the bucket with throwaway AWS CLI Pods (`s3CLI`, with `s3CLIEnv` pointing at Silo with the Instance's `<instance>-s3-credentials` Secret; `s3ObjectsFor` lists a directory's objects with their size and `firebird-version` metadata, `s3PlantFor` uploads an object): a manual run of the hourly CronJob uploads its backup (`hour/s3-<TS>.fbk`, with the version) and prunes a planted `hour/s3-20000101T000000Z.fbk`, deleting the Instance uploads `base/` (database and `securityN.fbk`), and after deleting the backup PVC too, the recreated Instance's `backup-restore` init container restores `base/` and a marker table created by the database's owner, a regular user, comes back.
-- **`instanceS3StreamingBackupSpecs`** (same file, against the same Silo; `s3ObjectsFor`/`s3PlantFor`/`s3LoginTo`/`waitForS3InstanceNamed` take the Instance name) exercises an `s3` entry without a `local` one: no backup PVC, the first start finding nothing to restore and leaving the marker, a manual run of the hourly CronJob streaming one `hour/s3-<TS>.fbk` object (over 500 bytes, with the version) and pruning a planted expired one, a Job built from that CronJob with its command swapped for a check running `/kubebird/aws/aws --version` and finding certificates in the copied distribution's `awscli/botocore/cacert.pem` (Silo being `http://`, nothing else verifies a certificate), deleting the Instance leaving exactly `base/s3.fbk` and `base/securityN.fbk` (no `.partial`, both with the version), the Instance recreated with another database (`other.fdb`) restoring the users and reporting `s3.fdb`'s backup as orphaned, deleting `base/` and leaving the marker, then adding `s3.fdb` back restarting the pod (new UID) and restoring its marker table owned by a regular user, and not restoring again after its pod is deleted.
-- **`instanceS3StreamingLoadSpecs`** (`test/e2e/instance_s3_streaming_load_test.go`) streams under write load: an S3-only Instance (all five frequencies, `backupOnDelete: false` to keep teardown short) gets 100,000 rows of padding so each backup takes a while, then, while a writer in the Firebird pod commits a row every half second (exiting on its first failed commit), one detached Job per frequency plus two extra hourly ones (`createDetachedJob`, shared with `instanceScheduledBackupConcurrencySpecs`) start at once. Every Job must succeed, the writer must keep committing, `MON$BACKUP_STATE` must stay 0, and every frequency must hold at least one `<freq>/load-<TS>.fbk` object per run (three hourly ones: same-second runs get their own timestamps through the S3 claim), each with the version metadata and none `.partial`. Then every object is restored by `s3LoadVerify`, a throwaway Pod of the Firebird image with the AWS CLI copied in (`aws s3 cp <uri> - | gbak -create stdin`, embedded `isql`): the marker row, all the padding, and a gap-free prefix of the writer's rows (`COUNT = MAX(ID)`, since each gbak reads one snapshot transaction).
+Everything that depends on Firebird itself, kubelets, storage or the network is left to the e2e
+suite in `test/e2e`, which deploys the operator onto a Kind cluster and drives real `Instance`s. Its
+files are build-tagged `e2e` and excluded from `make test`.
 
-`internal/controller/instance_controller_test.go`'s envtest suite (unit-level, no real Kind cluster) covers all four deletion paths directly against the controller: a `Context("When deleting an Instance with a local backup volume configured", ...)` exercising the stop-pod/backup/release sequence step by step and asserting the backup PVC is always kept while the primary PVC is released; a `Context("When deleting an Instance with a local backup volume configured but backupOnDelete disabled", ...)` asserting deletion completes in a single reconcile with no pod-stop/backup dance and no database backup Pod created, while both the primary PVC (released) and the already-existing backup PVC (left alone, untouched) behave the same as when `backupOnDelete` is left at its default — guarding against `reconcileDeletion` regressing back to gating solely on `backupVolumeSpec` and ignoring `spec.backup.backupOnDelete`; a `Context("When deleting an Instance without backup enabled", ...)` asserting the primary PVC is still released in a single reconcile, with no pod-stop/backup dance and no backup PVC to consider at all; and a `Context("When backup is enabled but spec.backup.destinations has no local entry", ...)` asserting no backup PVC is ever created and deletion still completes in a single reconcile, guarding against `reconcileDeletion` regressing back to gating on the raw (and here misleading) `spec.backup.enabled` field instead of `backupVolumeSpec`.
+## Running the e2e suite
+
+`make test-e2e` creates a Kind cluster, and `BeforeSuite` (`e2e_suite_test.go`) builds and loads the
+manager image, then deploys the two services some specs need, both removed again in `AfterSuite`.
+
+Silo, an S3-compatible fork of MinIO, is deployed into the cluster's `silo` namespace (`setupSilo`,
+`test/e2e/silo_test.go`) and reached at `http://silo.silo.svc.cluster.local:9000`. It backs every S3
+spec, so no real AWS account is involved.
+
+An NFS server (`setupNFS`, `test/e2e/nfs_test.go`) provides the `ReadWriteMany` storage class
+async replication needs (`nfsStorageClass`, `kubebird-e2e-nfs`). It is NFS Ganesha, run through
+`registry.k8s.io/sig-storage/nfs-provisioner:v4.0.8`, which provisions one directory of its export
+per claim. Several of its settings come from failures found while setting it up. The export lives in
+memory, because Ganesha's VFS backend misbehaved on a btrfs host; since Ganesha checks each claim
+against the export's free space, the in-memory volume's `sizeLimit` must exceed what the specs
+request. It runs with `-grace-period=0`, because clients' requests fail during the default 90s grace
+period after a start, and the in-memory export wouldn't survive a restart anyway. Clients mount with
+`vers=4.0`: with 4.1, getattr, readdir and chown failed intermittently with "Remote I/O error" in
+every one of six fresh pods, while 4.0 and 3 never did. Kind's nodes already ship `mount.nfs`, and
+the export has `no_root_squash`, since Firebird runs as root.
+
+Every spec group is a function wired into the `Describe("Manager", Ordered, ...)` block of
+`test/e2e/e2e_test.go`, after the CRDs and the manager are deployed and before they are torn down.
+They run in this order:
+
+| Spec function | File |
+| --- | --- |
+| `instanceLifecycleSpecs()` | `instance_lifecycle_test.go` |
+| `instanceBackupOrphanSpecs()` | `instance_backup_orphan_test.go` |
+| `instanceTableRestoreSpecs()` | `instance_table_restore_test.go` |
+| `instanceVersionUpgradeSpecs("3.0.14", "4.0.3")`, `("4.0.3", "5.0.4")` | `instance_version_upgrade_test.go` |
+| `instanceInPlaceUpgradeSpecs()` | `instance_inplace_upgrade_test.go` |
+| `instanceSecurityDatabaseSpecs()` | `instance_security_database_test.go` |
+| `instanceUserSpecs()` | `instance_users_test.go` |
+| `instanceReplicationSpecs()` | `instance_replication_test.go` |
+| `instanceAsyncReplicationSpecs()` | `instance_replication_async_test.go` |
+| `instanceScheduledBackupSpecs()` | `instance_scheduled_backup_test.go` |
+| `instanceScheduledBackupConcurrencySpecs()` | `instance_scheduled_backup_concurrency_test.go` |
+| `instanceScheduledBackupIncrementalSpecs("4.0.3")`, `("5.0.4")` | `instance_scheduled_backup_incremental_test.go` |
+| `instanceS3BackupSpecs()`, `instanceS3StreamingBackupSpecs()` | `instance_s3_backup_test.go` |
+| `instanceS3StreamingLoadSpecs()` | `instance_s3_streaming_load_test.go` |
+
+Most specs deploy the Firebird version in `FIREBIRD_VERSION` (`firebirdVersion` in
+`instance_helpers_test.go`, `3.0.14` when unset, with `securityDatabaseFile` deriving the matching
+`securityN.fdb` or `.fbk`). CI's `test-e2e.yml` runs the whole suite once per version, `3.0.14`,
+`4.0.3` and `5.0.4`, each leg on its own Kind cluster and without failing fast, so one version's
+failure doesn't hide whether the others pass. Specs about version changes and incremental backups
+pin their own versions and so run identically on every leg. The replication specs run on
+`replicationFirebirdVersion` (`replication_helpers_test.go`), which is `FIREBIRD_VERSION` unless
+that is a 3.x release, in which case they use `4.0.3`, since Firebird 3 has no replication.
+
+There is no dedicated e2e spec for deleting an `Instance` without `spec.backup`: every scenario worth
+running on a real cluster needs a backup volume to have anything left to assert after deletion, and
+the envtest suite covers that path (see "Deletion paths under envtest" below).
+
+## Writing e2e specs
+
+Two pitfalls have each failed CI more than once.
+
+Never assert `status.error` or `status.message` with a single read right after waiting for something
+else, such as `status.databases`. Later steps of the same reconcile, and later reconciles, can
+record a transient error there, an optimistic-concurrency conflict or a step that fails once and
+then recovers, and CI failed that way in three different specs. Use `expectNoReconcileError(<instance>)`
+(`instance_helpers_test.go`), which retries for up to 2 minutes, or check the field inside an
+`Eventually`.
+
+The hourly CronJob of an `Instance` a spec creates can fire for real in the middle of the spec: one
+created at 23:59:43 ran at 00:00:00 and failed a check for exactly one backup. Specs that count a
+frequency's backups therefore wait for the CronJob to have no active Job (`expectNoActiveJobs`,
+`instance_helpers_test.go`) and accept the extra backup a real tick may add.
+`instanceScheduledBackupIncrementalSpecs`, whose pools depend on every run being its own, instead
+waits until the hour has passed when it is less than 5 minutes away (`waitPastHourlyTick`).
+
+Several specs check the `kubebird.github.io/firebird-version` label through
+`expectFirebirdVersionLabel` (`instance_helpers_test.go`). It waits for `status.firebirdVersion` and
+for the label on the server pod, its StatefulSet, Service, aliases ConfigMap, primary and backup
+PVCs and SYSDBA Secret, plus any extra objects the caller names, so every `Instance` it's called on
+needs a local backup volume.
+
+## Lifecycle
+
+`instanceLifecycleSpecs` exercises the `Instance` CRD end to end in one Ordered context. It starts
+with the CRD's cross-field validation, checking that `shadow: true` without `storage.shadow` is
+rejected. It then deploys an `Instance` with a local backup volume and checks the full set of
+resources: the Secret, ConfigMap, Service and StatefulSet, and the primary, backup and shadow PVCs,
+including the backup volume's mount in the pod. The database and shadow files are checked inside the
+pod over `exec`, not just through status, and the version label is checked with
+`expectFirebirdVersionLabel`, the shadow PVC included.
+
+Adding a database to the running `Instance` must provision it without disturbing the existing ones or
+restarting the pod. Removing it again must drop it from `status.databases`, remove its alias from the
+aliases ConfigMap and delete its file inside the pod, leave the other files in place, and again not
+restart the pod. Rotating the SYSDBA password, by contrast, must restart the pod (its start time
+changes), and SYSDBA must authenticate with the new password once it's back.
+
+Deleting the `Instance` must garbage collect the owned objects (ConfigMap, Service, StatefulSet), keep
+the backup PVC and the SYSDBA Secret, neither of which is owner-referenced, and release the primary
+and shadow PVCs. `releasePrimaryAndShadowStorage` runs on every deletion, but since this `Instance`
+has a local backup volume, `backupDatabases` backs everything up first (see
+[Backup-and-release on deletion](reconcile-flow.md#8-backup-and-release-on-deletion)). A throwaway
+verification Pod confirms that `gbak` wrote a `.fbk` file per database, plus `securityN.fbk` for the
+security database, into the backup volume's fixed `base/` subdirectory before the PVCs were released.
+
+The last step re-applies the identical manifest under the same name. Both databases (and the shadow
+file) must be restored from those `.fbk` backups, and the security database from its own through the
+`security-database-init` init container, with no reconcile error and the files actually present in
+the pod. Since the surviving Secret is reused as is rather than regenerated, the password read
+afterwards must equal the one captured just before deletion, and SYSDBA must authenticate with it
+against the restored database.
+
+## Delete and recreate
+
+Three spec groups delete and recreate an `Instance` under the same name to check what the backup
+volume carries across.
+
+`instanceBackupOrphanSpecs` recreates it with a different `spec.databases`. A database dropped from
+the new generation is never restored, and its backup file is left behind and reported through
+`status.warning`. A database kept in both generations is restored from its backup, and a database
+added in the new one, having no backup to restore from, is created fresh.
+
+`instanceTableRestoreSpecs` checks that user data survives, not just the database file. A table
+created after the first provisioning must still be there after one backup and restore round, and a
+second table created after that restore must join the first after a second round.
+
+`instanceSecurityDatabaseSpecs` checks the security database's own content rather than just the
+SYSDBA password. The image's entrypoint re-applies SYSDBA's row from the Secret on every start
+anyway, so that row alone (all the lifecycle spec checks) can't tell whether the security database
+was restored. Instead, with a local backup volume, a Firebird user is created directly in the
+security database, and it must survive the delete and recreate, restored with `gbak` from the backup
+`backupDatabases` took before the primary PVC was released. SYSDBA must still authenticate with the
+Secret's password, which is unowned and so unchanged, and `status.error` must stay empty across the
+recreate.
+
+## Version changes
+
+`instanceVersionUpgradeSpecs(from, to)` deletes an `Instance` and recreates it with `spec.version`
+bumped to a newer major version. It runs once per major upgrade path, `3.0.14` to `4.0.3` and `4.0.3`
+to `5.0.4`, each in its own `Instance` named after both majors (`e2e-version-upgrade-3-4`,
+`e2e-version-upgrade-4-5`). A marker table created before deletion must be present after the
+recreated `Instance` restores its backup, the recreated StatefulSet's pod must run the new image tag,
+`status.error` must stay empty, and SYSDBA must authenticate against the upgraded server with the
+Secret's password, which survives the delete and recreate unchanged. The version label is checked on
+both sides with `expectFirebirdVersionLabel`, and on the new side cross-checked against the
+`ENGINE_VERSION` the server reports over SQL; the second check also proves the retained backup PVC
+and Secret move from the old label to the new one. Together this shows the backup and restore path,
+and the security database relocation feeding into it, tolerates a major version bump. Since the init
+container picks the older version's security database backup, the 3 to 4 path also goes through the
+Firebird 3 user migration; a regular user's login surviving it is asserted by
+`instanceInPlaceUpgradeSpecs` instead.
+
+`instanceInPlaceUpgradeSpecs` changes `spec.version` on a live `Instance` (`e2e-inplace-upgrade`)
+without deleting it (see [version-upgrades.md](version-upgrades.md)). It provisions `3.0.14` with a
+marker table and a regular user, then upgrades to `4.0.3`, which must go through the `Upgrading`
+phase with `status.upgrade` recording both versions. It then moves to `4.0.5` and back to `4.0.3`,
+which must only recreate the pod, without a `status.upgrade`. A downgrade to `3.0.14` must be refused
+in `status.error` while the running `4.0.3` server stays untouched, and the error must clear once
+`spec.version` is set back. The last step upgrades to `5.0.4`. After every step the `Instance` must be
+`Ready` on the new image with its database in place, the server must report the expected
+`ENGINE_VERSION`, the marker table must hold its row, and both SYSDBA and the regular user must log
+in with their passwords, the user's migrated from Firebird 3 and then restored with the security
+database.
+
+## Regular users
+
+`instanceUserSpecs` exercises `spec.authentication` users and `spec.databases[].owner`. Each user's
+generated Secret must carry the key as `username`, and each user must log in through the server
+(`localhost:`, since an embedded connection doesn't check passwords). `RDB$OWNER_NAME` must name the
+owner of an owned database and SYSDBA for one without an owner. A rotated user password must work,
+and the old one must not, with the pod's start time unchanged. A marker table created by the owner
+must survive a delete and recreate with the database still owned by that user. Finally, a user
+removed from `spec.authentication` must no longer log in, while its Secret is kept.
+
+## Sync replication
+
+`instanceReplicationSpecs` exercises sync replication in one Ordered context, sharing its helpers with
+the async spec (`replication_helpers_test.go`, methods of `replicationInstance`, the `Instance`'s
+name). After every seed it waits for the primary to answer before writing (`waitForPrimaryServing`).
+
+An `Instance` with `replicas: 1` and a regular user must get both its database and its security
+database published, then the replica seeded: `Streaming`, ready, holding both databases, and named
+for both in the primary's `replication.conf`. The replica's pod must not set
+`FIREBIRD_ROOT_PASSWORD`, must be labelled `firebird-replica`, must have `RemoteAccess = true` in its
+`databases.conf` and a bound PVC, and the headless Service must exist with a ready endpoint behind
+`<name>-ro`. A table and a row created on the primary must be readable through `<name>-ro`, an insert
+there must be refused as read-only, and the regular user must log in there.
+
+`kubectl scale --replicas=2` must seed the second replica. While it does, the phase must be
+`Seeding`; once both replicas stream, the primary's pod must be ready and the phase back to `Ready`,
+and both replicas, each read through its headless DNS name, must hold the copied rows and a new one.
+A database added to `spec.databases` must be seeded to both replicas and its rows replicated, and
+once removed again it must be dropped from both replicas' volumes.
+
+The reseed step first plants a `stale.fdb` file on a replica's volume, then deletes that replica's
+pod while the primary commits a row every half second. Every commit must succeed until the replica
+is `Failed`, with "Missed the primary's changes to" in its message, while the other replica stays
+`Streaming`. The error must show up in the primary's `.kubebird-replication.log`, and the replica
+must be seeded again, holding as many rows as the primary. The primary's StatefulSet must have
+gained exactly one ControllerRevision (`primaryRevision`), proving the reseed restarted the primary
+once rather than twice, and the full reseed must have removed `stale.fdb`.
+
+The next step moves to another release of the same major version and back (`otherPatchRelease`:
+`4.0.3` and `4.0.5`, or `5.0.4` and `5.0.3`; skipped when there's none). Both replicas must report
+`Streaming` on every poll, a read through `<name>-ro` must succeed during the `Restarting` stage, the
+primary's hold must show as a new `seedID`, both replica pods must have been created before the
+primary's `firebird` container started, each replica pod's version label must follow
+(`podVersionLabel`), and a new row must reach both replicas.
+
+On a 4.x `Instance` only (the manifest has a local backup volume for it), the spec then upgrades to
+`5.0.4`. A replica must serve reads while the primary is stopped for the upgrade, and afterwards both
+replicas must be `Streaming` on `5.0.4` with every row and a new one. Finally `kubectl scale
+--replicas=0` must delete the `<name>-replication` Secret and `status.replication`, restart the
+primary's pod without the replication mount or its `replica-seed` init container, and delete the
+replica StatefulSet, its Services, ConfigMap and PVCs.
+
+## Async replication
+
+`instanceAsyncReplicationSpecs` exercises async replication with a 5s archive timeout, its
+`<name>-replication` PVC on the suite's NFS storage class. The replica must be seeded with both its
+archive directories marked `.kubebird-receive`, and the primary's `replication.conf` must journal
+both databases with no `sync_replica`. Rows and DDL must be readable through `<name>-ro`, where a
+write must be refused.
+
+Deleting a replica's pod while the primary commits a row every half second must, unlike sync mode,
+cost nothing: every commit succeeds, the replica stays `Streaming` throughout and then catches up on
+every row, with the same `seedID` (no reseed) and the primary's start time unchanged. Scaling to 2
+must leave both replicas holding every row. A database added must be seeded to both and its rows
+shipped, and once removed it must be dropped from both, its receive marker gone.
+
+The spec then moves to another release of the same major version and back (`otherPatchRelease`) while
+the primary commits a row on every poll. No replica pod may ever run an older release than the
+primary's (`compareVersions` on `podVersion`), each replica pod's version label must follow
+(`podVersionLabel`), and afterwards both replicas must be streaming with the same `seedID` and every
+row. Scaling to 1 must delete the scaled-away replica's archive directory; the spec commits a row on
+every poll while waiting, since the archive command, which does the deleting, only runs when a
+segment is archived, and the kubelet refreshes the mounted replica list on its own schedule. Scaling
+to 0 must delete the replication PVC, the Secret, the replica StatefulSet and its PVC.
+
+The operator deliberately doesn't report failed archive commands, so when an async spec fails, it
+dumps everything a segment passes through (`dumpAsyncReplicationState`): the `Instance`'s status, the
+primary's `replication.conf`, `replication.log`, journal directories and the replication volume, each
+replica's `replication.conf`, `replication.log` and archive directory, and the NFS server's log.
+
+## Scheduled backups
+
+`instanceScheduledBackupSpecs` exercises `spec.backup.retention` end to end with a `2h` hourly
+retention and `spec.backup.compress: true`. Once the `Instance` is ready, the hourly CronJob must
+exist with `ConcurrencyPolicy: Forbid`, its backup directory must have been created on the pod, and
+the version label must be on every generated object, the CronJob included. Even the hourly schedule is
+far too slow for an e2e run, so the spec never waits for a real tick: it runs
+`kubectl create job --from=cronjob/<name>`, the same way an operator would force an out-of-band
+backup, and waits for that Job to succeed. The result must be exactly one `.fbk.gz` file, for the
+database, taken through `fbsvcmgr`'s remote `-action_backup` and gzipped by the Job itself, and never
+one for the security database, which the server refuses to back up while it has it open
+(`"no permission for remote access to database"` remotely, `"Database already opened with engine
+instance, incompatible with current"` locally, both confirmed against the image). A second manual
+run must succeed alongside the first, since timestamped names never collide, while the Job prunes a
+planted backup older than the retention window. Unsetting `spec.backup.retention.hour` must remove
+the CronJob.
+
+`instanceScheduledBackupConcurrencySpecs` checks backups started at the same moment, as hourly and
+daily ones are at 00:00 UTC, with all five frequencies enabled. While a writer in the Firebird pod
+commits a row every half second, exiting on its first failed commit, one Job is created from every
+frequency's CronJob plus two extra from the hourly one (same-frequency runs, which `Forbid` can't keep
+apart), all at once. The Jobs are built from each CronJob's template by `createDetachedJob`, without
+the owner reference `kubectl create job --from` adds, since the CronJob's
+`SuccessfulJobsHistoryLimit: 1` would otherwise delete all but the latest finished Job mid-test.
+Every Job must succeed with one distinct `.fbk.gz` per run, the writer must still be committing
+afterwards (the backups never locked the database), the database must never have entered physical
+backup mode (`MON$BACKUP_STATE = 0`), and every backup must restore with `gbak -create` to a marker
+row.
+
+`instanceScheduledBackupIncrementalSpecs(version)` exercises `spec.backup.mode: {type: physical,
+incremental: true}` with hourly retention. It runs once per Firebird version that can prune the
+backup history, `4.0.3` and `5.0.4`, each in its own `Instance` (`e2e-incremental-backup-<major>`).
+The first manual run must start a pool with `incremental-level0.nbk`, and the second must add a level
+1 to the same pool; restored together with `nbackup -R`, the two must hold the marker table's second
+row. Renaming the pool to a year-2000 timestamp (`pool-20000101T000000Z`) then makes the third run
+start a new pool with only a level 0, delete the old one, and prune `RDB$BACKUP_HISTORY` down to the
+new level 0 (two rows before, one after).
+
+## S3 destination
+
+The S3 specs check the bucket with throwaway AWS CLI Pods (`s3CLI`, with `s3CLIEnv` pointing at Silo
+with the `Instance`'s `<instance>-s3-credentials` Secret). `s3ObjectsFor` lists a directory's objects
+with their size and `firebird-version` metadata, and `s3PlantFor` uploads an object. These helpers,
+and `s3LoginTo` and `waitForS3InstanceNamed`, take the `Instance`'s name, so both S3 spec groups in
+`instance_s3_backup_test.go` share them.
+
+`instanceS3BackupSpecs` uses an `s3` entry next to a `local` one. A manual run of the hourly CronJob
+must upload its backup (`hour/s3-<TS>.fbk`, with the version) and prune a planted
+`hour/s3-20000101T000000Z.fbk`. Deleting the `Instance` must upload `base/`, the database and
+`securityN.fbk`. Then, with the backup PVC deleted too, the recreated `Instance`'s `backup-restore`
+init container must restore `base/` from the bucket alone, and a marker table created by the
+database's owner, a regular user, must come back.
+
+`instanceS3StreamingBackupSpecs` uses an `s3` entry without a `local` one. There must be no backup
+PVC, and the first start must find nothing to restore and leave the restored marker. A manual run of
+the hourly CronJob must stream one `hour/s3-<TS>.fbk` object, over 500 bytes and with the version,
+and prune a planted expired one. Since Silo is plain `http://` and nothing else in the suite verifies
+a certificate, a Job built from that CronJob with its command swapped checks that
+`/kubebird/aws/aws --version` runs and that the copied distribution's `awscli/botocore/cacert.pem`
+holds certificates. Deleting the `Instance` must leave exactly `base/s3.fbk` and `base/securityN.fbk`
+in the bucket, no `.partial` object, both with the version. Recreated with another database
+(`other.fdb`), the `Instance` must restore the users, report `s3.fdb`'s backup as orphaned, delete
+`base/` and leave the marker. Adding `s3.fdb` back must restart the pod (a new UID) and restore its
+marker table, owned by a regular user, and deleting the pod afterwards must not restore anything
+again.
+
+`instanceS3StreamingLoadSpecs` streams under write load. An S3-only `Instance` with all five
+frequencies, and `backupOnDelete: false` to keep teardown short, gets 100,000 rows of padding so each
+backup takes a while. Then, while a writer in the Firebird pod commits a row every half second
+(exiting on its first failed commit), one detached Job per frequency plus two extra hourly ones
+(`createDetachedJob`) start at once. Every Job must succeed, the writer must keep committing,
+`MON$BACKUP_STATE` must stay 0, and every frequency must hold at least one `<freq>/load-<TS>.fbk`
+object per run (three hourly ones, since same-second runs get their own timestamps through the S3
+claim), each with the version metadata and none `.partial`. Every object is then restored by
+`s3LoadVerify`, a throwaway Pod of the Firebird image with the AWS CLI copied in, running
+`aws s3 cp <uri> - | gbak -create stdin` and an embedded `isql`. Each restore must hold the marker
+row, all the padding, and a gap-free prefix of the writer's rows (`COUNT = MAX(ID)`), since each gbak
+reads one snapshot transaction.
+
+## Deletion paths under envtest
+
+`internal/controller/instance_controller_test.go` covers the four ways an `Instance` can be deleted
+directly against the controller, without a Kind cluster.
+
+`Context("When deleting an Instance with a local backup volume configured", ...)` steps through the
+whole sequence: stopping the pod, backing up, and releasing storage, and checks the backup PVC is
+always kept while the primary PVC is released.
+
+`Context("When deleting an Instance with a local backup volume configured but backupOnDelete disabled", ...)`
+checks deletion completes in a single reconcile, with no pod stop and no database backup Pod, while
+the primary PVC (released) and the existing backup PVC (left untouched) behave as they do with
+`backupOnDelete` at its default. It guards against `reconcileDeletion` gating on `backupVolumeSpec`
+alone again and ignoring `spec.backup.backupOnDelete`.
+
+`Context("When deleting an Instance without backup enabled", ...)` checks the primary PVC is still
+released in a single reconcile, with no pod stop and no backup PVC to consider at all.
+
+`Context("When backup is enabled but spec.backup.destinations has no local entry", ...)` checks no
+backup PVC is ever created and deletion still completes in a single reconcile. It guards against
+`reconcileDeletion` gating on the raw, and here misleading, `spec.backup.enabled` field instead of
+`backupVolumeSpec`.
