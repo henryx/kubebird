@@ -109,10 +109,11 @@ database = /var/lib/firebird/data/b.fdb
 	}
 }
 
-// TestReplicationConfigSeeding checks what the seed design (TODO.md,
-// section 4) relies on: a seeding replica is listed for the databases being
-// copied to it, and finishing the seed, or creating a database no replica
-// holds yet, leaves replication.conf, and so the primary's pod, alone.
+// TestReplicationConfigSeeding checks what the seed design
+// (docs/design/replication-research.md, section 4) relies on: a seeding
+// replica is listed for the databases being copied to it, and finishing the
+// seed, or creating a database no replica holds yet, leaves
+// replication.conf, and so the primary's pod, alone.
 func TestReplicationConfigSeeding(t *testing.T) {
 	const dbB = "b.fdb"
 	block := func(db string, replicas ...string) string {

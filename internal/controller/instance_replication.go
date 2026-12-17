@@ -36,7 +36,7 @@ import (
 
 // Primary side of Firebird's own replication (spec.replicas,
 // spec.replication), Firebird 4.0 and later. Confirmed against the 4.0.3
-// and 5.0.4 images (see TODO.md):
+// and 5.0.4 images (see docs/design/replication-research.md):
 //   - replication.conf has one "database = <path> { ... }" block per
 //     replicated database, read when the database is attached, so a
 //     change is applied by restarting the pod (replicationConfigAnnotationKey);
@@ -52,7 +52,7 @@ import (
 //     it's next attached afresh, and the replica silently misses whatever
 //     changed in between: such a replica has to be reseeded (user
 //     decision), with the primary's writes paused while seeding (user
-//     decision, see TODO.md).
+//     decision, see docs/design/replication-research.md).
 const (
 	replicationSecretKey           = "replication.conf"
 	replicationMountPath           = "/opt/firebird/replication.conf"
@@ -126,7 +126,8 @@ func replicatedDatabases(instance *kubebirdv1.Instance) []string {
 // and a Failed one that missed changes (failedAt set) for the databases it
 // held, so that seeding it again lists the same replicas and only changes
 // the primary's hold. A seeding replica is listed before its copy is done because the
-// primary's server only starts once it is (TODO.md, section 4): it then
+// primary's server only starts once it is
+// (docs/design/replication-research.md, section 4): it then
 // streams right away, and finishing the seed leaves replication.conf, and
 // so the primary's pod, alone. A database no replica holds yet has none,
 // so creating one doesn't change replication.conf either.

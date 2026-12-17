@@ -35,7 +35,8 @@ import (
 )
 
 // Primary side of async replication (spec.replication.mode: async).
-// Confirmed against the 4.0.3 and 5.0.4 images (TODO.md, "Async mode"):
+// Confirmed against the 4.0.3 and 5.0.4 images
+// (docs/design/replication-research.md, "Async mode"):
 //   - the primary writes each replicated database's changes into journal
 //     segments in its journal_directory, and archives each one through
 //     journal_archive_command once full or after journal_archive_timeout;
@@ -436,18 +437,18 @@ done
 	return dirsFunction, reset, receive
 }
 
-// Missed changes in async mode (TODO.md, "Async mode"; confirmed against
-// 4.0.3 and 5.0.4). On the primary's replication.log, an archive command
-// failing ("Unexpected result (256) while executing journal archive
-// command") is transient: the segment waits in the journal directory and
-// the command is retried, nothing is lost. Once
-// async.maxPendingSegments segments wait, though, the primary logs "Out of
-// available space in journal segments", then "Replication is stopped due
-// to critical error(s)", with the database: replication of it stops until
-// it's next attached, and every replica holding it misses what changed
-// meanwhile. Those, like any other error, name no host, so
-// applyReplicationLogErrors marks every replica the database is sent to.
-// A replica's own replication.log (kept on its data PVC, see
+// Missed changes in async mode (docs/design/replication-research.md, "Async
+// mode"; confirmed against 4.0.3 and 5.0.4). On the primary's
+// replication.log, an archive command failing ("Unexpected result (256)
+// while executing journal archive command") is transient: the segment waits
+// in the journal directory and the command is retried, nothing is lost.
+// Once async.maxPendingSegments segments wait, though, the primary logs
+// "Out of available space in journal segments", then "Replication is
+// stopped due to critical error(s)", with the database: replication of it
+// stops until it's next attached, and every replica holding it misses what
+// changed meanwhile. Those, like any other error, name no host, so
+// applyReplicationLogErrors marks every replica the database is sent to. A
+// replica's own replication.log (kept on its data PVC, see
 // addAsyncReplicationToReplicaPodTemplate) reports what it can't apply,
 // e.g. "Required segment N is missing": any error there marks that replica
 // (reconcileReplicaLogs).

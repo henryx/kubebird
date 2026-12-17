@@ -41,7 +41,8 @@ import (
 // reached by the primary through the headless "<name>-replica" Service
 // (see replicaHost) and by clients through "<name>-ro". A replica pod
 // starts with the image's default security database and no database: it
-// only serves once seeded from the primary (TODO.md, section 4), which
+// only serves once seeded from the primary
+// (docs/design/replication-research.md, section 4), which
 // replaces its security database with a replica of the primary's and
 // writes replicaSeededMarker, the readiness probe's condition.
 const (

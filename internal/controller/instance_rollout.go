@@ -32,17 +32,17 @@ import (
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
 )
 
-// Version changes within a major version with async replicas (TODO.md,
-// section 5; user decision). A replica is never older than the primary
-// while changes flow between them, so the side moving to the newer
-// version goes first: on an upgrade (e.g. 4.0.3 to 4.0.5) the replicas
-// roll onto it one at a time while the primary keeps taking writes, then
-// the primary follows; on a downgrade the primary goes first. An async
-// replica that was down catches up from its archive directory with no gap,
-// and a replica on another patch release of the same major version applies
-// the primary's segments (both confirmed against 4.0.3/4.0.5 and
-// 5.0.3/5.0.4, both directions). Neither StatefulSet moves while a seed
-// runs, so a seed's copy is never interrupted by a rollout.
+// Version changes within a major version with async replicas
+// (docs/design/replication-research.md, section 5; user decision). A
+// replica is never older than the primary while changes flow between them,
+// so the side moving to the newer version goes first: on an upgrade (e.g.
+// 4.0.3 to 4.0.5) the replicas roll onto it one at a time while the primary
+// keeps taking writes, then the primary follows; on a downgrade the primary
+// goes first. An async replica that was down catches up from its archive
+// directory with no gap, and a replica on another patch release of the same
+// major version applies the primary's segments (both confirmed against
+// 4.0.3/4.0.5 and 5.0.3/5.0.4, both directions). Neither StatefulSet moves
+// while a seed runs, so a seed's copy is never interrupted by a rollout.
 //
 // Sync replicas can't restart while the primary takes writes: one that's
 // down misses changes, which Firebird skips once it's back (confirmed), so
@@ -207,18 +207,19 @@ func (r *InstanceReconciler) primaryFirebirdVersionFor(ctx context.Context, inst
 	return version, nil
 }
 
-// Version changes within a major version with sync replicas (TODO.md,
-// section 5; user decision): no change may be written while the primary
-// and a replica run different releases, and a sync replica restarted while
-// the primary takes writes misses changes. So the primary restarts on the
-// new release held before its server starts, in the same replica-seed init
-// container a seed holds it in (under a new status.replication.seedID, so
-// releaseStaleSeedHold and the done marker work unchanged), the replicas
-// restart on it one at a time ("<name>-ro" keeps serving reads, at the
-// cost of a longer write outage), and the primary is released once every
-// streaming replica is ready again. One primary restart, no reseed, in
-// either direction (the order doesn't matter, since nothing is written
-// meanwhile). The stages are status.replication.rollout's:
+// Version changes within a major version with sync replicas
+// (docs/design/replication-research.md, section 5; user decision): no
+// change may be written while the primary and a replica run different
+// releases, and a sync replica restarted while the primary takes writes
+// misses changes. So the primary restarts on the new release held before
+// its server starts, in the same replica-seed init container a seed holds
+// it in (under a new status.replication.seedID, so releaseStaleSeedHold and
+// the done marker work unchanged), the replicas restart on it one at a time
+// ("<name>-ro" keeps serving reads, at the cost of a longer write outage),
+// and the primary is released once every streaming replica is ready again.
+// One primary restart, no reseed, in either direction (the order doesn't
+// matter, since nothing is written meanwhile). The stages are
+// status.replication.rollout's:
 //  1. Holding: the primary's template takes the new release and the new
 //     hold, the replicas' keeps the old one until the primary is held.
 //  2. Restarting: the replicas' template takes the new release, and

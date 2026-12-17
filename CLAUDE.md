@@ -173,6 +173,7 @@ What the controller does and why, step by step, with the Firebird behaviour each
 | `scheduled-backups.md` | `spec.backup.retention` CronJobs, `spec.backup.mode` (physical, incremental), gzip, pruning |
 | `s3-backups.md` | the `s3` destination: staged and streaming uploads, bootstrap restore, pruning |
 | `replication.md` | `spec.replicas`/`spec.replication`: primary side, async mode, replica pods, seeding, missed changes |
+| `replication-research.md` | the replication research log: Firebird behaviour confirmed before each part was built, rejected designs, decisions; code comments cite its sections ("section 4", "Phase 0") |
 | `testing.md` | what each e2e and envtest spec covers |
 | `helm-chart.md`, `release.md` | the chart and the release workflows |
 

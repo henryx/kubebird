@@ -34,13 +34,14 @@ import (
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
 )
 
-// Detecting a replica that missed the primary's changes (TODO.md, section
-// 5). Confirmed against the 4.0.3 and 5.0.4 images: when the primary
-// can't reach a sync replica (its name doesn't resolve, nothing listens,
-// or it went away while attached), the commit still succeeds, replication
-// of that database stops for the attachment, and the primary appends an
-// entry to its replication.log (always at /opt/firebird/replication.log,
-// replication.conf has no setting for it):
+// Detecting a replica that missed the primary's changes
+// (docs/design/replication-research.md, section 5). Confirmed against the
+// 4.0.3 and 5.0.4 images: when the primary can't reach a sync replica (its
+// name doesn't resolve, nothing listens, or it went away while attached),
+// the commit still succeeds, replication of that database stops for the
+// attachment, and the primary appends an entry to its replication.log
+// (always at /opt/firebird/replication.log, replication.conf has no setting
+// for it):
 //
 //	<host> (primary) Sat Dec  5 17:10:30 2026
 //		Database: /var/lib/firebird/data/test.fdb

@@ -42,10 +42,10 @@ import (
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
 )
 
-// Seeding sync replicas (TODO.md, section 4). A seed holds the primary
-// and every target replica in a "replica-seed" init container while the
-// operator copies the database files from one to the other over exec
-// (execRelay):
+// Seeding sync replicas (docs/design/replication-research.md, section 4).
+// A seed holds the primary and every target replica in a "replica-seed"
+// init container while the operator copies the database files from one to
+// the other over exec (execRelay):
 //   - the primary's runs after security-database-init, so its server isn't
 //     running and a raw copy of every file (the security database
 //     included) is consistent and keeps the database GUID; its server only
@@ -54,7 +54,8 @@ import (
 //   - a replica's installs the copies before its own server starts, which
 //     is the only way to replace its security database.
 //
-// Confirmed against the 4.0.3 and 5.0.4 images (TODO.md, Phase 0): a raw
+// Confirmed against the 4.0.3 and 5.0.4 images
+// (docs/design/replication-research.md, section 4, Phase 0): a raw
 // copy of a cleanly stopped database, chowned to firebird, then marked with
 // an embedded gfix -replica read_only, streams rows, DDL and users. A
 // shadow's file isn't copied: the first attach to the copy fails but drops
