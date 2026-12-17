@@ -64,8 +64,6 @@
   copies can't follow the restored databases), restart on the new version and are seeded again in
   full once the upgrade is done. A `3.x` Instance can be upgraded to `4.x` with `replicas` added at
   once: the old server's detected version no longer refuses them.
-- The manager now watches the Firebird and replica pods, reconciling an `Instance` as soon as one of
-  its pods changes (e.g. a replica reaching its seed init container).
 - Async replication (`replication.mode: async`): the primary journals its changes and ships the
   segments to the replicas through a `<name>-replication` PVC, which needs a `ReadWriteMany` storage
   class (`replication.async.storage`) that doesn't squash root, and is deleted at `replicas: 0` and
@@ -93,6 +91,16 @@
   own server reports (detected once the replica serves reads, and again when its pod is recreated,
   e.g. rolled onto another release), so a rollout's progress shows in `kubectl get pods -L
   kubebird.github.io/firebird-version`.
+
+### Changed
+
+- The manager now watches the Firebird pods of every `Instance`, with or without replicas, and the
+  replica pods, reconciling an `Instance` as soon as one of its pods changes (e.g. the primary
+  becoming ready, or a replica reaching its seed init container) instead of waiting for its
+  StatefulSet's status to change.
+- The manager's Role now also needs the `update` and `delete` verbs on `secrets` (for the
+  `<name>-replication` Secret). The Helm chart and `dist/install.yaml` include them; if you manage
+  the operator's RBAC yourself, apply the new Role along with the new image.
 
 ### Fixed
 
