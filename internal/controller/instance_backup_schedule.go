@@ -473,11 +473,12 @@ func scheduledBackupDir(frequency string) string {
 // database"), and a local backup conflicts with the live server ("Database
 // already opened with engine instance, incompatible with current") — the
 // same dual restriction backupDatabasesOffline works around by stopping
-// the pod first (see "Backup-and-release on deletion" in CLAUDE.md), which
-// this live, zero-downtime scheduled flow can't do. The security database
-// therefore stays covered only by that delete-time backup; a set -e
-// failure on every single scheduled run (as attempting it here would
-// cause) would be worse than not attempting it at all.
+// the pod first (see "Backup-and-release on deletion" in
+// docs/design/reconcile-flow.md), which this live, zero-downtime
+// scheduled flow can't do. The security database therefore stays covered
+// only by that delete-time backup; a set -e failure on every single
+// scheduled run (as attempting it here would cause) would be worse than
+// not attempting it at all.
 func scheduledBackupScript(instance *kubebirdv1.Instance, freq backupFrequency) string {
 	conn := backupServiceConnection(instance)
 	dir := scheduledBackupDir(freq.name)
