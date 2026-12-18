@@ -268,6 +268,9 @@ const (
 	// restartReaderSlowCheck is how long a stage check may take before the
 	// timeline lists it on its own.
 	restartReaderSlowCheck = time.Second
+	// restartReaderReadTimeout is how many seconds a read may take before
+	// it's killed (see readThroughRO).
+	restartReaderReadTimeout = "2"
 	// restartReaderStage is the rollout stage reads must be served in.
 	restartReaderStage = "Restarting"
 )
@@ -344,13 +347,17 @@ func (reader *restartReader) checkStage(ctx context.Context, r replicationInstan
 }
 
 // readThroughRO counts MARKER's rows through "<name>-ro" with isql, run in
-// the client pod. timeout bounds the read, since a connection to a replica
-// that just went away can hang for minutes.
+// the client pod. A connection to a replica that just went away gets no
+// answer, and isql ignores SIGTERM while connecting (it only gave up after
+// 135s under "timeout 3", on the 4.0.3 and 5.0.4 images), so timeout kills
+// it outright, after restartReaderReadTimeout: a read normally takes about
+// 200ms, kubectl exec included, and the stage only a few seconds, so a
+// read that hangs must leave time to try again.
 func (r replicationInstance) readThroughRO(ctx context.Context, password string) error {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "kubectl", "exec", "-i", r.readerPodName(), "-n", namespace,
-		"--", "timeout", "5", "isql", "-q", "-user", "SYSDBA", "-password", password,
+		"--", "timeout", "-s", "KILL", restartReaderReadTimeout, "isql", "-q", "-user", "SYSDBA", "-password", password,
 		r.roHost()+":"+replicationDataPath+replicationDatabase)
 	cmd.Stdin = strings.NewReader("SET BAIL ON;\nSELECT COUNT(*) FROM MARKER;\nQUIT;\n")
 	if output, err := cmd.CombinedOutput(); err != nil {

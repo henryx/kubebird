@@ -300,6 +300,19 @@ it took and its result, and the timeline is written to the spec's output when th
 consecutive checks returning the same stage are merged into one line, while a failed or slow
 (over a second) check and every read get their own.
 
+The next run (dfb3b06) failed in all three legs, and the timelines showed why: the first read,
+started right as `Restarting` began, hung for about 10 seconds, until the spec stopped the reader,
+and with one read at a time no other was tried. `timeout 5` never bounded it: `isql` ignores
+SIGTERM while connecting, which, against an address that never answers, took 135 seconds to give
+up under `timeout 3` on the 4.0.3 and 5.0.4 images, but 3 under `timeout -s KILL 3`. So a read is
+now killed after 2 seconds (`timeout -s KILL 2`; one normally takes about 200ms, `kubectl exec`
+included), and the `kubectl exec` around it after 8, leaving time to read again during the stage.
+A local Kind run on 4.0.3 showed it working: in the rollout back, the read started as `Restarting`
+began was killed after 2.09 seconds, and the next one, 2.3 seconds later, was served in 187ms.
+That the hung read reached the replica being restarted, still behind `<name>-ro` when the stage
+starts, is likely but wasn't confirmed; the client pod, ready before the version change, now reads
+at the very start of the stage, which the reader in `replica-seed` used to miss.
+
 On a 4.x `Instance` only (the manifest has a local backup volume for it), the spec then upgrades to
 `5.0.4`. A replica must serve reads while the primary is stopped for the upgrade, and afterwards both
 replicas must be `Streaming` on `5.0.4` with every row and a new one. Finally `kubectl scale
