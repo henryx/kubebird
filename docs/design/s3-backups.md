@@ -298,6 +298,61 @@ runs and a wrong password, and their restores. What couldn't be tested here is t
 credential chain and real regions, since Silo ignores them; the user decided Silo is enough for S3
 testing.
 
+### Research and decisions (2026-11-27 to 2026-11-29)
+
+This section is the dated record of how the S3 destination got its current shape, kept from the
+working notes it was developed in. The rest of this document describes what the code does today.
+
+The destination was first built on restic (7491ec5, 2026-11-27), which kept backups in an encrypted
+restic repository with a generated `<name>-restic` Secret, and the e2e suite started deploying Silo
+into the Kind cluster instead of using testcontainers (31b4cff). On 2026-11-28 the maintainer decided
+that Silo is enough to test the destination: real AWS S3 isn't used. That leaves the AWS CLI's ambient
+credential chain (IRSA, EKS Pod Identity, instance profiles) and real regions (the `region` field,
+bucket creation in it, and the redirect to a bucket's region when it's empty) untested, which was
+accepted rather than tracked as work. Streaming without a `local` entry came the same day (1983aaf).
+
+Restic was then replaced, first on a branch with MinIO's `mc`, by the maintainer's decision: plain
+objects instead of a repository, retention by the timestamp in each object's name the same way as
+local backups, and `mc` run from its own image wherever possible. `mc` was in turn replaced by the AWS
+CLI once it was confirmed that the CLI needs no CA bundle copied into the Firebird image: its
+self-contained distribution, copied into the Firebird container by `aws-install`, runs in the 3.0.14,
+4.0.3 and 5.0.4 images and verifies AWS S3's certificate with its own `awscli/botocore/cacert.pem`,
+although those images ship no CA certificates. Unlike `mc`, its default credential chain also covers
+IRSA, EKS Pod Identity and instance profiles. The cost is about 280 MB copied into an `emptyDir` by
+every S3-only backup Job and backup Pod. Only the AWS CLI version reached `main`, in e9c6171
+(2026-11-29), which also dropped `spec.backup.destinations[].s3.repository`, the restic Secret and
+Kubebird's own encryption.
+
+Several decisions from the restic implementation carried over unchanged. Every stream goes to a
+`.partial` object first, because `aws s3 cp -`, like `mc pipe` before it, uploads a truncated stream
+with exit status 0 when `gbak` fails. Same-second streaming runs of one frequency claim their
+timestamp with a conditional `put-object --if-none-match '*'`, confirmed atomic on Silo; a server
+that ignored the condition would let the later run's backups replace the earlier run's. Since
+nothing else compresses streamed backups any more, `backup.compress` gzips them on the fly. Every
+backup object records its Firebird version in its `firebird-version` metadata, which replaced
+restic's `firebird:<version>` tag. Streaming under write load was covered by
+`instanceS3StreamingLoadSpecs` (ff1cf83). The delete-time and major-upgrade uploads block, the backup
+Pod failing and being retried, rather than being best effort, with a `local` destination too
+(929424b); the escape hatches are `backupOnDelete: false` and removing the `s3` entry. A database
+added after the first S3-only restore removes the restored marker and restarts the pod, so it's
+restored like on a fresh start (ea04de6); the maintainer chose the restart over a restore Job.
+Finally, the maintainer decided against a `status.lastUpload` field or condition: a failed Job
+already shows a failed upload.
+
+The streaming design rests on these findings, confirmed against the 3.0.14, 4.0.3 and 5.0.4 images
+and independent of the uploader. `gbak -b -se <host>/<port>:service_mgr <db> stdout -user SYSDBA
+-password ...` streams a valid backup to the client: a 220 to 240 MB database restored with matching
+row counts, sums and hash. Errors are reliable: a wrong password or a missing database makes `gbak`
+exit 1 with empty stdout, and the server killed mid-stream makes it exit 1 with "Error reading data
+from the connection". With the server stopped, as at deletion, an embedded `gbak -b <file> stdout`
+streams fine, the security database included. Restoring needs no staging either: `aws s3 cp <uri> - |
+gbak -c stdin <file>` works, and so would `gbak -c -se <host>/<port>:service_mgr stdin <server path>`,
+writing straight onto the server's primary PVC. That second option wasn't used: the maintainer chose
+to have `backup-restore` restore into an `emptyDir`, keeping S3 credentials out of the Firebird
+container. Physical backups can't stream at all (61578b5, see "Why physical backups need a local
+destination" above); of the three ways tried, only a local `nbackup` inside the Firebird container
+writes to stdout, and that path was never restore-tested.
+
 ### Tests
 
 `instance_backup_s3_script_test.go` runs every rendered script under `sh` with a stub `aws` on
