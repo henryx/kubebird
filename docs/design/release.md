@@ -40,6 +40,13 @@ trigger filtered on branches never fires for tags). Pushes to `main` and release
 through `dev-image.yml` and `release.yml`: until 2026-12-18 they also triggered on every push, so
 each push to `main` ran them twice, the e2e matrix included.
 
+A change that touches only documentation (any `*.md` file, `docs/` and `LICENSE`, through
+`paths-ignore`) runs nothing: neither the four test workflows on a branch push or pull request, nor
+`dev-image.yml` on a push to `main`, since none of those files reach the tests or the image (the
+`.dockerignore` keeps everything but the Go sources out of the build). A push that touches any other
+file runs everything, as before. Release tags ignore paths, so a release always runs the full suite.
+`main` has no branch protection, so a skipped workflow leaves no required check waiting.
+
 `test-e2e.yml` runs the e2e suite as a matrix over `FIREBIRD_VERSION` (`3.0.14`, `4.0.3` and
 `5.0.4`), the version most e2e specs deploy, with one Kind cluster per leg. The matrix is
 `fail-fast: false`, so one version's failure doesn't hide whether the others pass, and

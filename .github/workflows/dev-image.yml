@@ -1,10 +1,10 @@
 name: Dev image
 
-# Triggered by pushing to main. Runs the Lint, Tests, E2E Tests and Test
-# Chart workflows first and only proceeds if all of them pass, then builds
-# the manager image and pushes it to quay.io tagged "dev", giving a rolling
-# image that tracks main without cutting a versioned release or GitHub
-# Release.
+# Triggered by pushing to main, except a push touching only documentation.
+# Runs the Lint, Tests, E2E Tests and Test Chart workflows first and only
+# proceeds if all of them pass, then builds the manager image and pushes
+# it to quay.io tagged "dev", giving a rolling image that tracks main
+# without cutting a versioned release or GitHub Release.
 #
 # Requires these repository secrets:
 #   QUAY_USERNAME - quay.io robot account (or user) name
@@ -14,6 +14,12 @@ on:
   push:
     branches:
       - main
+    # A push touching only documentation changes neither the tests' outcome
+    # nor the image, so it builds nothing.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - LICENSE
 
 permissions: {}
 

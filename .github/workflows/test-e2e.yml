@@ -3,12 +3,20 @@ name: E2E Tests
 # Pushes to main and release tags run this through dev-image.yml and
 # release.yml (workflow_call), which gate publishing on it: a push trigger
 # of its own there would run it twice. A push filtered on branches doesn't
-# fire for tags.
+# fire for tags. Changes touching only documentation don't run it.
 on:
   push:
     branches-ignore:
       - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - LICENSE
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - LICENSE
   workflow_call:
 
 permissions: {}
