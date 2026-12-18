@@ -352,6 +352,7 @@ spec:
 				Skip("no other release of Firebird " + replicationFirebirdVersion + " to move to")
 			}
 			repl.waitForPrimaryServing()
+			repl.startReaderPod()
 			rows := 1000
 			for _, version := range []string{other, replicationFirebirdVersion} {
 				By("moving to " + version)

@@ -284,9 +284,21 @@ failed wasn't logged. The read now runs in the background (`startRestartReader`,
 `replication_helpers_test.go`), started before the version change: it checks the stage every 200ms,
 outside the main poll, and while the stage is `Restarting` it keeps reading through `<name>-ro`
 until one read succeeds, each read bounded by `timeout 5` inside the pod and 20 seconds around
-`kubectl exec`. It runs `isql` in the primary's `replica-seed` init container, the one container
-that stays up for the whole stage, since it's what holds the primary. Every failed read is written
-to the spec's output with its time and error, and the assertion reports how many were attempted.
+`kubectl exec`.
+
+It failed again on 2026-12-18, on a42ec54, in the 3.0.14 and 5.0.4 legs, with a single read
+attempted, killed with exit code 137. The reads then ran `isql` in the primary's `replica-seed`
+init container, chosen because it stays up for the whole stage, but it exits as soon as the primary
+is released, killing a read still running in it. In the 3.0.14 leg the stage lasted from 21:20:26
+to 21:20:37, yet the one read started at 21:20:38.198, after the release: the reader hadn't seen
+the stage during the 11 seconds it lasted, and why couldn't be told, since stage checks weren't
+logged. So the reads now run from a client pod of their own (`startReaderPod`, a pod of the
+Firebird image running `sleep infinity`, started once before the first version change), where the
+stage ending can't kill them. A read only counts when the stage was `Restarting` both just before
+it started and just after it ended. Every stage check and read is recorded with its time, how long
+it took and its result, and the timeline is written to the spec's output when the reader stops:
+consecutive checks returning the same stage are merged into one line, while a failed or slow
+(over a second) check and every read get their own.
 
 On a 4.x `Instance` only (the manifest has a local backup volume for it), the spec then upgrades to
 `5.0.4`. A replica must serve reads while the primary is stopped for the upgrade, and afterwards both
