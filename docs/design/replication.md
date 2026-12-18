@@ -404,7 +404,10 @@ wouldn't.
 
 `asyncArchiveScript` copies a segment into every `archive/<replica pod>/<db>/` on the replication
 volume that holds a `.kubebird-receive` marker (`replicaReceiveMarkerName`, written by the replica
-side), through a hidden `.tmp` file renamed into place (a replica ignores hidden files), and skips a
+side), through a temporary file staged in `archive/<replica pod>/`, above the replica's source
+directory, and renamed into place (a replica opens every file in its source directory, hidden ones
+too, and one renamed between its listing and its open fails it: see "Temporary copies in the source
+directory" in `replication-research.md`), and skips a
 copy already there, so a retry goes on where it stopped. A failed copy fails the command at once, and
 Firebird retries it; the script never pauses or retries itself, because commits wait for the
 archiver to go through the waiting segments, so any pause is paid once per segment by every commit
@@ -522,7 +525,8 @@ under `sh`, attribution to replicas, a released seed's target set `Failed`, read
 primary, a log longer than one read, fencing, the log's mount, the poll interval,
 `forgetReplicaSeed` resetting the offset, `TestMissedChangesRestartPrimaryOnce` and
 `TestDetachUnreachableReplicas`. `instance_replication_async_test.go` runs the archive script under
-`sh` (marked replicas only, no `.tmp` left, retries, no replica, a failed copy, a scaled-away
+`sh` (marked replicas only, no temporary file left, never one in the source directory
+(`TestAsyncArchiveScriptStagesOutsideSource`), retries, no replica, a failed copy, a scaled-away
 replica's directory deleted), the async seed script (stale directory removed, installed databases
 marked, an unseeded one's directory empty, a seeded restart keeping pending segments and creating new
 directories) and the drop script, and covers both configurations, the init script, both pod

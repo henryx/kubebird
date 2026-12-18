@@ -30,7 +30,7 @@ weren't kept; the findings below are what remains of them.
 | 2026-12-14 | Same-major version changes with async replicas (6a1c90b) |
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
-| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded |
+| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory |
 
 ## Starting point (2026-11-30)
 
@@ -255,8 +255,9 @@ Users needed nothing replica-side: the security database can be published (confi
 (`journal_source_directory`, the replication PVC). The plan recorded then for async replicas was
 superseded by the design signed off on 2026-12-13 (see [Async mode](#async-mode)): each replica
 mounts its own `archive/<pod>/` of the replication volume read-write, since it deletes what it
-applied, and the archive script copies through a hidden `.tmp` file renamed into place, which
-replicas ignore.
+applied, and the archive script copies through a temporary file renamed into place (staged outside
+the replica's source directory since 2026-12-19, see [Temporary copies in the source
+directory](#temporary-copies-in-the-source-directory-2026-12-19)).
 
 ## 4. Seeding a replica
 
@@ -495,8 +496,9 @@ file inside its source directory. So replicas can't share one archive directory;
 Fanning segments out works through `journal_archive_command = <script> $(pathname) $(filename) <db
 archive dir>`, which Firebird runs without a shell wrapper (the command line works as is): the script
 copies the segment into every `<db archive dir>/*/` as `.<name>.tmp`, then renames it. Both replicas
-applied every change, and a leftover hidden `.tmp` file is ignored by the replica, with nothing
-logged.
+applied every change, and a leftover hidden `.tmp` file was skipped by the replica, with nothing
+logged. That was wrong as a basis for the design: the replica does read hidden files (see [Temporary
+copies in the source directory](#temporary-copies-in-the-source-directory-2026-12-19)).
 
 Seeding works with a raw copy taken while the primary is stopped: the copy keeps the header's
 sequence, and the replica deletes segments up to it ("Deleting segment 1 due to fast forward") and
@@ -565,7 +567,8 @@ file, nothing is logged on either version. So each replica's init creates an emp
 replicated database in its own `archive/<pod>/`, and the fan-out script only delivers into
 `archive/<replica>/<db>/` when it holds a `.kubebird-receive` marker. The operator writes the marker,
 after emptying the directory, while the primary is held for a seed giving that replica the database,
-and removes it when the database is dropped from it. Hidden files are ignored by the replica. A
+and removes it when the database is dropped from it. Hidden files seemed to be ignored by the
+replica; they aren't (corrected on 2026-12-19, see below). A
 reseed over an existing control file (same GUID, older sequence) works without emptying the
 directory: the new copy's sequence wins, and later segments are applied.
 
@@ -639,6 +642,33 @@ documented, and the README sample includes it. Seeding holds the primary, as in 
 online copies lose the replication sequence. And each replica gets its own directory through
 `subPathExpr` (`archive/<pod>/`), with one replica ConfigMap (the replica's `replication.conf` later
 moved out of it, ea1361b, see above).
+
+#### Temporary copies in the source directory (2026-12-19)
+
+CI run 50409011121 (commit b770108, 2026-12-18) failed the 5.0.4 leg's async same-major rollout
+spec: a replica logged `ERROR: Journal file
+/var/lib/firebird/replication/security5.fdb/.security5.fdb.journal-000000005.tmp open failed
+(error: 2)`, was marked `Failed` and reseeded, and the reseed's primary restart broke the spec's
+ordering check. The archive script had renamed its temporary copy between the replica's listing of
+the directory and its open of the file.
+
+So the replica doesn't ignore hidden files. Confirmed on 2026-12-19 against 4.0.3 and 5.0.4, with a
+read-only replica whose `journal_source_directory` held a hidden regular file and `verbose_logging`
+on: both log `VERBOSE: Skipping file (.../.r.fdb.journal-000000005.tmp) due to unknown format` on
+every scan. A file of unknown format is skipped, which only shows with `verbose_logging`, so the Phase
+0 check above saw nothing; a file that vanishes between the listing and the open fails the replica.
+Broken symbolic links, hidden or not, were skipped silently on 5.0.4.
+
+Since then `asyncArchiveScript` stages the copy in `archive/<replica>/`, as `.<db>.<segment>.tmp`,
+one level above the replica's source directory `archive/<replica>/<db>/`, and renames it into place
+from there. The rename stays on the same volume, so it's still atomic, and the replica never sees a
+partial or temporary file. `archive/<replica>/` is the replica's `replicationDataMountPath`, which
+holds only its `<db>/` directories and isn't a source directory itself; the replica's reset loop
+only walks `*/`, so a temporary file left by a failed copy is overwritten by the retry and never
+touched otherwise. The script is hashed into the primary's pod template (`replicationConfigHash`),
+so the change restarts each async primary once on the operator upgrade, without a reseed.
+`TestAsyncArchiveScriptStagesOutsideSource` lists the source directory from a stub `mv`, just before
+the rename, and fails against the old script.
 
 ## 5. Interaction with existing flows
 

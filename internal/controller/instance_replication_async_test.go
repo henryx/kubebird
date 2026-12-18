@@ -102,8 +102,11 @@ func TestAsyncArchiveScript(t *testing.T) {
 			t.Errorf("segment copied to %s, which isn't marked for a.fdb", dir)
 		}
 	}
-	if exists(filepath.Join(marked, "."+asyncTestSegment+".tmp")) {
-		t.Error("temporary copy left behind")
+	if got := dirNames(t, marked); !slices.Equal(got, []string{replicaReceiveMarkerName, asyncTestSegment}) {
+		t.Errorf("marked replica's directory = %v, want only the marker and the segment", got)
+	}
+	if got := dirNames(t, filepath.Join(root, testReplica0)); !slices.Equal(got, []string{streamingTestDatabaseA}) {
+		t.Errorf("temporary copy left behind: replica directory = %v", got)
 	}
 
 	// Run again (Firebird retrying): a copy already there is kept, one the
@@ -143,6 +146,43 @@ func TestAsyncArchiveScript(t *testing.T) {
 			t.Error("archive script succeeded although the copy failed")
 		}
 
+	}
+}
+
+// TestAsyncArchiveScriptStagesOutsideSource checks the temporary copy of a
+// segment is never in the replica's source directory: a replica opens every
+// file there, hidden ones too, and one renamed between its listing and its
+// open failed the replica (confirmed against 5.0.4). A stub mv records the
+// source directory's content just before the rename.
+func TestAsyncArchiveScriptStagesOutsideSource(t *testing.T) {
+	realMv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Skip("no mv on PATH")
+	}
+	root := t.TempDir()
+	segment := filepath.Join(t.TempDir(), asyncTestSegment)
+	writeFile(t, segment, "segment content")
+	source := filepath.Join(root, testReplica0, streamingTestDatabaseA)
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(source, replicaReceiveMarkerName), "")
+	stubs := t.TempDir()
+	listing := filepath.Join(t.TempDir(), "listing")
+	writeStub(t, stubs, "mv", "ls -A \"$(dirname \"$3\")\" > "+shellQuote(listing)+
+		"\nexec "+shellQuote(realMv)+" \"$@\"\n")
+
+	cmd := exec.Command("sh", "-c", asyncArchiveScript, "sh",
+		segment, asyncTestSegment, root, streamingTestDatabaseA, root+".replicas")
+	cmd.Env = append(os.Environ(), "PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("archive script: %v\n%s", err, out)
+	}
+	if got := strings.Fields(readFile(t, listing)); !slices.Equal(got, []string{replicaReceiveMarkerName}) {
+		t.Errorf("source directory before the rename = %v, want only the marker", got)
+	}
+	if got := readFile(t, filepath.Join(source, asyncTestSegment)); got != "segment content" {
+		t.Errorf("replica's copy = %q", got)
 	}
 }
 
@@ -557,4 +597,18 @@ func TestReconcileReplicationPVC(t *testing.T) {
 	if err := r.Get(ctx, key, pvc); !apierrors.IsNotFound(err) {
 		t.Errorf("replication PVC still there after its release (err %v)", err)
 	}
+}
+
+// dirNames returns the names in dir, hidden ones included, sorted.
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
 }

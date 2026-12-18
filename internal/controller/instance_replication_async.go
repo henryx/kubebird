@@ -99,8 +99,13 @@ const (
 // <segment path> <segment file name> <archive root> <database file name>
 // <replica list>". It copies the segment into every
 // <archive root>/<replica>/<database>/ holding replicaReceiveMarkerName,
-// through a hidden temporary file renamed into place, so a replica never
-// reads a partial segment. A copy already there is skipped, so a retry
+// through a temporary file renamed into place, so a replica never reads a
+// partial segment. The temporary file is staged in <replica>/, the
+// directory above the one the replica reads from, not next to the segment:
+// a replica opens every file in its source directory, hidden ones too, so a
+// temporary file renamed between its listing and its open failed the
+// replica (confirmed against 5.0.4, see "Async mode" in
+// docs/design/replication-research.md). A copy already there is skipped, so a retry
 // after a failure goes on where it stopped; one a replica applied and
 // deleted meanwhile is copied again, and skipped by the replica as already
 // applied. A failed command is retried by Firebird, and fails at once:
@@ -127,8 +132,8 @@ deliver() {
 		d="$r$4/"
 		[ -f "$d` + replicaReceiveMarkerName + `" ] || continue
 		[ -f "$d$2" ] && continue
-		cp "$1" "$d.$2.tmp" || return 1
-		mv -f "$d.$2.tmp" "$d$2" || return 1
+		cp "$1" "$r.$4.$2.tmp" || return 1
+		mv -f "$r.$4.$2.tmp" "$d$2" || return 1
 	done
 }
 deliver "$@"
