@@ -640,22 +640,22 @@ func incrementalBackupScript(instance *kubebirdv1.Instance, dir string, retentio
 }
 
 // scheduledBackupUniqueTimestampScript renders the shell snippet that sets
-// $TS to a UTC timestamp (scheduledBackupTimestampDate) no other run of
-// the same frequency uses — factored out of scheduledBackupScript so it
-// can be exercised directly against a real temporary directory in tests.
-// A run claims the current timestamp by creating the file dir/.claim-$TS
-// with a noclobber ("set -C") redirection, which the shell itself opens
-// with O_EXCL, so of several runs starting within the same second only one
-// gets it. It deliberately doesn't use "mkdir": the uutils coreutils
-// mkdir (Ubuntu 26.04's default) reports success to every one of several
+// $TS to a UTC timestamp (scheduledBackupTimestampDate) no other run of the
+// same frequency uses — factored out of scheduledBackupScript so it can be
+// exercised directly against a real temporary directory in tests. A run
+// claims the current timestamp by creating the file dir/.claim-$TS with a
+// noclobber ("set -C") redirection, which the shell itself opens with
+// O_EXCL, so of several runs starting within the same second only one gets
+// it. It deliberately doesn't use "mkdir": the uutils coreutils mkdir
+// (Ubuntu 26.04's default) reports success to every one of several
 // processes racing to create the same directory, letting two runs share a
-// timestamp and one's EXIT trap remove the other's claim. It also skips a timestamp a backup file (or
-// mode.incremental pool, or level 1 backup in one) in dir already carries,
-// left by a run that finished within the same second it started and has
-// dropped its claim since. Whenever either check fails,
-// it waits a second and tries the next timestamp. The claim is removed
-// when the script exits; one left behind by a killed run is pruned along
-// with expired backups (see pruneScheduledBackupsScript).
+// timestamp and one's EXIT trap remove the other's claim. It also skips a
+// timestamp a backup file (or mode.incremental pool, or level 1 backup in
+// one) in dir already carries, left by a run that finished within the same
+// second it started and has dropped its claim since. Whenever either check
+// fails, it waits a second and tries the next timestamp. The claim is
+// removed when the script exits; one left behind by a killed run is pruned
+// along with expired backups (see pruneScheduledBackupsScript).
 func scheduledBackupUniqueTimestampScript(dir string) string {
 	claim := fmt.Sprintf("%s/%s\"$TS\"", strconv.Quote(dir), scheduledBackupClaimPrefix)
 	var b strings.Builder

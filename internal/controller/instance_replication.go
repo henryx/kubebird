@@ -121,16 +121,17 @@ func replicatedDatabases(instance *kubebirdv1.Instance) []string {
 
 // replicaTargets returns, per database file name, the sorted names of the
 // replicas the primary sends that database's changes to: a Streaming
-// replica for the databases it holds (status.replication.replicas[].databases),
-// a Seeding one for those plus the ones the seed in progress copies to it,
-// and a Failed one that missed changes (failedAt set) for the databases it
-// held, so that seeding it again lists the same replicas and only changes
-// the primary's hold. A seeding replica is listed before its copy is done because the
-// primary's server only starts once it is
-// (docs/design/replication-research.md, section 4): it then
-// streams right away, and finishing the seed leaves replication.conf, and
-// so the primary's pod, alone. A database no replica holds yet has none,
-// so creating one doesn't change replication.conf either.
+// replica for the databases it holds
+// (status.replication.replicas[].databases), a Seeding one for those plus
+// the ones the seed in progress copies to it, and a Failed one that missed
+// changes (failedAt set) for the databases it held, so that seeding it
+// again lists the same replicas and only changes the primary's hold. A
+// seeding replica is listed before its copy is done because the primary's
+// server only starts once it is (docs/design/replication-research.md,
+// section 4): it then streams right away, and finishing the seed leaves
+// replication.conf, and so the primary's pod, alone. A database no replica
+// holds yet has none, so creating one doesn't change replication.conf
+// either.
 func replicaTargets(instance *kubebirdv1.Instance) map[string][]string {
 	status := instance.Status.Replication
 	if status == nil {
@@ -200,11 +201,11 @@ func replicationConfig(instance *kubebirdv1.Instance, password string) string {
 	return b.String()
 }
 
-// checkReplicationSupported refuses replication the primary can't run:
-// async mode (not implemented yet), a server older than Firebird 4.0
-// (once its version is known: CEL already refuses a spec.version starting
-// with "3.", but not a tag like "latest"), and, in sync mode, a SYSDBA
-// password replication.conf can't hold (async mode's holds none). A detected version of another major than
+// checkReplicationSupported refuses replication the primary can't run: a
+// server older than Firebird 4.0 (once its version is known: CEL already
+// refuses a spec.version starting with "3.", but not a tag like "latest"),
+// and, in sync mode, a SYSDBA password replication.conf can't hold (async
+// mode's holds none). A detected version of another major than
 // spec.version's (e.g. a 3.0 server being upgraded to 4.0, with replicas
 // added at the same time) is stale: refusing on it would keep the
 // StatefulSet from ever running the new version to detect.
