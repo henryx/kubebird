@@ -241,6 +241,11 @@ must be seeded again, holding as many rows as the primary. The primary's Statefu
 gained exactly one ControllerRevision (`primaryRevision`), proving the reseed restarted the primary
 once rather than twice, and the full reseed must have removed `stale.fdb`.
 
+The reseed step failed CI once (on 2026-12-15, in the 4.0.3 leg) with a `Failed` replica whose
+message was "Seeding from the primary". It read the replica's state and then its message in two
+`kubectl` calls, and the controller started the reseed between them. It now reads both in one
+jsonpath, so a `Failed` state is always checked against its own message.
+
 The next step moves to another release of the same major version and back (`otherPatchRelease`:
 `4.0.3` and `4.0.5`, or `5.0.4` and `5.0.3`; skipped when there's none). Both replicas must report
 `Streaming` on every poll, a read through `<name>-ro` must succeed during the `Restarting` stage

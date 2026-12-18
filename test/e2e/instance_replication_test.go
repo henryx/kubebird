@@ -291,7 +291,10 @@ spec:
 			cmd = exec.Command("kubectl", "delete", "pod", repl.replicaPodName(1), "-n", namespace, "--wait=false")
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
-			statePath := "{.status.replication.replicas[1].state}"
+			// State and message in one read: read apart, a reseed can start
+			// between them, a Failed state then paired with "Seeding from the
+			// primary".
+			statusPath := `{.status.replication.replicas[1].state}{"\n"}{.status.replication.replicas[1].message}`
 			deadline := time.Now().Add(3 * time.Minute)
 			rows := 2
 			for {
@@ -302,10 +305,10 @@ spec:
 				// takes a Streaming replica out of Streaming here. The
 				// primary may be restarting already, dropping the replica
 				// from its replication.conf.
-				if state := repl.jsonPath(Default, statePath); state != "Streaming" {
+				state, message, _ := strings.Cut(repl.jsonPath(Default, statusPath), "\n")
+				if state != "Streaming" {
 					if state == "Failed" {
-						Expect(repl.jsonPath(Default, "{.status.replication.replicas[1].message}")).
-							To(ContainSubstring("Missed the primary's changes to"))
+						Expect(message).To(ContainSubstring("Missed the primary's changes to"))
 					}
 					break
 				}
