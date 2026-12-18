@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -61,7 +60,11 @@ const (
 
 // concurrentBackupFrequencies are every spec.backup.retention frequency,
 // matching backupFrequencies in internal/controller.
-var concurrentBackupFrequencies = []string{"hour", "day", "week", "month", "year"}
+var concurrentBackupFrequencies = []string{hourlyFrequency, "day", "week", "month", "year"}
+
+// hourlyFrequency is the hourly spec.backup.retention frequency, the one
+// whose real schedule can tick while a spec runs.
+const hourlyFrequency = "hour"
 
 // createDetachedJob creates a Job from cronJob's template, the same way
 // "kubectl create job --from=cronjob/..." does, but without the owner
@@ -223,7 +226,12 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 			_, err = podExec(fmt.Sprintf(`echo $$ > %[1]s
 exec </dev/null >/dev/null 2>&1
-nohup sh -c 'i=0; while :; do i=$((i+1)); echo "INSERT INTO WRITES VALUES ($i); COMMIT;" | isql -q -user SYSDBA -password %[2]q %[3]q || exit 1; sleep 0.5; done' &
+nohup sh -c 'i=0
+while :; do
+	i=$((i+1))
+	echo "INSERT INTO WRITES VALUES ($i); COMMIT;" | isql -q -user SYSDBA -password %[2]q %[3]q || exit 1
+	sleep 0.5
+done' &
 echo $! > %[1]s`, concurrentBackupWriterPIDFile, password, concurrentBackupDBConn))
 			Expect(err).NotTo(HaveOccurred())
 
@@ -246,7 +254,7 @@ echo $! > %[1]s`, concurrentBackupWriterPIDFile, password, concurrentBackupDBCon
 			}
 			for _, job := range jobs {
 				// Job names are "<instance>-concurrent-<frequency>[-<n>]".
-				freq := strings.SplitN(strings.TrimPrefix(job, concurrentBackupInstanceName+"-concurrent-"), "-", 2)[0]
+				freq, _, _ := strings.Cut(strings.TrimPrefix(job, concurrentBackupInstanceName+"-concurrent-"), "-")
 				createDetachedJob(job, concurrentBackupInstanceName+"-backup-"+freq)
 			}
 
@@ -283,7 +291,7 @@ echo $! > %[1]s`, concurrentBackupWriterPIDFile, password, concurrentBackupDBCon
 			By("writing one distinct, compressed backup per run into each frequency's directory")
 			for _, freq := range concurrentBackupFrequencies {
 				want := 1
-				if freq == "hour" {
+				if freq == hourlyFrequency {
 					want += concurrentBackupExtraHourlyRuns
 				}
 				files := listBackupFiles(freq)

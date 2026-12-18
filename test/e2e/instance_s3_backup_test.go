@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -30,6 +29,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/henryx/kubebird/test/utils"
 )
@@ -66,16 +66,20 @@ func s3InstancePrefix(instance string) string {
 // s3CLIEnv returns the environment pointing the AWS CLI at Silo with
 // instance's "<instance>-s3-credentials" Secret, the same way Kubebird's
 // own AWS CLI containers get it.
-func s3CLIEnv(instance string) []map[string]any {
+func s3CLIEnv(instance string) []corev1.EnvVar {
 	credentials := instance + "-s3-credentials"
-	return []map[string]any{
-		{"name": "AWS_ENDPOINT_URL", "value": siloEndpoint},
-		{"name": "AWS_DEFAULT_REGION", "value": "us-east-1"},
-		{"name": "AWS_PAGER", "value": ""},
-		{"name": "AWS_ACCESS_KEY_ID", "valueFrom": map[string]any{
-			"secretKeyRef": map[string]any{"name": credentials, "key": "AWS_ACCESS_KEY_ID"}}},
-		{"name": "AWS_SECRET_ACCESS_KEY", "valueFrom": map[string]any{
-			"secretKeyRef": map[string]any{"name": credentials, "key": "AWS_SECRET_ACCESS_KEY"}}},
+	fromSecret := func(key string) *corev1.EnvVarSource {
+		return &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: credentials},
+			Key:                  key,
+		}}
+	}
+	return []corev1.EnvVar{
+		{Name: "AWS_ENDPOINT_URL", Value: siloEndpoint},
+		{Name: "AWS_DEFAULT_REGION", Value: "us-east-1"},
+		{Name: "AWS_PAGER", Value: ""},
+		{Name: "AWS_ACCESS_KEY_ID", ValueFrom: fromSecret("AWS_ACCESS_KEY_ID")},
+		{Name: "AWS_SECRET_ACCESS_KEY", ValueFrom: fromSecret("AWS_SECRET_ACCESS_KEY")},
 	}
 }
 
@@ -84,13 +88,13 @@ func s3CLIEnv(instance string) []map[string]any {
 // output once it exits.
 func s3CLI(instance, script string) (string, error) {
 	overrides, err := json.Marshal(map[string]any{
-		"spec": map[string]any{
-			"restartPolicy": "Never",
-			"containers": []map[string]any{{
-				"name":    "aws",
-				"image":   s3CLIImage,
-				"command": []string{"sh", "-c", "set -e\n" + script},
-				"env":     s3CLIEnv(instance),
+		"spec": corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{
+				Name:    "aws",
+				Image:   s3CLIImage,
+				Command: []string{"sh", "-c", "set -e\n" + script},
+				Env:     s3CLIEnv(instance),
 			}},
 		},
 	})
@@ -109,7 +113,7 @@ func s3CLI(instance, script string) (string, error) {
 
 	var phase string
 	deadline := time.Now().Add(3 * time.Minute)
-	for phase != "Succeeded" && phase != "Failed" {
+	for phase != string(corev1.PodSucceeded) && phase != string(corev1.PodFailed) {
 		if time.Now().After(deadline) {
 			return "", fmt.Errorf("AWS CLI script didn't finish in time (phase %q)", phase)
 		}
@@ -124,7 +128,7 @@ func s3CLI(instance, script string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if phase == "Failed" {
+	if phase == string(corev1.PodFailed) {
 		return output, fmt.Errorf("AWS CLI script failed: %s", output)
 	}
 	return output, nil
@@ -144,7 +148,8 @@ type s3Object struct {
 // key.
 func s3ObjectsFor(instance, dir string) ([]s3Object, error) {
 	keyPrefix := fmt.Sprintf("%s/%s/%s/", namespace, instance, dir)
-	output, err := s3CLI(instance, fmt.Sprintf(`LIST=$(aws s3api list-objects-v2 --bucket %[1]q --prefix %[2]q --query 'Contents[].Key' --output text)
+	output, err := s3CLI(instance, fmt.Sprintf(`LIST=$(aws s3api list-objects-v2 --bucket %[1]q --prefix %[2]q \
+	--query 'Contents[].Key' --output text)
 for KEY in $LIST; do
 	[ "$KEY" != None ] || continue
 	printf 'OBJECT %%s ' "$KEY"
@@ -156,7 +161,7 @@ done
 		return nil, err
 	}
 	var objects []s3Object
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		if !strings.HasPrefix(line, "OBJECT ") {
 			continue
 		}
@@ -189,7 +194,8 @@ func s3Keys(objects []s3Object) []string {
 
 // s3PlantFor uploads a small object at key under instance's prefix.
 func s3PlantFor(instance, key string) error {
-	_, err := s3CLI(instance, fmt.Sprintf("echo old | aws s3 cp --only-show-errors - %q\n", s3InstancePrefix(instance)+"/"+key))
+	_, err := s3CLI(instance,
+		fmt.Sprintf("echo old | aws s3 cp --only-show-errors - %q\n", s3InstancePrefix(instance)+"/"+key))
 	return err
 }
 
@@ -349,7 +355,7 @@ spec:
 			// More than one when the CronJob's own hourly tick ran meanwhile.
 			Eventually(func(g Gomega) {
 				expectNoActiveJobs(g, s3CronJob)
-				objects, err := s3ObjectsFor(s3InstanceName, "hour")
+				objects, err := s3ObjectsFor(s3InstanceName, hourlyFrequency)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(objects).NotTo(BeEmpty())
 				for _, object := range objects {
@@ -430,10 +436,10 @@ const (
 	s3StreamingOtherDatabase = "other.fdb"
 )
 
-// s3StreamingLogs returns the logs of container in the streaming
-// Instance's pod.
-func s3StreamingLogs(container string) string {
-	cmd := exec.Command("kubectl", "logs", s3StreamingPodName, "-n", namespace, "-c", container)
+// s3StreamingRestoreLogs returns the logs of the streaming Instance's
+// backup-restore init container.
+func s3StreamingRestoreLogs() string {
+	cmd := exec.Command("kubectl", "logs", s3StreamingPodName, "-n", namespace, "-c", "backup-restore")
 	output, err := utils.Run(cmd)
 	Expect(err).NotTo(HaveOccurred())
 	return output
@@ -513,7 +519,8 @@ spec:
 			cmd := exec.Command("kubectl", "delete", "instance", s3StreamingInstanceName, "-n", namespace,
 				"--ignore-not-found", "--timeout=3m")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "pvc", s3StreamingInstanceName+"-primary", "-n", namespace, "--ignore-not-found")
+			cmd = exec.Command("kubectl", "delete", "pvc", s3StreamingInstanceName+"-primary", "-n", namespace,
+				"--ignore-not-found")
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "secret", s3StreamingInstanceName+"-user-sysdba", userSecret,
 				s3StreamingCredentials, "-n", namespace, "--ignore-not-found")
@@ -533,8 +540,9 @@ spec:
 			Expect(output).To(BeEmpty())
 
 			By("finding nothing to restore from the empty bucket, then marking the primary volume restored")
-			Expect(s3StreamingLogs("backup-restore")).To(ContainSubstring("holds no backup to restore"))
-			Eventually(func() bool { return s3StreamingFileExists(s3RestoredMarker) }, time.Minute, 2*time.Second).Should(BeTrue())
+			Expect(s3StreamingRestoreLogs()).To(ContainSubstring("holds no backup to restore"))
+			Eventually(func() bool { return s3StreamingFileExists(s3RestoredMarker) }, time.Minute, 2*time.Second).
+				Should(BeTrue())
 
 			By("creating a marker table as the regular user, the database's owner")
 			password, err := getSecretField(userSecret, "password")
@@ -574,7 +582,7 @@ spec:
 			// waiting for it also keeps its in-flight .partial out.
 			Eventually(func(g Gomega) {
 				expectNoActiveJobs(g, s3StreamingCronJob)
-				objects, err := s3ObjectsFor(s3StreamingInstanceName, "hour")
+				objects, err := s3ObjectsFor(s3StreamingInstanceName, hourlyFrequency)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(objects).NotTo(BeEmpty())
 				for _, object := range objects {
@@ -655,7 +663,7 @@ spec:
 			By("re-applying the Instance CR with another database instead")
 			applyS3Manifest(streamingManifest(lateDatabase))
 			waitForS3InstanceDatabases(s3StreamingInstanceName, s3StreamingOtherDatabase)
-			Expect(s3StreamingLogs("backup-restore")).To(ContainSubstring("Restoring the backups from S3"))
+			Expect(s3StreamingRestoreLogs()).To(ContainSubstring("Restoring the backups from S3"))
 			cmd := exec.Command("kubectl", "get", "instance", s3StreamingInstanceName, "-n", namespace,
 				"-o", "jsonpath={.status.warning}")
 			output, err := utils.Run(cmd)
@@ -678,7 +686,7 @@ spec:
 			output, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).NotTo(Equal(firstUID), "the pod was restarted")
-			Expect(s3StreamingLogs("backup-restore")).To(ContainSubstring("Restoring the backups from S3"))
+			Expect(s3StreamingRestoreLogs()).To(ContainSubstring("Restoring the backups from S3"))
 
 			By("finding the marker row as the regular user, with its retained Secret's password")
 			password, err := getSecretField(userSecret, "password")
@@ -706,7 +714,7 @@ spec:
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(output).To(Equal("true"))
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
-			Expect(s3StreamingLogs("backup-restore")).To(ContainSubstring("already restored"))
+			Expect(s3StreamingRestoreLogs()).To(ContainSubstring("already restored"))
 			output, err = s3LoginTo(s3StreamingInstanceName, s3UserKey, password, "SELECT ID FROM MARKER;")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(ContainSubstring("42"))

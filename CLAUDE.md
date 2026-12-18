@@ -104,7 +104,7 @@ Treat the README sample as the source of truth for spec shape, and check with th
 ```bash
 make manifests generate   # after editing api/v1/*_types.go: regen CRDs/RBAC + DeepCopy methods
 make fmt vet               # format and vet
-make lint                  # golangci-lint (config: .golangci.yml)
+make lint                  # golangci-lint (config: .golangci.yml; includes test/e2e via build-tags: [e2e])
 make lint-fix               # golangci-lint --fix
 make test                  # unit/envtest suite (runs manifests generate fmt vet setup-envtest first)
 make test-e2e               # e2e suite against a Kind cluster (creates/tears down $KIND_CLUSTER, default "kubebuilder-test-e2e"); needs `kind` on PATH, else pass KIND=$PWD/bin/kind; runs with `-timeout 90m`, since the full suite outlasts go test's 10m default

@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -83,7 +82,8 @@ spec:
 `, versionUpgradeInstanceName, namespace, version, versionUpgradeDatabaseName)
 	}
 
-	Context(fmt.Sprintf("Instance version upgrade from %s to %s across delete/recreate", versionUpgradeFromVersion, versionUpgradeToVersion), Ordered, func() {
+	Context(fmt.Sprintf("Instance version upgrade from %s to %s across delete/recreate",
+		versionUpgradeFromVersion, versionUpgradeToVersion), Ordered, func() {
 		AfterAll(func() {
 			By("deleting the " + versionUpgradeInstanceName + " Instance, if it still exists")
 			cmd := exec.Command("kubectl", "delete", "instance", versionUpgradeInstanceName,
@@ -91,7 +91,8 @@ spec:
 			_, _ = utils.Run(cmd)
 		})
 
-		It(fmt.Sprintf("should provision database A on Firebird %s and create a marker table", versionUpgradeFromVersion), func() {
+		It(fmt.Sprintf("should provision database A on Firebird %s and create a marker table",
+			versionUpgradeFromVersion), func() {
 			By("applying the Instance CR with database A, version " + versionUpgradeFromVersion + ", and a backup volume")
 			cmd := exec.Command("kubectl", "apply", "-f", "-")
 			cmd.Stdin = strings.NewReader(manifest(versionUpgradeFromVersion))
@@ -118,11 +119,13 @@ spec:
 			expectFirebirdVersionLabel(versionUpgradeInstanceName, versionUpgradePodName, versionUpgradeFromVersion)
 
 			By("creating a marker table to prove data survives the upgrade")
-			_, err = versionUpgradeRunIsql(versionUpgradePodName, versionUpgradeSecretName, "CREATE TABLE PRE_UPGRADE (ID INTEGER);\nCOMMIT;\nQUIT;\n")
+			_, err = versionUpgradeRunIsql(versionUpgradePodName, versionUpgradeSecretName,
+				"CREATE TABLE PRE_UPGRADE (ID INTEGER);\nCOMMIT;\nQUIT;\n")
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It(fmt.Sprintf("should restore database A under Firebird %s after delete/recreate with a bumped version", versionUpgradeToVersion), func() {
+		It(fmt.Sprintf("should restore database A under Firebird %s after delete/recreate with a bumped version",
+			versionUpgradeToVersion), func() {
 			By("deleting the Instance, which backs up database A using Firebird " + versionUpgradeFromVersion + "'s gbak")
 			cmd := exec.Command("kubectl", "delete", "instance", versionUpgradeInstanceName, "-n", namespace)
 			_, err := utils.Run(cmd)

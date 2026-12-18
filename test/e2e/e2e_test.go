@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -221,6 +220,9 @@ var _ = Describe("Manager", Ordered, func() {
 			// +kubebuilder:scaffold:e2e-metrics-webhooks-readiness
 
 			By("creating the curl-metrics pod to access the metrics endpoint")
+			curlScript := fmt.Sprintf("for i in $(seq 1 30); do "+
+				"curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics "+
+				"&& exit 0 || sleep 2; done; exit 1", token, metricsServiceName, namespace)
 			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
 				"--namespace", namespace,
 				"--image=curlimages/curl:latest",
@@ -231,9 +233,7 @@ var _ = Describe("Manager", Ordered, func() {
 							"name": "curl",
 							"image": "curlimages/curl:latest",
 							"command": ["/bin/sh", "-c"],
-							"args": [
-								"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
-							],
+							"args": [%q],
 							"securityContext": {
 								"readOnlyRootFilesystem": true,
 								"allowPrivilegeEscalation": false,
@@ -249,7 +249,7 @@ var _ = Describe("Manager", Ordered, func() {
 						}],
 						"serviceAccountName": "%s"
 					}
-				}`, token, metricsServiceName, namespace, serviceAccountName))
+				}`, curlScript, serviceAccountName))
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
 
@@ -276,7 +276,7 @@ var _ = Describe("Manager", Ordered, func() {
 
 		// +kubebuilder:scaffold:e2e-webhooks-checks
 
-		// instanceLifecycleSpecs (test/e2e/instance_test.go) exercises the
+		// instanceLifecycleSpecs (test/e2e/instance_lifecycle_test.go) exercises the
 		// Instance CRD end to end: cross-field validation, deployment of
 		// the Secret/ConfigMap/Service/StatefulSet, real database
 		// provisioning inside the Firebird container, adding a database
@@ -284,7 +284,7 @@ var _ = Describe("Manager", Ordered, func() {
 		// cleanup on deletion.
 		instanceLifecycleSpecs()
 
-		// instanceBackupOrphanSpecs (test/e2e/instance_test.go) exercises
+		// instanceBackupOrphanSpecs (test/e2e/instance_backup_orphan_test.go) exercises
 		// deleting and recreating an Instance under the same name with a
 		// changed spec.databases: a database dropped from the new
 		// generation is never restored and its backup file is left
@@ -293,7 +293,7 @@ var _ = Describe("Manager", Ordered, func() {
 		// from and is created fresh.
 		instanceBackupOrphanSpecs()
 
-		// instanceTableRestoreSpecs (test/e2e/instance_test.go)
+		// instanceTableRestoreSpecs (test/e2e/instance_table_restore_test.go)
 		// exercises that user data, not just the database file's
 		// existence, survives repeated delete/recreate cycles: a
 		// table created after first provisioning is still there

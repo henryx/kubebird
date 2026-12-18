@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -98,7 +97,7 @@ spec:
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("creating a test table in database A")
-			_, err = tableRestoreRunIsql(tableRestoreSecretName, "CREATE TABLE TABLE_ONE (ID INTEGER);\nCOMMIT;\nQUIT;\n")
+			err = tableRestoreRunIsql(tableRestoreSecretName, "CREATE TABLE TABLE_ONE (ID INTEGER);\nCOMMIT;\nQUIT;\n")
 			Expect(err).NotTo(HaveOccurred())
 
 			By("finding the test table in the freshly-created database")
@@ -142,7 +141,7 @@ spec:
 			Expect(schema).To(ContainSubstring("TABLE_ONE"))
 
 			By("creating a second test table in the restored database")
-			_, err = tableRestoreRunIsql(tableRestoreSecretName, "CREATE TABLE TABLE_TWO (ID INTEGER);\nCOMMIT;\nQUIT;\n")
+			err = tableRestoreRunIsql(tableRestoreSecretName, "CREATE TABLE TABLE_TWO (ID INTEGER);\nCOMMIT;\nQUIT;\n")
 			Expect(err).NotTo(HaveOccurred())
 		})
 
@@ -185,15 +184,16 @@ spec:
 // database, authenticating as SYSDBA with the password read from
 // secretName, and feeds it script over stdin. Used to run DDL that changes
 // the database rather than just read from it.
-func tableRestoreRunIsql(secretName, script string) (string, error) {
+func tableRestoreRunIsql(secretName, script string) error {
 	password, err := getSecretField(secretName, "password")
 	if err != nil {
-		return "", err
+		return err
 	}
 	cmd := exec.Command("kubectl", "exec", "-i", tableRestorePodName, "-n", namespace, "-c", firebirdContainer,
 		"--", "isql", "-user", "SYSDBA", "-password", password, tableRestoreDBPath)
 	cmd.Stdin = strings.NewReader(script)
-	return utils.Run(cmd)
+	_, err = utils.Run(cmd)
+	return err
 }
 
 // tableRestoreExtractSchema returns the full DDL of the e2e-table-restore

@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -30,6 +29,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/henryx/kubebird/test/utils"
 )
@@ -62,26 +62,28 @@ var s3LoadCheckPattern = regexp.MustCompile(`CHECK (\S+) MARKER=(\d+) BULK=(\d+)
 // pointed at Silo (see s3CLIEnv), and returns its output once it succeeds.
 func s3LoadVerify(script string) string {
 	const bin = "/kubebird-e2e/bin"
+	const binVolume = "bin"
 	overrides, err := json.Marshal(map[string]any{
-		"spec": map[string]any{
-			"restartPolicy": "Never",
-			"initContainers": []map[string]any{{
-				"name":         "aws-install",
-				"image":        s3CLIImage,
-				"command":      []string{"sh", "-c", "cp -a \"$(dirname \"$(readlink -f \"$(command -v aws)\")\")/.\" " + bin + "/"},
-				"volumeMounts": []map[string]any{{"name": "bin", "mountPath": bin}},
+		"spec": corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			InitContainers: []corev1.Container{{
+				Name:  "aws-install",
+				Image: s3CLIImage,
+				Command: []string{"sh", "-c",
+					"cp -a \"$(dirname \"$(readlink -f \"$(command -v aws)\")\")/.\" " + bin + "/"},
+				VolumeMounts: []corev1.VolumeMount{{Name: binVolume, MountPath: bin}},
 			}},
-			"containers": []map[string]any{{
-				"name":    "verify",
-				"image":   "firebirdsql/firebird:" + firebirdVersion,
-				"command": []string{"sh", "-c", "set -e\nexport PATH=" + bin + ":/opt/firebird/bin:$PATH\n" + script},
-				"env":     s3CLIEnv(s3LoadInstanceName),
-				"volumeMounts": []map[string]any{
-					{"name": "bin", "mountPath": bin, "readOnly": true},
+			Containers: []corev1.Container{{
+				Name:    "verify",
+				Image:   "firebirdsql/firebird:" + firebirdVersion,
+				Command: []string{"sh", "-c", "set -e\nexport PATH=" + bin + ":/opt/firebird/bin:$PATH\n" + script},
+				Env:     s3CLIEnv(s3LoadInstanceName),
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: binVolume, MountPath: bin, ReadOnly: true},
 				},
 			}},
-			"volumes": []map[string]any{
-				{"name": "bin", "emptyDir": map[string]any{}},
+			Volumes: []corev1.Volume{
+				{Name: binVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 			},
 		},
 	})
@@ -101,12 +103,12 @@ func s3LoadVerify(script string) string {
 		output, err := utils.Run(cmd)
 		g.Expect(err).NotTo(HaveOccurred())
 		phase = output
-		g.Expect(phase).To(BeElementOf("Succeeded", "Failed"))
+		g.Expect(phase).To(BeElementOf(string(corev1.PodSucceeded), string(corev1.PodFailed)))
 	}, 10*time.Minute, 2*time.Second).Should(Succeed())
 	cmd = exec.Command("kubectl", "logs", s3LoadVerifyPod, "-n", namespace, "-c", "verify")
 	output, err := utils.Run(cmd)
 	Expect(err).NotTo(HaveOccurred())
-	Expect(phase).To(Equal("Succeeded"), "verify Pod failed:\n%s", output)
+	Expect(phase).To(Equal(string(corev1.PodSucceeded)), "verify Pod failed:\n%s", output)
 	return output
 }
 
@@ -263,7 +265,12 @@ QUIT;
 			password, err := getSecretField(s3LoadSysdbaSecret, "password")
 			Expect(err).NotTo(HaveOccurred())
 			_, err = podExec(fmt.Sprintf(`exec </dev/null >/dev/null 2>&1
-nohup sh -c 'i=0; while :; do i=$((i+1)); echo "INSERT INTO WRITES VALUES ($i); COMMIT;" | isql -q -user SYSDBA -password %[2]q %[3]q || exit 1; sleep 0.5; done' &
+nohup sh -c 'i=0
+while :; do
+	i=$((i+1))
+	echo "INSERT INTO WRITES VALUES ($i); COMMIT;" | isql -q -user SYSDBA -password %[2]q %[3]q || exit 1
+	sleep 0.5
+done' &
 echo $! > %[1]s`, s3LoadWriterPIDFile, password, s3LoadDBConn))
 			Expect(err).NotTo(HaveOccurred())
 			Eventually(countWrites, time.Minute, time.Second).Should(BeNumerically(">", 0), "the writer never committed")
@@ -277,7 +284,7 @@ echo $! > %[1]s`, s3LoadWriterPIDFile, password, s3LoadDBConn))
 			}
 			for _, job := range jobs {
 				// Job names are "<instance>-load-<frequency>[-<n>]".
-				freq := strings.SplitN(strings.TrimPrefix(job, s3LoadInstanceName+"-load-"), "-", 2)[0]
+				freq, _, _ := strings.Cut(strings.TrimPrefix(job, s3LoadInstanceName+"-load-"), "-")
 				createDetachedJob(job, s3LoadInstanceName+"-backup-"+freq)
 			}
 
@@ -314,10 +321,11 @@ echo $! > %[1]s`, s3LoadWriterPIDFile, password, s3LoadDBConn))
 			// own timestamp, so one object per run means none overwrote
 			// another's.
 			By("streaming one backup per run, each under its own timestamp, and leaving nothing partial")
-			pattern := regexp.MustCompile(`^[a-z]+/` + strings.TrimSuffix(s3LoadDatabaseName, ".fdb") + `-[0-9]{8}T[0-9]{6}Z\.fbk$`)
+			pattern := regexp.MustCompile(
+				`^[a-z]+/` + strings.TrimSuffix(s3LoadDatabaseName, ".fdb") + `-[0-9]{8}T[0-9]{6}Z\.fbk$`)
 			for _, freq := range concurrentBackupFrequencies {
 				want := 1
-				if freq == "hour" {
+				if freq == hourlyFrequency {
 					want += s3LoadExtraHourlyRuns
 				}
 				objects, err := s3ObjectsFor(s3LoadInstanceName, freq)
@@ -339,7 +347,7 @@ echo $! > %[1]s`, s3LoadWriterPIDFile, password, s3LoadDBConn))
 			Expect(err).NotTo(HaveOccurred())
 
 			By("restoring every backup with gbak, straight from aws s3 cp")
-			var keys []string
+			keys := make([]string, 0, len(concurrentBackupFrequencies))
 			for _, freq := range concurrentBackupFrequencies {
 				objects, err := s3ObjectsFor(s3LoadInstanceName, freq)
 				Expect(err).NotTo(HaveOccurred())
@@ -349,7 +357,11 @@ echo $! > %[1]s`, s3LoadWriterPIDFile, password, s3LoadDBConn))
 			for _, key := range keys {
 				fmt.Fprintf(&script, `rm -f /tmp/r.fdb
 aws s3 cp --only-show-errors %[2]q - | gbak -create stdin /tmp/r.fdb
-echo "SELECT 'CHECK %[1]s MARKER=' || (SELECT ID FROM MARKER) || ' BULK=' || (SELECT COUNT(*) FROM BULK) || ' WRITES=' || (SELECT COUNT(*) FROM WRITES) || ' MAXW=' || (SELECT COALESCE(MAX(ID), 0) FROM WRITES) FROM RDB\$DATABASE;" | isql -q -user SYSDBA /tmp/r.fdb
+echo "SELECT 'CHECK %[1]s MARKER=' || (SELECT ID FROM MARKER)
+	|| ' BULK=' || (SELECT COUNT(*) FROM BULK)
+	|| ' WRITES=' || (SELECT COUNT(*) FROM WRITES)
+	|| ' MAXW=' || (SELECT COALESCE(MAX(ID), 0) FROM WRITES)
+	FROM RDB\$DATABASE;" | isql -q -user SYSDBA /tmp/r.fdb
 `, key, s3InstancePrefix(s3LoadInstanceName)+"/"+key)
 			}
 			checks := s3LoadCheckPattern.FindAllStringSubmatch(s3LoadVerify(script.String()), -1)

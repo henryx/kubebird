@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -439,7 +438,8 @@ spec:
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("restoring the security database from its backup via the security-database-init initContainer, instead of seeding the image's stock default")
+			By("restoring the security database from its backup via the security-database-init initContainer, " +
+				"instead of seeding the image's stock default")
 			cmd = exec.Command("kubectl", "exec", instancePod(), "-n", namespace, "-c", firebirdContainer,
 				"--", "test", "-f", "/var/lib/firebird/data/"+securityDatabaseFile(".fdb"))
 			_, err = utils.Run(cmd)

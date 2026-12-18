@@ -33,7 +33,11 @@ proper 404 instead of a nil-pointer panic.
 
 Everything that depends on Firebird itself, kubelets, storage or the network is left to the e2e
 suite in `test/e2e`, which deploys the operator onto a Kind cluster and drives real `Instance`s. Its
-files are build-tagged `e2e` and excluded from `make test`.
+files are build-tagged `e2e` and excluded from `make test`. They're still linted: `.golangci.yml`
+sets `run.build-tags: [e2e]`, so `make lint` (and the `lint.yml` workflow) covers them. Without the
+tag golangci-lint skipped the whole package, and when it was added on 2026-12-18 it found 45 issues
+(mostly long lines and repeated strings), since fixed. The pods the S3 specs start with `kubectl run
+--overrides` are now built from `corev1` types rather than nested maps.
 
 ## Running the e2e suite
 

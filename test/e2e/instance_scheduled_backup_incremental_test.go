@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -119,7 +118,7 @@ spec:
 			incrementalBackupDir))
 		Expect(err).NotTo(HaveOccurred())
 		pools := map[string][]string{}
-		for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
 			if name, files, ok := strings.Cut(line, ":"); ok {
 				pools[name] = strings.Fields(files)
 			}
@@ -129,10 +128,11 @@ spec:
 
 	backupHistory := func() []string {
 		output, err := runIsql(incrementalBackupDBPath,
-			"SET HEADING OFF;\nSELECT RDB$BACKUP_LEVEL || ' ' || RDB$FILE_NAME FROM RDB$BACKUP_HISTORY ORDER BY RDB$BACKUP_ID;\n")
+			"SET HEADING OFF;\nSELECT RDB$BACKUP_LEVEL || ' ' || RDB$FILE_NAME FROM RDB$BACKUP_HISTORY\n"+
+				"ORDER BY RDB$BACKUP_ID;\n")
 		Expect(err).NotTo(HaveOccurred())
 		var rows []string
-		for _, line := range strings.Split(output, "\n") {
+		for line := range strings.SplitSeq(output, "\n") {
 			if line = strings.Join(strings.Fields(line), " "); line != "" {
 				rows = append(rows, line)
 			}
@@ -197,7 +197,8 @@ spec:
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("creating a marker table holding a first row")
-			_, err = runIsql(incrementalBackupDBPath, "CREATE TABLE marker (id INTEGER);\nCOMMIT;\nINSERT INTO marker VALUES (1);\nCOMMIT;\n")
+			_, err = runIsql(incrementalBackupDBPath,
+				"CREATE TABLE marker (id INTEGER);\nCOMMIT;\nINSERT INTO marker VALUES (1);\nCOMMIT;\n")
 			Expect(err).NotTo(HaveOccurred())
 		})
 
@@ -236,7 +237,8 @@ spec:
 				}
 			}
 			pool := incrementalBackupDir + "/" + firstPool
-			_, err = podExec(fmt.Sprintf("rm -f /tmp/restored.fdb && nbackup -R /tmp/restored.fdb %s/incremental-level0.nbk %s/%s",
+			_, err = podExec(fmt.Sprintf(
+				"rm -f /tmp/restored.fdb && nbackup -R /tmp/restored.fdb %s/incremental-level0.nbk %s/%s",
 				pool, pool, level1))
 			Expect(err).NotTo(HaveOccurred())
 			output, err = runIsql("/tmp/restored.fdb", "SET HEADING OFF;\nSELECT COUNT(*) FROM marker;\n")
@@ -247,7 +249,8 @@ spec:
 
 		It("should start a new pool and delete the old one once its level 0 is older than the retention", func() {
 			By("making the current pool look older than the 2h retention window")
-			_, err := podExec(fmt.Sprintf("mv %[1]s/%[2]s %[1]s/%[3]s", incrementalBackupDir, firstPool, incrementalBackupExpiredPool))
+			_, err := podExec(fmt.Sprintf("mv %[1]s/%[2]s %[1]s/%[3]s",
+				incrementalBackupDir, firstPool, incrementalBackupExpiredPool))
 			Expect(err).NotTo(HaveOccurred())
 
 			By("running a third backup Job")

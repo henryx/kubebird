@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -114,7 +113,8 @@ spec:
 			verifyBackupFiles(orphanBackupPVCName, backupBaseDir+"/a.fbk", backupBaseDir+"/b.fbk")
 		})
 
-		It("should restore only b.fdb, create c.fdb fresh, and leave a.fbk untouched when recreated with a different database set", func() {
+		It("should restore only b.fdb, create c.fdb fresh, and leave a.fbk untouched "+
+			"when recreated with a different database set", func() {
 			By("re-applying the Instance CR with b.fdb kept, a.fdb dropped, and c.fdb newly added")
 			cmd := exec.Command("kubectl", "apply", "-f", "-")
 			cmd.Stdin = strings.NewReader(manifest("b.fdb", "c.fdb"))
@@ -148,7 +148,8 @@ spec:
 				warning = output
 			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 			Expect(warning).NotTo(ContainSubstring("b.fdb"), "b.fdb was restored, so it shouldn't be reported as orphaned")
-			Expect(warning).NotTo(ContainSubstring("c.fdb"), "c.fdb was never backed up, so it shouldn't be reported as orphaned")
+			Expect(warning).NotTo(ContainSubstring("c.fdb"),
+				"c.fdb was never backed up, so it shouldn't be reported as orphaned")
 
 			By("surfacing that same warning through status.message")
 			Eventually(func(g Gomega) {

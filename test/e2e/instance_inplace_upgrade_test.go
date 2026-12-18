@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Enrico Bianchi.
@@ -143,11 +142,14 @@ spec:
 	// holds its row, and both SYSDBA (with the Secret's password) and the
 	// regular user (with its own) log in.
 	expectDataAndUsers := func(version string) {
-		output, err := runAsSysdba("SET HEADING OFF;\nSELECT rdb$get_context('SYSTEM', 'ENGINE_VERSION') FROM rdb$database;\nSELECT id FROM marker;\n")
+		output, err := runAsSysdba("SET HEADING OFF;\n" +
+			"SELECT rdb$get_context('SYSTEM', 'ENGINE_VERSION') FROM rdb$database;\n" +
+			"SELECT id FROM marker;\n")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(strings.Fields(output)).To(Equal([]string{version, "42"}))
 
-		output, err = runIsql(inPlaceUpgradeUser, inPlaceUpgradePassword, "SET HEADING OFF;\nSELECT CURRENT_USER FROM rdb$database;\n")
+		output, err = runIsql(inPlaceUpgradeUser, inPlaceUpgradePassword,
+			"SET HEADING OFF;\nSELECT CURRENT_USER FROM rdb$database;\n")
 		Expect(err).NotTo(HaveOccurred(), "the regular user must still log in with its own password")
 		Expect(strings.TrimSpace(output)).To(Equal(inPlaceUpgradeUser))
 	}
@@ -206,7 +208,8 @@ spec:
 		It("should refuse to downgrade to Firebird 3, leaving the running server alone", func() {
 			apply("3.0.14")
 			Eventually(func(g Gomega) {
-				g.Expect(instanceField("{.status.error}")).To(ContainSubstring("downgrading Firebird from 4.0.3 to 3.0.14 isn't supported"))
+				g.Expect(instanceField("{.status.error}")).
+					To(ContainSubstring("downgrading Firebird from 4.0.3 to 3.0.14 isn't supported"))
 			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 			image, err := podField(fmt.Sprintf(`{.spec.containers[?(@.name=="%s")].image}`, firebirdContainer))
 			Expect(err).NotTo(HaveOccurred())
