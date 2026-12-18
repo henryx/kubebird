@@ -20,12 +20,15 @@ limitations under the License.
 package e2e
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/henryx/kubebird/test/utils"
@@ -222,4 +225,107 @@ func podVersion(g Gomega, pod string) string {
 	g.Expect(err).NotTo(HaveOccurred())
 	_, tag, _ := strings.Cut(output, ":")
 	return tag
+}
+
+// restartReader reads through "<name>-ro" in the background during a sync
+// rollout's Restarting stage, the only stage when every replica restarts
+// while the primary is held, so reads have nowhere else to go. The stage
+// lasts a few seconds (two replicas restarted in about 7s on Kind), too
+// short to sample from a poll running a dozen kubectl calls, so it's
+// watched every 200ms, and reads are retried, each one bounded, for as long
+// as it lasts. They run from the primary's replica-seed init container:
+// the one container guaranteed to stay up for the whole stage, since it's
+// what holds the primary; a replica's own pod is the one being restarted.
+type restartReader struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	mu       sync.Mutex
+	served   bool
+	attempts int
+	failures []string
+}
+
+// restartReaderPollInterval is how often restartReader checks the stage.
+const restartReaderPollInterval = 200 * time.Millisecond
+
+// startRestartReader starts a restartReader authenticating as SYSDBA with
+// password. Stop it with stop.
+func (r replicationInstance) startRestartReader(password string) *restartReader {
+	ctx, cancel := context.WithCancel(context.Background())
+	reader := &restartReader{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer GinkgoRecover()
+		defer close(reader.done)
+		for ctx.Err() == nil {
+			if !reader.hasServed() && r.rolloutStage(ctx) == "Restarting" {
+				err := r.readThroughRO(ctx, password)
+				reader.record(err)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(restartReaderPollInterval):
+			}
+		}
+	}()
+	return reader
+}
+
+// rolloutStage returns status.replication.rollout.stage, empty when it
+// can't be read. Not through utils.Run, which would log every poll.
+func (r replicationInstance) rolloutStage(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "kubectl", "get", "instance", string(r), "-n", namespace,
+		"-o", "jsonpath={.status.replication.rollout.stage}").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(output))
+}
+
+// readThroughRO counts MARKER's rows through "<name>-ro" with isql, run in
+// the primary's replica-seed container. timeout bounds the read, since a
+// connection to a replica that just went away can hang for minutes.
+func (r replicationInstance) readThroughRO(ctx context.Context, password string) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "kubectl", "exec", "-i", r.podName(), "-n", namespace, "-c", "replica-seed",
+		"--", "timeout", "5", "isql", "-q", "-user", "SYSDBA", "-password", password,
+		r.roHost()+":"+replicationDataPath+replicationDatabase)
+	cmd.Stdin = strings.NewReader("SET BAIL ON;\nSELECT COUNT(*) FROM MARKER;\nQUIT;\n")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func (reader *restartReader) hasServed() bool {
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	return reader.served
+}
+
+func (reader *restartReader) record(err error) {
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	reader.attempts++
+	if err == nil {
+		reader.served = true
+		return
+	}
+	reader.failures = append(reader.failures, time.Now().UTC().Format("15:04:05.000")+" "+err.Error())
+}
+
+// stop stops the reader and returns whether a read was served, how many
+// were attempted, and the failed ones, each with its time, also written to
+// the spec's output.
+func (reader *restartReader) stop() (served bool, attempts int, failures []string) {
+	reader.cancel()
+	<-reader.done
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	for _, failure := range reader.failures {
+		_, _ = fmt.Fprintf(GinkgoWriter, "read through -ro failed at %s\n", failure)
+	}
+	return reader.served, reader.attempts, reader.failures
 }

@@ -362,25 +362,12 @@ spec:
 				Expect(err).NotTo(HaveOccurred())
 
 				By("reporting Upgrading, with reads served through " + repl.roService() + " while the replicas restart")
-				readDuringRestart, sawUpgrading := false, false
+				reader := repl.startRestartReader(password)
+				DeferCleanup(func() { reader.stop() }) // when the rollout fails before stop below
+				sawUpgrading := false
 				Eventually(func(g Gomega) {
 					if repl.jsonPath(g, "{.status.phase}") == "Upgrading" {
 						sawUpgrading = true
-					}
-					if repl.jsonPath(g, "{.status.replication.rollout.stage}") == "Restarting" && !readDuringRestart {
-						// isql runs in a replica's pod: the primary's is held
-						// in its init container, with no firebird container
-						// to exec into.
-						for n := range 2 {
-							cmd := exec.Command("kubectl", "exec", "-i", repl.replicaPodName(n), "-n", namespace,
-								"-c", firebirdContainer, "--", "isql", "-q", "-user", "SYSDBA", "-password", password,
-								repl.roHost()+":"+replicationDataPath+replicationDatabase)
-							cmd.Stdin = strings.NewReader("SET BAIL ON;\nSELECT COUNT(*) FROM MARKER;\nQUIT;\n")
-							if _, err := utils.Run(cmd); err == nil {
-								readDuringRestart = true
-								break
-							}
-						}
 					}
 					for n := range 2 {
 						// Checked on every poll, so StopTrying fails at once.
@@ -396,7 +383,9 @@ spec:
 					g.Expect(repl.jsonPath(g, "{.status.firebirdVersion}")).To(Equal(version))
 				}, 10*time.Minute, time.Second).Should(Succeed())
 				Expect(sawUpgrading).To(BeTrue(), "the Upgrading phase was never reported")
-				Expect(readDuringRestart).To(BeTrue(), "no read served through %s while the replicas restarted", repl.roService())
+				served, attempts, failures := reader.stop()
+				Expect(served).To(BeTrue(), "no read served through %s while the replicas restarted (%d attempted): %v",
+					repl.roService(), attempts, failures)
 				Expect(repl.jsonPath(Default, "{.status.replication.seedID}")).NotTo(Equal(seedID), "the primary was never held")
 
 				By("having started the primary's server only once both replicas were recreated")

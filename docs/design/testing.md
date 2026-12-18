@@ -92,7 +92,7 @@ the envtest suite covers that path (see "Deletion paths under envtest" below).
 
 ## Writing e2e specs
 
-Two pitfalls have each failed CI more than once.
+Three pitfalls have each failed CI more than once.
 
 Never assert `status.error` or `status.message` with a single read right after waiting for something
 else, such as `status.databases`. Later steps of the same reconcile, and later reconciles, can
@@ -107,6 +107,12 @@ frequency's backups therefore wait for the CronJob to have no active Job (`expec
 `instance_helpers_test.go`) and accept the extra backup a real tick may add.
 `instanceScheduledBackupIncrementalSpecs`, whose pools depend on every run being its own, instead
 waits until the hour has passed when it is less than 5 minutes away (`waitPastHourlyTick`).
+
+A state the operator passes through in a few seconds, such as a sync rollout's `Restarting` stage,
+can't be checked from an `Eventually` that runs many `kubectl` calls per poll: it may be sampled once
+or not at all. Watch it from a separate, cheap loop running in the background, bound every command
+that talks to a pod that may be going away, and log each failure with its time, as
+`startRestartReader` does (see "Sync replication" below).
 
 Several specs check the `kubebird.github.io/firebird-version` label through
 `expectFirebirdVersionLabel` (`instance_helpers_test.go`). It waits for `status.firebirdVersion` and
@@ -237,10 +243,26 @@ once rather than twice, and the full reseed must have removed `stale.fdb`.
 
 The next step moves to another release of the same major version and back (`otherPatchRelease`:
 `4.0.3` and `4.0.5`, or `5.0.4` and `5.0.3`; skipped when there's none). Both replicas must report
-`Streaming` on every poll, a read through `<name>-ro` must succeed during the `Restarting` stage, the
-primary's hold must show as a new `seedID`, both replica pods must have been created before the
+`Streaming` on every poll, a read through `<name>-ro` must succeed during the `Restarting` stage
+(`startRestartReader`, below), the primary's hold must show as a new `seedID`, both replica pods must have been created before the
 primary's `firebird` container started, each replica pod's version label must follow
 (`podVersionLabel`), and a new row must reach both replicas.
+
+The read during `Restarting` failed CI three times before 2026-12-18 (on 8ed84d3 in the 4.0.3 and
+5.0.4 legs, and on 1fa8e13 in the 3.0.14 leg, which replicates on 4.0.3) with "no read served
+through e2e-replication-ro while the replicas restarted". The spec used to check for the stage
+inside its main `Eventually`, whose every poll runs about a dozen `kubectl` calls, and then tried
+one read from inside each replica's own pod. On Kind the stage lasts about 7 seconds (two replicas
+restarted in 3 to 4 seconds each, 23:52:05 to 23:52:12 in the 1fa8e13 run), so a poll saw it at most
+once or twice, and its reads ran inside the very pods being restarted, with no time limit: in the
+1fa8e13 run they hung for about two minutes, long after the rollout had finished, and why they
+failed wasn't logged. The read now runs in the background (`startRestartReader`,
+`replication_helpers_test.go`), started before the version change: it checks the stage every 200ms,
+outside the main poll, and while the stage is `Restarting` it keeps reading through `<name>-ro`
+until one read succeeds, each read bounded by `timeout 5` inside the pod and 20 seconds around
+`kubectl exec`. It runs `isql` in the primary's `replica-seed` init container, the one container
+that stays up for the whole stage, since it's what holds the primary. Every failed read is written
+to the spec's output with its time and error, and the assertion reports how many were attempted.
 
 On a 4.x `Instance` only (the manifest has a local backup volume for it), the spec then upgrades to
 `5.0.4`. A replica must serve reads while the primary is stopped for the upgrade, and afterwards both
