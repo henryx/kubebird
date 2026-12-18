@@ -19,11 +19,15 @@ package controller
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
 )
@@ -186,5 +190,134 @@ func TestReconcileSysdbaSecretFromLegacy(t *testing.T) {
 	}
 	if got := user.StringData[sysdbaSecretPasswordKey] + string(user.Data[sysdbaSecretPasswordKey]); got == "" || got == "legacy-pw" {
 		t.Errorf("regular user Secret password = %q, want a generated one", got)
+	}
+}
+
+// TestReconcileUsersAppliesAndDeletes checks that reconcileUsers, through
+// fbsvcmgr, creates a user missing from the security database, gives an
+// existing one its Secret's password, deletes one no longer in
+// spec.authentication unless only its key's letter case changed, skips
+// deleting one already gone, never puts a password in an exec's command,
+// and records the users with their Secrets' versions.
+func TestReconcileUsersAppliesAndDeletes(t *testing.T) {
+	ctx := context.Background()
+	pod := newFakePod(t)
+	pod.write(t, pod.usersFile(), "EXAMPLEUSER\nGONE\n")
+	instance := usersTestInstance(kubebirdv1.AuthenticationSpec{testUserName: {}, testReportUserName: {}})
+	instance.Status.Users = []kubebirdv1.UserStatus{
+		{Name: "exampleuser", SecretVersion: "0"}, // the same user, under its old key
+		{Name: "gone", SecretVersion: "0"},
+		{Name: "vanished", SecretVersion: "0"}, // already deleted by other means
+	}
+	r := fakePodReconciler(t, pod, instance,
+		usersTestSecret(provisionUserSecret, provisionUserPassword),
+		usersTestSecret("test-user-report-reader", "report-pw"))
+
+	if err := r.reconcileUsers(ctx, instance); err != nil {
+		t.Fatalf("reconcileUsers() failed: %v", err)
+	}
+
+	var actions []string
+	for _, call := range pod.stubCalls(t, binFbsvcmgr) {
+		if fields := strings.Fields(call); !strings.Contains(call, actionDisplayUser) {
+			actions = append(actions, strings.Join(fields[6:], " "))
+		}
+	}
+	want := []string{
+		actionAddUser + " " + flagSecUsername + " " + testReportUserName + " " + flagSecPassword + " report-pw",
+		actionModifyUser + " " + flagSecUsername + " " + testUserName + " " + flagSecPassword + " " + provisionUserPassword,
+		actionDeleteUser + " " + flagSecUsername + " gone",
+	}
+	if !slices.Equal(actions, want) {
+		t.Errorf("fbsvcmgr actions = %q, want %q", actions, want)
+	}
+	if !strings.HasPrefix(pod.stubCalls(t, binFbsvcmgr)[0], "fbsvcmgr "+serviceManagerConn+" -user SYSDBA -password "+
+		provisionSysdbaPassword+" ") {
+		t.Errorf("fbsvcmgr didn't run as SYSDBA: %q", pod.stubCalls(t, binFbsvcmgr)[0])
+	}
+	pod.expectNoSecretInCommands(t, provisionSysdbaPassword, provisionUserPassword, "report-pw")
+
+	reread(t, r, instance)
+	names := make([]string, 0, len(instance.Status.Users))
+	for _, u := range instance.Status.Users {
+		if u.SecretVersion == "" || u.SecretVersion == "0" {
+			t.Errorf("user %s recorded with Secret version %q", u.Name, u.SecretVersion)
+		}
+		names = append(names, u.Name)
+	}
+	if want := []string{testReportUserName, testUserName}; !slices.Equal(names, want) {
+		t.Errorf("status.users = %v, want %v", names, want)
+	}
+}
+
+// TestReconcileUsersFailure checks that a failed lookup is returned and
+// leaves status.users alone, so the next reconcile tries again.
+func TestReconcileUsersFailure(t *testing.T) {
+	ctx := context.Background()
+	pod := newFakePod(t)
+	pod.failing(t, binFbsvcmgr)
+	instance := usersTestInstance(kubebirdv1.AuthenticationSpec{testUserName: {}})
+	r := fakePodReconciler(t, pod, instance, usersTestSecret(provisionUserSecret, provisionUserPassword))
+
+	err := r.reconcileUsers(ctx, instance)
+	if err == nil || !strings.Contains(err.Error(), "failed to look up Firebird user "+testUserName) {
+		t.Fatalf("reconcileUsers() = %v, want the lookup failure", err)
+	}
+	reread(t, r, instance)
+	if len(instance.Status.Users) != 0 {
+		t.Errorf("status.users = %v after a failure, want none", instance.Status.Users)
+	}
+}
+
+// TestFindInstancesForSecret checks that a Secret maps to the Instances of
+// its namespace referencing it, as a user's or as the s3 destination's
+// credentials, and to none when the Instances can't be listed.
+func TestFindInstancesForSecret(t *testing.T) {
+	ctx := context.Background()
+	const shared = "shared"
+	withUser := func(name, namespace, secretRef string) *kubebirdv1.Instance {
+		instance := usersTestInstance(kubebirdv1.AuthenticationSpec{testUserName: {SecretRef: secretRef}})
+		instance.Name, instance.Namespace = name, namespace
+		return instance
+	}
+	s3 := s3TestInstance(&kubebirdv1.S3BackupSpec{Bucket: testS3Bucket, Credentials: kubebirdv1.S3CredentialsSpec{SecretRef: shared}})
+	s3.Name, s3.Namespace = "s3", resourceNamespace
+	objs := []client.Object{withUser("a", resourceNamespace, ""), withUser("b", resourceNamespace, shared), s3,
+		withUser("elsewhere", "other", shared)}
+
+	scheme := versionTestClient(t).Scheme()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+		WithIndex(&kubebirdv1.Instance{}, secretRefIndexField, instanceSecretRefs).Build()
+	r := &InstanceReconciler{Client: c}
+	secretIn := func(name string) *corev1.Secret {
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resourceNamespace}}
+	}
+	names := func(requests []reconcile.Request) []string {
+		out := make([]string, 0, len(requests))
+		for _, req := range requests {
+			if req.Namespace != resourceNamespace {
+				t.Errorf("request %v from another namespace", req)
+			}
+			out = append(out, req.Name)
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	cases := map[string][]string{
+		shared:               {"b", "s3"},
+		"a-user-exampleuser": {"a"},
+		"a-user-sysdba":      {"a"},
+		"not-referenced":     nil,
+	}
+	for secret, want := range cases {
+		if got := names(r.findInstancesForSecret(ctx, secretIn(secret))); !slices.Equal(got, want) {
+			t.Errorf("Secret %s: got %v, want %v", secret, got, want)
+		}
+	}
+
+	unindexed := &InstanceReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()}
+	if got := unindexed.findInstancesForSecret(ctx, secretIn(shared)); got != nil {
+		t.Errorf("without the index: got %v, want none", got)
 	}
 }

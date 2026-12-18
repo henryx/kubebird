@@ -28,6 +28,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +41,10 @@ const (
 	testFirebird4Version = "4.0.3"
 	testLatestVersion    = "latest"
 )
+
+// s3RestoredAnnotationValue is what finishS3Restore sets
+// s3RestoredAnnotationKey to.
+const s3RestoredAnnotationValue = "true"
 
 // The databases of s3StreamingTestInstance.
 const (
@@ -292,7 +297,7 @@ func s3RestoreTestPod(instance *kubebirdv1.Instance, ready bool, annotations map
 // of an Instance with or without databases.
 func TestReconcileS3RestoreWithoutExec(t *testing.T) {
 	instance := s3StreamingTestInstance(&kubebirdv1.S3BackupSpec{Bucket: testS3Bucket})
-	restored := map[string]string{s3RestoredAnnotationKey: "true"}
+	restored := map[string]string{s3RestoredAnnotationKey: s3RestoredAnnotationValue}
 	cases := []struct {
 		name    string
 		pod     *corev1.Pod
@@ -328,12 +333,109 @@ func TestReconcileDatabasesS3StreamingSteadyState(t *testing.T) {
 		for _, db := range databases {
 			instance.Status.Databases = append(instance.Status.Databases, db.Name)
 		}
-		pod := s3RestoreTestPod(instance, true, map[string]string{s3RestoredAnnotationKey: "true"})
+		pod := s3RestoreTestPod(instance, true, map[string]string{s3RestoredAnnotationKey: s3RestoredAnnotationValue})
 		cl := versionTestClient(t, instance, pod)
 		r := &InstanceReconciler{Client: cl, Scheme: cl.Scheme()}
 		sts := &appsv1.StatefulSet{Status: appsv1.StatefulSetStatus{ReadyReplicas: 1}}
 		if err := r.reconcileDatabases(context.Background(), instance, sts); err != nil {
 			t.Errorf("with %d databases: reconcileDatabases() = %v", len(databases), err)
 		}
+	}
+}
+
+// TestReconcileS3Restore covers the reconcileS3Restore paths that exec into
+// the pod: with nothing pending, a pod not yet annotated cleans up the
+// restored backups and leaves the marker; with a database pending, a pod
+// without the marker restored the base backups at its start, so restoring
+// goes ahead, while one with the marker restored them before, so it's
+// restarted to restore them again.
+func TestReconcileS3Restore(t *testing.T) {
+	ctx := context.Background()
+	newEnv := func(t *testing.T) (*InstanceReconciler, *fakePod, *corev1.Pod) {
+		t.Helper()
+		instance := s3StreamingTestInstance(&kubebirdv1.S3BackupSpec{Bucket: testS3Bucket})
+		firebird := s3RestoreTestPod(instance, true, nil)
+		firebird.UID = "firebird-uid"
+		pod := newFakePod(t)
+		pod.write(t, backupPath(streamingTestDatabaseA), "restored from S3")
+		return fakePodReconciler(t, pod, instance, firebird), pod, firebird
+	}
+	instanceOf := func(t *testing.T, r *InstanceReconciler) *kubebirdv1.Instance {
+		t.Helper()
+		instance := s3StreamingTestInstance(&kubebirdv1.S3BackupSpec{Bucket: testS3Bucket})
+		reread(t, r, instance)
+		return instance
+	}
+	getPod := func(r *InstanceReconciler, firebird *corev1.Pod) (*corev1.Pod, error) {
+		got := &corev1.Pod{}
+		return got, r.Get(ctx, client.ObjectKeyFromObject(firebird), got)
+	}
+
+	t.Run("nothing pending", func(t *testing.T) {
+		r, pod, firebird := newEnv(t)
+		if err := r.reconcileS3Restore(ctx, instanceOf(t, r), false); err != nil {
+			t.Fatalf("reconcileS3Restore() = %v", err)
+		}
+		if pod.exists(instanceBackupDir()) || !pod.exists(s3RestoredMarker) {
+			t.Errorf("backups left: %v, marker left: %v; want false, true", pod.exists(instanceBackupDir()),
+				pod.exists(s3RestoredMarker))
+		}
+		got, err := getPod(r, firebird)
+		if err != nil || got.Annotations[s3RestoredAnnotationKey] != s3RestoredAnnotationValue {
+			t.Errorf("pod annotations = %v, %v; want it annotated as restored", got.Annotations, err)
+		}
+	})
+
+	t.Run("pending, restored at the pod's start", func(t *testing.T) {
+		r, pod, firebird := newEnv(t)
+		if err := r.reconcileS3Restore(ctx, instanceOf(t, r), true); err != nil {
+			t.Fatalf("reconcileS3Restore() = %v", err)
+		}
+		if _, err := getPod(r, firebird); err != nil {
+			t.Errorf("pod: %v, want it left running", err)
+		}
+		if !pod.exists(backupPath(streamingTestDatabaseA)) {
+			t.Error("the restored backups were removed before restoring from them")
+		}
+	})
+
+	t.Run("pending, restored before", func(t *testing.T) {
+		r, pod, firebird := newEnv(t)
+		pod.write(t, s3RestoredMarker, "")
+		err := r.reconcileS3Restore(ctx, instanceOf(t, r), true)
+		if _, ok := errors.AsType[*waitingError](err); !ok {
+			t.Fatalf("reconcileS3Restore() = %v, want waiting for the restart", err)
+		}
+		if pod.exists(s3RestoredMarker) {
+			t.Error("the marker is still there, so the restarted pod won't restore")
+		}
+		if _, err := getPod(r, firebird); !apierrors.IsNotFound(err) {
+			t.Errorf("pod: %v, want it deleted", err)
+		}
+	})
+}
+
+// TestReconcileDatabasesFinishesS3Restore checks that, without a local
+// destination, creating a pending database ends with the backups restored
+// from S3 cleaned up, the marker left and the pod annotated.
+func TestReconcileDatabasesFinishesS3Restore(t *testing.T) {
+	ctx := context.Background()
+	instance := s3StreamingTestInstance(&kubebirdv1.S3BackupSpec{Bucket: testS3Bucket})
+	instance.Status.Databases = []string{streamingTestDatabaseA}
+	firebird := s3RestoreTestPod(instance, true, nil)
+	pod := newFakePod(t)
+	r := fakePodReconciler(t, pod, instance, firebird)
+
+	if err := r.reconcileDatabases(ctx, instance, readyStatefulSet()); err != nil {
+		t.Fatalf("reconcileDatabases() = %v", err)
+	}
+	if !pod.exists(dataPath(streamingTestDatabaseB)) || !pod.exists(s3RestoredMarker) {
+		t.Errorf("%s created: %v, marker left: %v; want both", streamingTestDatabaseB,
+			pod.exists(dataPath(streamingTestDatabaseB)), pod.exists(s3RestoredMarker))
+	}
+	got := &corev1.Pod{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(firebird), got); err != nil ||
+		got.Annotations[s3RestoredAnnotationKey] != s3RestoredAnnotationValue {
+		t.Errorf("pod annotations = %v, %v; want it annotated as restored", got.Annotations, err)
 	}
 }

@@ -571,6 +571,16 @@ func (r *InstanceReconciler) setAvailable(ctx context.Context, instance *kubebir
 	return r.Status().Update(ctx, instance)
 }
 
+// instanceSecretRefs indexes an Instance under secretRefIndexField by the
+// Secrets it references (see findInstancesForSecret).
+func instanceSecretRefs(obj client.Object) []string {
+	instance, ok := obj.(*kubebirdv1.Instance)
+	if !ok {
+		return nil
+	}
+	return append(userSecretNames(instance), s3SecretNames(instance)...)
+}
+
 // findInstancesForSecret maps a Secret to the Instances that reference it
 // as the credentials of SYSDBA or of a regular user, or from their s3
 // backup destination, so Reconcile runs as soon as the Secret appears or
@@ -612,13 +622,7 @@ func findInstanceForPod(_ context.Context, pod client.Object) []reconcile.Reques
 // SetupWithManager sets up the controller with the Manager.
 func (r *InstanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &kubebirdv1.Instance{}, secretRefIndexField,
-		func(obj client.Object) []string {
-			instance, ok := obj.(*kubebirdv1.Instance)
-			if !ok {
-				return nil
-			}
-			return append(userSecretNames(instance), s3SecretNames(instance)...)
-		}); err != nil {
+		instanceSecretRefs); err != nil {
 		return fmt.Errorf("failed to index Instance by user secretRef: %w", err)
 	}
 

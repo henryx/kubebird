@@ -15,6 +15,21 @@ replaces the reconciler's SPDY executor so every exec runs on the test machine i
 directory, with the Firebird data path moved there, so a whole replica seed runs end to end without
 a cluster.
 
+`fakePod` (`instance_provision_test.go`) does the same for the Firebird pod's own execs: each runs
+its real command under `sh`, with the data, shadow and backup volumes moved into temporary
+directories (in the command and its stdin) and stub `isql`, `gbak` and `fbsvcmgr` on `PATH` that
+log their arguments and stdin and act on the files (a `CREATE DATABASE` creates one, `gbak` creates
+the database it restores, `fbsvcmgr` keeps a list of users). A non-zero exit comes back as the
+`CodeExitError` the API server's exec returns, so `databaseFileExists` tells a missing file from a
+failed exec as in a cluster. Database provisioning (creating, registering an existing file,
+dropping, restoring from a backup with or without a shadow, orphaned backup warnings, failures),
+regular users (created, updated, deleted, a key only recased) and the S3 restore's exec paths are
+tested this way, each test checking no password reached an exec's command. These were added on
+2026-12-18, raising `internal/controller`'s coverage from 82% to 88.5%; every one was first seen
+failing against a deliberate break of what it checks (20 in all), since the code already existed.
+`findInstancesForSecret` is tested on a fake client registering the same field index as the
+manager (`instanceSecretRefs`).
+
 Much of Kubebird's behaviour lives in shell scripts the controller renders into init containers,
 Jobs and execs, which run under `dash` in the Firebird images. These are tested by running the
 rendered script under `sh` with stub binaries (`gbak`, `isql`, `gfix`, `fbsvcmgr`, `aws`) on `PATH`
