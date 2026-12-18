@@ -4,8 +4,14 @@ name: Test Chart
 # "make helm-chart" must not change it), then installs it on a Kind cluster
 # with "make test-chart" (see hack/test-chart.sh).
 
+# Pushes to main and release tags run this through dev-image.yml and
+# release.yml (workflow_call), which gate publishing on it: a push trigger
+# of its own there would run it twice. A push filtered on branches doesn't
+# fire for tags.
 on:
   push:
+    branches-ignore:
+      - main
   pull_request:
   workflow_call:
 

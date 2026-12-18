@@ -34,8 +34,11 @@ Neither workflow publishes anything on its own judgement. Each calls the four te
 `workflow_call` trigger), and its build and publish job declares
 `needs: [lint, test, test-e2e, test-chart]`. A tag or a push to `main` that fails lint, the
 unit and envtest suite, any e2e leg or the chart test therefore never reaches quay.io and never cuts
-a GitHub Release. The four test workflows also trigger on their own on every push and pull request,
-so a push to `main` runs each of them twice: once standalone and once inside `dev-image.yml`.
+a GitHub Release. The four test workflows also trigger on their own, for pull requests and for
+pushes to any branch but `main` (`branches-ignore`, which also leaves tags out, since a `push`
+trigger filtered on branches never fires for tags). Pushes to `main` and release tags run them only
+through `dev-image.yml` and `release.yml`: until 2026-12-18 they also triggered on every push, so
+each push to `main` ran them twice, the e2e matrix included.
 
 `test-e2e.yml` runs the e2e suite as a matrix over `FIREBIRD_VERSION` (`3.0.14`, `4.0.3` and
 `5.0.4`), the version most e2e specs deploy, with one Kind cluster per leg. The matrix is
