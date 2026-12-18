@@ -240,7 +240,7 @@ spec:
           endpoint: "" # host[:port] or http(s):// URL; empty means AWS S3
           bucket: kubebird-backups # created if missing
           prefix: "" # path of the backups in the bucket; defaults to "<namespace>/<name>"
-          region: "" # detected automatically when empty
+          region: "" # signing region and bucket location; us-east-1 when empty
           forcePathStyle: false # true forces path-style URLs; when false, the AWS CLI uses them for a custom endpoint, not for AWS S3
           insecureSkipTLSVerify: false # skip TLS certificate verification (e.g. self-signed); use an http:// endpoint for plain HTTP
           credentials:

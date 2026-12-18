@@ -485,8 +485,10 @@ type S3BackupSpec struct {
 	// +optional
 	Prefix string `json:"prefix,omitempty"`
 
-	// region is the bucket's region, e.g. "eu-west-1", also used to create
-	// the bucket. Detected automatically when empty.
+	// region is the region requests are signed for, e.g. "eu-west-1", and
+	// the one a missing bucket is created in. "us-east-1" when empty: AWS
+	// S3 redirects a request to the bucket's own region, and S3-compatible
+	// stores mostly ignore it.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9-]*$`
 	// +kubebuilder:validation:MaxLength=64
 	// +optional

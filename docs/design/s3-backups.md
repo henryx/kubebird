@@ -65,7 +65,8 @@ Every container that runs the AWS CLI gets the same environment from `awsEnv`. `
 points at `/tmp/.kubebird-aws-config` (`awsConfigFile`), a writable path in every image involved.
 `AWS_DEFAULT_REGION` is `region`, or `us-east-1` (`awsDefaultRegion`) when it's empty: AWS S3
 redirects a request to the bucket's own region, and S3-compatible stores mostly ignore the region
-anyway. `AWS_PAGER` is empty, so no command waits on a pager. `AWS_ENDPOINT_URL` is set unless the
+anyway. Until 2026-12-18 the field's description (and so the CRD and the README sample) said the
+region was "detected automatically when empty", which it never was. `AWS_PAGER` is empty, so no command waits on a pager. `AWS_ENDPOINT_URL` is set unless the
 destination is AWS S3 itself, from `s3EndpointURL`, which adds `https://` to a bare `host[:port]`.
 
 With `credentials.secretRef`, the access key ID and secret access key come from that Secret as
