@@ -451,7 +451,10 @@ func (r *InstanceReconciler) mutateService(svc *corev1.Service, instance *kubebi
 
 // mutateStatefulSet applies the desired spec to the StatefulSet running
 // the Firebird server. The selector is immutable after creation, so it's
-// only set the first time.
+// only set the first time. The pod template is built from the firebird
+// container, the security-database-init initContainer and the volumes,
+// then each feature adds its own part: the S3 restore, replication, async
+// replication and a replica seed's hold.
 func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, instance *kubebirdv1.Instance) error {
 	labels := firebirdPodSelector(instance.Name)
 	replicas := int32(1)
@@ -473,95 +476,111 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	sts.Labels = withFirebirdVersionLabel(instance, labels)
 	sts.Spec.Replicas = &replicas
 	sts.Spec.ServiceName = instance.Name
-	sts.Spec.Template.Labels = labels
+	template := &sts.Spec.Template
+	template.Labels = labels
 	// Forces a rolling recreate of the pod whenever the SYSDBA Secret's
-	// password changes: FIREBIRD_ROOT_PASSWORD (below) is only resolved
-	// and applied by the image's entrypoint at container start, so
-	// nothing short of a restart picks up a rotated password. Kubebird
-	// doesn't need to detect or push the change itself - it just has to
-	// make sure the template actually changes, which this annotation
-	// guarantees regardless of what else did or didn't change this
-	// reconcile.
-	sts.Spec.Template.Annotations = map[string]string{sysdbaPasswordAnnotationKey: sha256Hex(password)}
-	sts.Spec.Template.Spec.Containers = []corev1.Container{
-		{
-			Name:  containerName,
-			Image: image,
-			// firebirdsql/firebird's entrypoint needs root's full DAC override (e.g. to
-			// remove /opt/firebird/SYSDBA.password, and to write into /tmp/firebird,
-			// both owned by the image's own "firebird" user) whenever FIREBIRD_ROOT_PASSWORD
-			// is set, which Kubebird always does. So RunAsNonRoot is left unset and
-			// Capabilities aren't dropped; this satisfies the "baseline" Pod Security
-			// Standard, not "restricted".
-			SecurityContext: &corev1.SecurityContext{
-				AllowPrivilegeEscalation: ptr.To(false),
-				SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-			},
-			Ports: []corev1.ContainerPort{
-				{Name: containerName, ContainerPort: firebirdPort},
-			},
-			Env: []corev1.EnvVar{
-				{
-					Name: "FIREBIRD_ROOT_PASSWORD",
-					ValueFrom: &corev1.EnvVarSource{
-						SecretKeyRef: &corev1.SecretKeySelector{
-							LocalObjectReference: corev1.LocalObjectReference{Name: sysdbaSecretRefName(instance)},
-							Key:                  sysdbaSecretPasswordKey,
-						},
+	// password changes: FIREBIRD_ROOT_PASSWORD (see firebirdContainer) is
+	// only resolved and applied by the image's entrypoint at container
+	// start, so nothing short of a restart picks up a rotated password.
+	// Kubebird doesn't need to detect or push the change itself - it just
+	// has to make sure the template actually changes, which this
+	// annotation guarantees regardless of what else did or didn't change
+	// this reconcile.
+	template.Annotations = map[string]string{sysdbaPasswordAnnotationKey: sha256Hex(password)}
+	template.Spec.Containers = []corev1.Container{firebirdContainer(instance, image)}
+	template.Spec.InitContainers = []corev1.Container{securityDatabaseInitContainer(instance, image)}
+	template.Spec.Volumes = podVolumes(instance)
+	addS3RestoreToPodTemplate(sts, instance)
+	addReplicationToPodTemplate(sts, instance, password)
+	addAsyncReplicationToPodTemplate(sts, instance)
+	addReplicaSeedToPodTemplate(sts, instance, image)
+	// Copied as is: changing spec.affinity changes the pod template, so the
+	// pod is rescheduled under the new rules.
+	template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()
+	return controllerutil.SetControllerReference(instance, sts, r.Scheme)
+}
+
+// firebirdSecurityContext is the security context of every container
+// running the Firebird image. firebirdsql/firebird's entrypoint needs
+// root's full DAC override (e.g. to remove /opt/firebird/SYSDBA.password,
+// and to write into /tmp/firebird, both owned by the image's own
+// "firebird" user) whenever FIREBIRD_ROOT_PASSWORD is set, which Kubebird
+// always does. So RunAsNonRoot is left unset and Capabilities aren't
+// dropped; this satisfies the "baseline" Pod Security Standard, not
+// "restricted".
+func firebirdSecurityContext() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		AllowPrivilegeEscalation: ptr.To(false),
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+}
+
+// firebirdContainer returns the container running the Firebird server on
+// image.
+func firebirdContainer(instance *kubebirdv1.Instance, image string) corev1.Container {
+	return corev1.Container{
+		Name:            containerName,
+		Image:           image,
+		SecurityContext: firebirdSecurityContext(),
+		Ports: []corev1.ContainerPort{
+			{Name: containerName, ContainerPort: firebirdPort},
+		},
+		Env: []corev1.EnvVar{
+			{
+				Name: "FIREBIRD_ROOT_PASSWORD",
+				ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: sysdbaSecretRefName(instance)},
+						Key:                  sysdbaSecretPasswordKey,
 					},
 				},
-				// Points the engine's own security database at its
-				// persistent location on the primary PVC (see
-				// securityDatabasePath) instead of the image's default
-				// under /opt/firebird, which the security-database-init
-				// initContainer below has already populated by the time
-				// this container starts.
-				{Name: securityDatabaseEnvName, Value: securityDatabasePath(instance)},
 			},
-			VolumeMounts: volumeMounts(instance),
+			// Points the engine's own security database at its persistent
+			// location on the primary PVC (see securityDatabasePath)
+			// instead of the image's default under /opt/firebird, which the
+			// security-database-init initContainer has already populated
+			// by the time this container starts.
+			{Name: securityDatabaseEnvName, Value: securityDatabasePath(instance)},
 		},
+		VolumeMounts: volumeMounts(instance),
 	}
-	initVolumeMounts := []corev1.VolumeMount{{Name: primaryVolumeName, MountPath: primaryDataMountPath}}
+}
+
+// securityDatabaseInitContainer returns the security-database-init
+// initContainer (see securityDatabaseInitScript), which with replication
+// also publishes the security database and prepares replication.log (and,
+// in async mode, the journal directories).
+func securityDatabaseInitContainer(instance *kubebirdv1.Instance, image string) corev1.Container {
+	mounts := []corev1.VolumeMount{{Name: primaryVolumeName, MountPath: primaryDataMountPath}}
 	if hasBackupDestination(instance) {
 		// Lets securityDatabaseInitScript restore a security database
 		// backup left behind by an earlier Instance's backupDatabases
 		// under the same name (or restored from S3, see
 		// s3BootstrapScript), instead of always falling back to the
 		// image's stock default.
-		initVolumeMounts = append(initVolumeMounts, corev1.VolumeMount{Name: backupVolumeName, MountPath: backupDataMountPath})
+		mounts = append(mounts, corev1.VolumeMount{Name: backupVolumeName, MountPath: backupDataMountPath})
 	}
-	initScript := securityDatabaseInitScript(instance)
+	script := securityDatabaseInitScript(instance)
 	if replicationEnabled(instance) {
-		initScript += securityDatabasePublishScript(instance) + replicationLogInitScript()
+		script += securityDatabasePublishScript(instance) + replicationLogInitScript()
 		if asyncReplication(instance) {
-			initScript += asyncReplicationInitScript(instance)
+			script += asyncReplicationInitScript(instance)
 		}
 	}
-	sts.Spec.Template.Spec.InitContainers = []corev1.Container{
-		{
-			Name:  securityDatabaseInitContainerName,
-			Image: image,
-			SecurityContext: &corev1.SecurityContext{
-				AllowPrivilegeEscalation: ptr.To(false),
-				SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-			},
-			Command:      []string{"sh", "-c", initScript},
-			VolumeMounts: initVolumeMounts,
-		},
+	return corev1.Container{
+		Name:            securityDatabaseInitContainerName,
+		Image:           image,
+		SecurityContext: firebirdSecurityContext(),
+		Command:         []string{"sh", "-c", script},
+		VolumeMounts:    mounts,
 	}
-	if s3 := s3Destination(instance); s3 != nil {
-		// Restores the backup volume's base directory from S3 when it's
-		// due, before security-database-init looks for a security
-		// database backup in it (see s3BootstrapScript).
-		restore := awsCLIContainer(s3, backupRestoreInitContainerName, s3BootstrapScript(instance, s3), true)
-		if s3Streaming(instance) {
-			// To find s3RestoredMarker.
-			restore.VolumeMounts = append(restore.VolumeMounts,
-				corev1.VolumeMount{Name: primaryVolumeName, MountPath: primaryDataMountPath, ReadOnly: true})
-		}
-		sts.Spec.Template.Spec.InitContainers = append([]corev1.Container{restore}, sts.Spec.Template.Spec.InitContainers...)
-	}
-	sts.Spec.Template.Spec.Volumes = []corev1.Volume{
+}
+
+// podVolumes returns the Firebird pod's volumes: the primary PVC, the
+// aliases ConfigMap, and the backup and shadow volumes when the instance
+// has them (see volumeMounts). Replication adds its own.
+func podVolumes(instance *kubebirdv1.Instance) []corev1.Volume {
+	volumes := []corev1.Volume{
 		{
 			Name: primaryVolumeName,
 			VolumeSource: corev1.VolumeSource{
@@ -578,23 +597,17 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 		},
 	}
 	if hasBackupDestination(instance) {
-		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, backupVolume(instance))
+		volumes = append(volumes, backupVolume(instance))
 	}
 	if instance.Spec.Storage.Shadow != nil {
-		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
+		volumes = append(volumes, corev1.Volume{
 			Name: shadowVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: shadowPVCName(instance)},
 			},
 		})
 	}
-	addReplicationToPodTemplate(sts, instance, password)
-	addAsyncReplicationToPodTemplate(sts, instance)
-	addReplicaSeedToPodTemplate(sts, instance, image)
-	// Copied as is: changing spec.affinity changes the pod template, so the
-	// pod is rescheduled under the new rules.
-	sts.Spec.Template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()
-	return controllerutil.SetControllerReference(instance, sts, r.Scheme)
+	return volumes
 }
 
 func volumeMounts(instance *kubebirdv1.Instance) []corev1.VolumeMount {

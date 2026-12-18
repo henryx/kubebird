@@ -34,7 +34,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -355,14 +354,11 @@ func addReplicaSeedToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.I
 	template := &sts.Spec.Template
 	template.Annotations[replicaSeedIDAnnotationKey] = seedID
 	template.Spec.InitContainers = append(template.Spec.InitContainers, corev1.Container{
-		Name:  replicaSeedContainerName,
-		Image: image,
-		SecurityContext: &corev1.SecurityContext{
-			AllowPrivilegeEscalation: ptr.To(false),
-			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-		},
-		Command:      []string{"sh", "-c", primaryReplicaSeedScript(seedID)},
-		VolumeMounts: []corev1.VolumeMount{{Name: primaryVolumeName, MountPath: primaryDataMountPath}},
+		Name:            replicaSeedContainerName,
+		Image:           image,
+		SecurityContext: firebirdSecurityContext(),
+		Command:         []string{"sh", "-c", primaryReplicaSeedScript(seedID)},
+		VolumeMounts:    []corev1.VolumeMount{{Name: primaryVolumeName, MountPath: primaryDataMountPath}},
 	})
 }
 

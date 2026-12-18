@@ -22,6 +22,7 @@ import (
 	"path"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/utils/ptr"
@@ -97,6 +98,25 @@ func awsInstallScript() string {
 // with the primary volume, so the next start restores again; so does
 // adding a database (see reconcileS3Restore), which removes it.
 var s3RestoredMarker = path.Join(primaryDataMountPath, ".kubebird-s3-restored")
+
+// addS3RestoreToPodTemplate puts the backup-restore initContainer first in
+// the Firebird pod, with an s3 destination: it restores the backup volume's
+// base directory from S3 when it's due, before security-database-init
+// looks for a security database backup in it (see s3BootstrapScript).
+func addS3RestoreToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance) {
+	s3 := s3Destination(instance)
+	if s3 == nil {
+		return
+	}
+	restore := awsCLIContainer(s3, backupRestoreInitContainerName, s3BootstrapScript(instance, s3), true)
+	if s3Streaming(instance) {
+		// To find s3RestoredMarker.
+		restore.VolumeMounts = append(restore.VolumeMounts,
+			corev1.VolumeMount{Name: primaryVolumeName, MountPath: primaryDataMountPath, ReadOnly: true})
+	}
+	template := &sts.Spec.Template
+	template.Spec.InitContainers = append([]corev1.Container{restore}, template.Spec.InitContainers...)
+}
 
 // s3Streaming reports whether the instance streams its backups into an s3
 // destination, i.e. has one and no local destination to stage them in.

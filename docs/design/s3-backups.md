@@ -144,7 +144,7 @@ now runs as an initContainer, `podFailureReason` looks at `InitContainerStatuses
 ### Restoring from the bucket when the pod starts
 
 The bucket is only useful if a new or rebuilt Instance can restore from it. `mutateStatefulSet`
-therefore prepends a `backup-restore` initContainer to the Firebird pod, ahead of
+therefore prepends (`addS3RestoreToPodTemplate`) a `backup-restore` initContainer to the Firebird pod, ahead of
 `security-database-init`, running `s3BootstrapScript` in the AWS CLI image with the backup volume
 mounted writable. It restores `<prefix>/base` into the backup volume's `base/` directory, so that
 `security-database-init` and `restoreDatabaseIfBackedUp` find the backups as if they had been there
