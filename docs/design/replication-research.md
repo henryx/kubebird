@@ -30,6 +30,7 @@ weren't kept; the findings below are what remains of them.
 | 2026-12-14 | Same-major version changes with async replicas (6a1c90b) |
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
+| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded |
 
 ## Starting point (2026-11-30)
 
@@ -770,13 +771,22 @@ StatefulSet's update and the fence, back on the new version with its marker unti
 (seconds, before the primary takes writes). Fixed the same day (c1f0487): `fenceBeforeMajorChange`
 fences before the update while the StatefulSet runs another major.
 
-One case is still open. A replica pod that isn't ready when `Restoring` starts can't be fenced
-(there's nothing to exec into), keeps its marker, and serves its pre-upgrade copy for a few seconds
-after restarting on the new version, until the next reconcile fences it. Closing it needs the
-replica's `replica-seed` script to discard a marker from another major (for instance by writing the
-major next to it), but changing that script restarts every replica pod on an operator upgrade, which
-in sync mode reseeds them (missed changes). It's also unconfirmed whether a Firebird 5 replica even
-opens a 4.0 (ODS 13.0) read-only copy, or fails its queries during those seconds.
+One case stayed open until 2026-12-19: a replica pod that isn't ready when `Restoring` starts can't
+be fenced (there's nothing to exec into), keeps its marker, and serves its pre-upgrade copy for a few
+seconds after restarting on the new version, until the next reconcile fences it. Confirmed against
+the images that day: a 4.0.3 read-only replica copy (ODS 13.0) opened on 5.0.4, embedded or through
+a running server, returns its rows and stays at ODS 13.0, while writes fail ("attempted update during
+read-only transaction"), so the window did serve stale reads.
+
+Two ways to close it were weighed. Recording the major in the seeded marker, and having the replica's
+`replica-seed` script discard one from another major, changes the replica pod template, so every
+replica restarts on the operator upgrade (a full reseed in sync mode), and markers written before the
+change hold no major, so the first major upgrade after it wouldn't be covered. Instead (user decision,
+2026-12-19), `fenceBeforeMajorChange` now deletes the data PVC and then the pod of every `Failed`
+replica whose pod isn't ready or is missing (`discardReplicaData`), with no pod template change. Its
+copy was of the old major and is seeded again in full anyway. Confirmed on Kind the same day with a
+plain StatefulSet: once the PVC is being deleted, the recreated pod can't be scheduled with it, and
+the StatefulSet controller gives it a new, empty PVC once the old one is gone (about 10 seconds).
 
 ### Deletion, version labels and backups
 
@@ -827,11 +837,9 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 
 ## Still open
 
-Five items remain open. The role labels (section 2), deferred until failover: labelling the primary
+Four items remain open. The role labels (section 2), deferred until failover: labelling the primary
 and replica pods `kubebird.github.io/role` and selecting on it in the Services, so that failover
-becomes a relabel. A replica pod that isn't ready when a major upgrade's `Restoring` starts (section
-5, [Old copies served during Restoring](#old-copies-served-during-restoring)), which serves its old
-copy for a few seconds after restarting on the new version. Scheduled backups taken from a replica
+becomes a relabel. Scheduled backups taken from a replica
 to offload the primary (section 5, [Deletion, version labels and backups](#deletion-version-labels-and-backups)),
 which first needs checking whether `gbak` works on a `read_only` replica. And failover (section 6):
 manual promotion first, then automatic failover with fencing of the old primary.

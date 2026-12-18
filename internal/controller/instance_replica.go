@@ -339,14 +339,19 @@ func (r *InstanceReconciler) reconcileReplicas(ctx context.Context, instance *ku
 	return r.reconcileReplicaSeed(ctx, instance, primary)
 }
 
-// fenceBeforeMajorChange fences the Failed replicas (fenceFailedReplicas)
-// before the replicas' StatefulSet moves to another major version than the
-// one it runs, i.e. in a major upgrade's Restoring stage, where every
-// replica is Failed (failReplicasForUpgrade). Fenced after the move
-// instead, a pod the StatefulSet controller restarts in between keeps its
-// seeded marker, and comes back on the new version serving its old copies
-// through "<name>-ro" until the next reconcile fences it. A pod that isn't
-// ready can't be fenced here: the fence after the move still catches it.
+// fenceBeforeMajorChange fences the Failed replicas before the replicas'
+// StatefulSet moves to another major version than the one it runs, i.e. in
+// a major upgrade's Restoring stage, where every replica is Failed
+// (failReplicasForUpgrade). Fenced after the move instead, a pod the
+// StatefulSet controller restarts in between keeps its seeded marker, and
+// comes back on the new version serving its old copies through "<name>-ro"
+// until the next reconcile fences it: a Firebird 5.0.4 server serves a
+// 4.0.3 read-only replica copy as it is (confirmed on 2026-12-19).
+//
+// A ready replica is fenced (fenceReplica). One whose pod isn't ready, or
+// is missing, can't be (there's nothing to exec into), so its data is
+// discarded instead (discardReplicaData): its copy is of the old major,
+// and it's seeded again in full like the others anyway.
 func (r *InstanceReconciler) fenceBeforeMajorChange(ctx context.Context, instance *kubebirdv1.Instance) error {
 	if instance.Status.Replication == nil {
 		return nil
@@ -364,7 +369,52 @@ func (r *InstanceReconciler) fenceBeforeMajorChange(ctx context.Context, instanc
 	if !okFrom || !okTo || from == to {
 		return nil
 	}
-	return r.fenceFailedReplicas(ctx, instance)
+	for _, replica := range instance.Status.Replication.Replicas {
+		if replica.State != kubebirdv1.ReplicaStateFailed {
+			continue
+		}
+		pod, err := r.getPod(ctx, instance, replica.Name)
+		if err != nil {
+			return err
+		}
+		if podReady(pod) {
+			err = r.fenceReplica(ctx, pod)
+		} else {
+			err = r.discardReplicaData(ctx, instance, replica.Name, pod)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replicaDataPVCName returns the name of the data PVC of the replica pod
+// podName, from the replicas' StatefulSet's volumeClaimTemplate.
+func replicaDataPVCName(podName string) string {
+	return replicaDataVolumeName + "-" + podName
+}
+
+// discardReplicaData deletes the data PVC of the replica pod podName, then
+// the pod itself (pod, nil when missing), so the replica comes back with
+// an empty volume: no seeded marker, so not ready, until it's seeded. The
+// PVC goes first: once it's being deleted, no new pod can be scheduled
+// with it, so the pod the StatefulSet controller recreates never starts on
+// the old copy; it gets a new, empty PVC once the old one is gone.
+func (r *InstanceReconciler) discardReplicaData(ctx context.Context, instance *kubebirdv1.Instance, podName string,
+	pod *corev1.Pod) error {
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: replicaDataPVCName(podName),
+		Namespace: instance.Namespace}}
+	if err := r.Delete(ctx, pvc); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("failed to delete the data PVC of replica %s: %w", podName, err)
+	}
+	if pod != nil {
+		if err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("failed to delete replica pod %s: %w", podName, err)
+		}
+	}
+	logf.FromContext(ctx).Info("Discarded the data of a replica that couldn't be fenced", "pod", podName)
+	return nil
 }
 
 // syncReplicaStatuses keeps one status.replication.replicas entry per

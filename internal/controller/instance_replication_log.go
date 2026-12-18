@@ -413,11 +413,20 @@ func (r *InstanceReconciler) fenceFailedReplicas(ctx context.Context, instance *
 		if !podReady(pod) {
 			continue
 		}
-		if _, err := r.execScript(ctx, pod.Namespace, pod.Name, containerName, `rm -f "$1"`, replicaSeededMarker); err != nil {
-			return fmt.Errorf("failed to take failed replica %s out of the read-only Service: %w", pod.Name, err)
+		if err := r.fenceReplica(ctx, pod); err != nil {
+			return err
 		}
-		logf.FromContext(ctx).Info("Took a failed replica out of the read-only Service", "pod", pod.Name)
 	}
+	return nil
+}
+
+// fenceReplica removes the seeded marker from a ready replica pod, so its
+// readiness probe fails and the read-only Service stops routing to it.
+func (r *InstanceReconciler) fenceReplica(ctx context.Context, pod *corev1.Pod) error {
+	if _, err := r.execScript(ctx, pod.Namespace, pod.Name, containerName, `rm -f "$1"`, replicaSeededMarker); err != nil {
+		return fmt.Errorf("failed to take failed replica %s out of the read-only Service: %w", pod.Name, err)
+	}
+	logf.FromContext(ctx).Info("Took a failed replica out of the read-only Service", "pod", pod.Name)
 	return nil
 }
 

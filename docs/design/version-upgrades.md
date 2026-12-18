@@ -187,7 +187,11 @@ old image and the replicas keep serving reads of what the primary held when it s
 out of `<name>-ro`. The fence also runs before the replica StatefulSet's update while it still runs
 another major version than `spec.version` (`fenceBeforeMajorChange`), so a pod the StatefulSet
 controller restarts in between doesn't come back on the new version with its seeded marker, and
-serve its old copy. `startReplicaSeed` waits for `status.upgrade` to be cleared, then seeds every
+serve its old copy (a 5.0.4 server serves a 4.0.3 read-only replica copy as it is). A replica whose
+pod isn't ready then, or is missing, can't be fenced, so its data PVC and its pod are deleted instead
+(`discardReplicaData`), PVC first: once it's being deleted no new pod can be scheduled with it, and
+the StatefulSet controller recreates the pod on a new, empty PVC (confirmed on Kind), with no seeded
+marker. Its copy was of the old major and is seeded again in full anyway. `startReplicaSeed` waits for `status.upgrade` to be cleared, then seeds every
 replica again in full. `checkReplicationSupported` ignores a detected version of another major
 version than `spec.version` (`detectedVersionStale`), so a 3.x to 4.x upgrade that adds replicas at
 the same time isn't refused on the old server's version.
@@ -223,7 +227,8 @@ backup is chosen, the migration, idempotence, and a failed migration leaving not
 rollouts with replicas are covered by `instance_rollout_test.go` (`TestCompareFirebirdVersions`,
 `TestOrderedVersionChange`, and `TestMutateStatefulSetsOrderVersionChange` for the async ordering)
 and `instance_rollout_sync_test.go` (`TestSyncVersionChange`, the whole `TestSyncVersionRolloutFlow`,
-`TestSyncVersionRolloutStartsOver`, `TestMajorUpgradeForgetsRollout`, `TestFenceBeforeMajorChange`),
+`TestSyncVersionRolloutStartsOver`, `TestMajorUpgradeForgetsRollout`, `TestFenceBeforeMajorChange`,
+`TestFenceBeforeMajorChangeDiscardsUnreadyReplicas`),
 while `TestMajorUpgradeForgetsReplicaSeed` (`instance_replica_seed_test.go`) checks the seed ID is
 cleared on the move to `Restoring`.
 

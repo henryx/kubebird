@@ -80,7 +80,7 @@ order, each described in the sections below:
 | Step | What it does |
 | --- | --- |
 | `<name>-replica-aliases`, `<name>-replica`, `<name>-ro` | the replicas' `databases.conf` and both Services |
-| `fenceBeforeMajorChange` | fences `Failed` replicas before their StatefulSet moves to another major version (see [version-upgrades.md](version-upgrades.md)) |
+| `fenceBeforeMajorChange` | fences `Failed` replicas before their StatefulSet moves to another major version, discarding the data of those whose pod isn't ready (see [version-upgrades.md](version-upgrades.md)) |
 | `mutateReplicaStatefulSet` | the replica pods |
 | `syncReplicaStatuses` | one `status.replication.replicas` entry per pod |
 | `reconcileReplicationLog`, `reconcileReplicaLogs` | missed changes, from the primary's log and (async) the replicas' own |

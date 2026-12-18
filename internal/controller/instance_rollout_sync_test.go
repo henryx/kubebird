@@ -21,10 +21,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/remotecommand"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -328,6 +331,83 @@ func TestFenceBeforeMajorChange(t *testing.T) {
 	instance.Spec.Version = "5.0.3"
 	if err := r.fenceBeforeMajorChange(ctx, instance); err != nil || len(fenced) != 0 {
 		t.Fatalf("fenceBeforeMajorChange within a major = %v, fenced %v; want nothing", err, fenced)
+	}
+}
+
+// TestFenceBeforeMajorChangeDiscardsUnreadyReplicas checks that, before the
+// replicas' StatefulSet moves to another major, a Failed replica whose pod
+// isn't ready, or is missing, loses its data PVC and its pod, since it
+// can't be fenced, while a ready one is fenced and keeps them.
+func TestFenceBeforeMajorChangeDiscardsUnreadyReplicas(t *testing.T) {
+	ctx := context.Background()
+	const testReplica2 = "test-replica-2"
+	instance := replicaTestInstance(3)
+	instance.Spec.Version = testFirebird5Version
+	instance.Status.Replication = &kubebirdv1.ReplicationStatus{Replicas: []kubebirdv1.ReplicaStatus{
+		{Name: testReplica0, State: kubebirdv1.ReplicaStateFailed},
+		{Name: testReplica1, State: kubebirdv1.ReplicaStateFailed}, // not ready
+		{Name: testReplica2, State: kubebirdv1.ReplicaStateFailed}, // no pod
+	}}
+	old := rolloutTestStatefulSet(instance, rolloutOld, 3, 3, true)
+	old.Name, old.Namespace, old.Generation = testReplicaSTS, instance.Namespace, 0
+
+	var fenced []string
+	r, _ := fakeExecReconciler(t, map[string]fakeExecHandler{
+		testReplica0 + "/" + containerName: func(context.Context, url.Values, remotecommand.StreamOptions) error {
+			fenced = append(fenced, testReplica0)
+			return nil
+		},
+	})
+	objs := make([]client.Object, 0, 7)
+	objs = append(objs, instance, old)
+	for _, name := range []string{testReplica0, testReplica1, testReplica2} {
+		objs = append(objs, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: replicaDataPVCName(name), Namespace: instance.Namespace}})
+	}
+	for name, ready := range map[string]bool{testReplica0: true, testReplica1: false} {
+		pod := seedTestPod(name, seedPodServing, ready, "")
+		pod.Namespace = instance.Namespace
+		objs = append(objs, pod)
+	}
+	base := replicationTestReconciler(t, instance, objs...)
+	r.Client, r.Scheme = base.Client, base.Scheme
+
+	if err := r.fenceBeforeMajorChange(ctx, instance); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fenced, []string{testReplica0}) {
+		t.Errorf("fenced = %v, want only the ready %s", fenced, testReplica0)
+	}
+	exists := func(obj client.Object) bool {
+		err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+		if err != nil && !apierrors.IsNotFound(err) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	pvc := func(name string) client.Object {
+		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: replicaDataPVCName(name), Namespace: instance.Namespace}}
+	}
+	pod := func(name string) client.Object {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: instance.Namespace}}
+	}
+	if !exists(pvc(testReplica0)) || !exists(pod(testReplica0)) {
+		t.Errorf("the ready, fenced %s lost its pod or PVC", testReplica0)
+	}
+	if exists(pvc(testReplica1)) || exists(pod(testReplica1)) {
+		t.Errorf("the unready %s kept its pod or its PVC", testReplica1)
+	}
+	if exists(pvc(testReplica2)) {
+		t.Errorf("%s, with no pod, kept its PVC", testReplica2)
+	}
+
+	// Within a major version, no data is discarded.
+	instance.Spec.Version = "4.0.5"
+	objs = []client.Object{instance, old, pvc(testReplica1)}
+	base = replicationTestReconciler(t, instance, objs...)
+	r.Client = base.Client
+	if err := r.fenceBeforeMajorChange(ctx, instance); err != nil || !exists(pvc(testReplica1)) {
+		t.Errorf("within a major: fenceBeforeMajorChange() = %v, PVC kept %v; want it kept", err, exists(pvc(testReplica1)))
 	}
 }
 
