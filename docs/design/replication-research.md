@@ -925,17 +925,24 @@ the member holding the role rather than `<name>`. Two layouts were rejected:
 
 **Naming.** New instances get role-neutral member names, `<name>-<n>`, each with its own PVC. An
 instance created by 0.5.0, which released `<name>` and `<name>-primary` (with `<name>-shadow`) but
-not replication, keeps them as its first member, never moved: StatefulSet names are immutable, and
-renaming a PVC means copying its data. Rejected: copying them onto a new member on upgrade (an
-outage per instance), or dropping 0.5.0 instances for a manual backup and restore. Member names come
-from one helper that returns the legacy names for a legacy instance, so no caller hardcodes either
-form. A legacy instance is told by its `<name>-primary` PVC, which outlives the StatefulSet (that
-may be recreated), recorded once in status so the choice never flips. `<name>-replica` and its PVCs
-need no migration, since replication was never released: the per-member layout replaces them. So
-at most one member of an instance has the legacy names, and when the new code first runs it's the
-primary, the replica set's first member (decided 2026-12-19); after a promotion it is a member like
-any other, which can hold either role. The
-`<name>` and `<name>-ro` Services keep their names, selecting on the role label.
+not replication, keeps them for as long as it stays standalone, never moved: StatefulSet names are
+immutable, and renaming a PVC means copying its data. Rejected: copying them onto a new member on
+upgrade (an outage per instance), or dropping 0.5.0 instances for a manual backup and restore.
+Member names come from one helper that returns the legacy names for a legacy instance, so no caller
+hardcodes either form. A legacy instance is told by its `<name>-primary` PVC, which outlives the
+StatefulSet (that may be recreated), recorded once in status so the choice never flips.
+`<name>-replica` and its PVCs need no migration, since replication was never released: the
+per-member layout replaces them. The `<name>` and `<name>-ro` Services keep their names, selecting
+on the role label.
+
+Legacy names only last while the instance is standalone (decided 2026-12-19). When `spec.replicas`
+first goes above 0 on a legacy instance, a new-named member is added and seeded from the legacy
+primary, the primary switches over to it, the legacy `<name>` StatefulSet is removed and
+`<name>-primary` (and `<name>-shadow`) released, and the replicas are new-named members seeded from
+the new primary, on fresh PVCs. So no legacy name survives once an instance has replicas, and
+failover only ever deals with new-named members. Enabling replicas on a legacy instance costs a seed
+(a primary hold, section 4) and a switchover. Still open: what becomes of the shadow, which only the
+primary has today.
 
 **Trigger** (decided 2026-12-19). The operator promotes when the primary fails, with no request
 from the user; `spec.replication.promote: <pod>`, planned for a manual promotion, isn't part of it.
@@ -949,8 +956,13 @@ can't be applied (a missing or unreadable one, and every one after it, since seg
 sequence) are discarded, and the promotion goes on without them (decided 2026-12-19); segments the
 old primary never archived, on its own volume, are lost; run `gfix -replica none` on each of the
 replica's databases; swap the two members' templates (the primary side and `role: primary` to the
-new one); reseed every other replica from the new primary, and the old primary once it comes back,
-as a replica.
+new one); reseed every other replica from the new primary.
+
+The old primary is never reseeded (decided 2026-12-19). Its member is kept until the writes it holds
+are completed, the segments it still has to hand over applied to the promoted replica, and then
+removed; `spec.replicas` is restored with a new-named member seeded from the new primary. Still
+open: how long to wait for those writes when the old primary is unreachable (its unarchived segments
+are lost otherwise), and whether its PVC is deleted with it or kept.
 
 **Failure detection** (decided 2026-12-19). The primary has failed when it has been unreachable for
 a configurable duration: its pod not ready, through a readiness probe, for
@@ -962,15 +974,36 @@ duration promotes nothing. Adding them changes the primary's pod template, so it
 upgrade. Failover is on by default with `replicas > 0`, and `spec.replication.failover.enabled:
 false` turns it off, for an instance whose replicas only scale reads.
 
+A primary the operator holds on purpose is not a failed one, however long the hold lasts: the hold
+during a seed (section 4), which serves nothing until the copy is done and can outlast
+`failover.after` for a large database, and the holds of a version change (see
+[version-upgrades.md](version-upgrades.md)). Failure detection skips the primary while one of them
+is recorded in status, and starts counting again when it ends; otherwise a long seed would start a
+failover in the middle of it.
+
+**Planned switchover** (2026-12-19). A switchover, a promotion the operator starts itself with a
+healthy primary, is needed next to failover. The maintainer's draft of a major upgrade with
+replicas, from 4.x to 5.x (in TODO.md, "Replication upgrade: new approach"), keeps a writable
+primary throughout: add a temporary member on the new version and seed it, promote it, upgrade the
+old replica, then the old primary, promote the old primary back, and remove the temporary member.
+Its two promotions aren't failures, so failure detection never starts them. Whether users also get
+to ask for one (`promote: <pod>`, e.g. before draining a node) is still open; the flow above,
+without the failure detection, serves both.
+
+A failure during the draft upgrade (decided 2026-12-19): once the temporary member is the primary,
+on the new version, it stays the primary as long as it's ready, whatever else fails (the old replica
+or the old primary being upgraded); a failover never moves the primary back to a member on the old
+version, which would lose what clients wrote to the new one.
+
 **Still open:** fencing, so an old primary still running somewhere (a partitioned node) takes no
 writes after the promotion; what happens when the primary fails during an upgrade, a seed or a
-backup; whether a planned switchover (`promote: <pod>`, e.g. before draining a node) is still wanted
-next to it; whether the probes' own timing (period, failure threshold) is configurable or fixed.
+backup, including the temporary member itself failing while it's the primary in the draft upgrade
+(with no other member on the new version to take over); whether users can ask for a switchover;
+whether the probes' own timing (period, failure threshold) is configurable or fixed.
 
 **Phase 0, still to do** on 4.0.3 and 5.0.4: `gfix -replica none` on a sync and an async replica,
 online or after a shutdown; whether a promoted database can be published and replicate to others
-with a new `replication.conf`; reseeding the old primary from the new one; how to tell every pending
-async segment was applied.
+with a new `replication.conf`; how to tell every pending async segment was applied.
 
 ## 7. Tests
 
