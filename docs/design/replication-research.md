@@ -30,7 +30,7 @@ weren't kept; the findings below are what remains of them.
 | 2026-12-14 | Same-major version changes with async replicas (6a1c90b) |
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
-| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates |
+| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing |
 
 ## Starting point (2026-11-30)
 
@@ -891,10 +891,77 @@ on Firebird 4.0 and later rather than only documenting it. What was built is des
 
 ## 6. Failover (not started)
 
-Failover is still open, in two steps. Manual promotion comes first: `gfix -replica none` on a
-replica, then moving the `kubebird.github.io/role: primary` label (section 2) to it, and reseeding
-the old primary as a replica, possibly driven by a field such as `spec.replication.promote: <pod>`.
-Automatic failover only comes after manual promotion is solid, and needs fencing of the old primary.
+Failover is still open. The plan until 2026-12-19 had two steps: manual promotion first
+(`gfix -replica none` on a replica, moving the `kubebird.github.io/role: primary` label of section 2
+to it, reseeding the old primary as a replica, driven by `spec.replication.promote: <pod>`), then
+automatic failover with fencing of the old primary. On 2026-12-19, designing the first, the
+maintainer decided that a promotion is started by the primary failing, not by a request: the two
+steps became one, automatic failover, with fencing still needed. The role labels came first, on
+2026-12-19 (section 2).
+
+### Promotion: design (decided 2026-12-19, nothing built yet)
+
+What blocks a promotion that is only a relabel is that the primary and the replicas aren't
+interchangeable pods. The primary is the single-pod `<name>` StatefulSet on the `<name>-primary`
+PVC, with a pod template of its own (`FIREBIRD_ROOT_PASSWORD`, the SYSDBA Secret, the mounted
+`replication.conf`), and every primary-side step targets it: provisioning, users, scheduled and
+deletion-time backups, version upgrades, the `replication.log` reseeds, `firebirdPodSelector`. A
+promoted replica would stay a pod of `<name>-replica`, with none of that, and the controller would
+go on treating `<name>` as the primary.
+
+**Roles follow pods, one StatefulSet per member.** Each member, primary or replica, is a single-pod
+StatefulSet with its own PVC and pod template, named by position rather than role. Which member is
+the primary is its role label, recorded in status too. A promotion changes two templates, the old
+primary's and the new one's, restarting only those two pods, and every primary-side step targets
+the member holding the role rather than `<name>`. Two layouts were rejected:
+
+- Copying back: promote, then copy the promoted data onto `<name>-primary` and return to the usual
+  layout. Little controller change, but a second outage per promotion, and no use to automatic
+  failover, which needs roles that follow pods anyway.
+- One StatefulSet of `replicas + 1` pods: one template, so a change meant for the primary restarts,
+  and in sync mode reseeds, every replica; the reason replicas got their own StatefulSet on
+  2026-12-01 (section 3). Every pod would also carry what the primary needs, used only by the one
+  holding the role.
+
+**Naming.** New instances get role-neutral member names, `<name>-<n>`, each with its own PVC. An
+instance created by 0.5.0, which released `<name>` and `<name>-primary` (with `<name>-shadow`) but
+not replication, keeps them as its first member, never moved: StatefulSet names are immutable, and
+renaming a PVC means copying its data. Rejected: copying them onto a new member on upgrade (an
+outage per instance), or dropping 0.5.0 instances for a manual backup and restore. Member names come
+from one helper that returns the legacy names for a legacy instance, so no caller hardcodes either
+form. A legacy instance is told by its `<name>-primary` PVC, which outlives the StatefulSet (that
+may be recreated), recorded once in status so the choice never flips. `<name>-replica` and its PVCs
+need no migration, since replication was never released: the per-member layout replaces them. So
+at most one member of an instance has the legacy names, and when the new code first runs it's the
+primary, the replica set's first member (decided 2026-12-19); after a promotion it is a member like
+any other, which can hold either role. The
+`<name>` and `<name>-ro` Services keep their names, selecting on the role label.
+
+**Trigger** (decided 2026-12-19). The operator promotes when the primary fails, with no request
+from the user; `spec.replication.promote: <pod>`, planned for a manual promotion, isn't part of it.
+The new primary is the lowest-numbered replica member that is seeded and ready (decided 2026-12-19):
+one still seeding, or failed, holds no usable copy. Progress is recorded in a
+`status.replication.promotion` stage, like `status.upgrade`.
+
+**Flow.** Make sure the old primary takes no more writes (fencing, open below); in async mode, apply
+the segments still pending to the replica, in order, so as little as possible is lost; any that
+can't be applied (a missing or unreadable one, and every one after it, since segments only apply in
+sequence) are discarded, and the promotion goes on without them (decided 2026-12-19); segments the
+old primary never archived, on its own volume, are lost; run `gfix -replica none` on each of the
+replica's databases; swap the two members' templates (the primary side and `role: primary` to the
+new one); reseed every other replica from the new primary, and the old primary once it comes back,
+as a replica.
+
+**Open, from the trigger decision:** what counts as a failed primary, and after how long (a pod not
+ready, a node lost; a restart that comes back in seconds shouldn't promote); fencing, so an old
+primary still running somewhere (a partitioned node) takes no writes after the promotion; what
+happens when the primary fails during an upgrade, a seed or a backup; whether a planned switchover
+(`promote: <pod>`, e.g. before draining a node) is still wanted next to it.
+
+**Phase 0, still to do** on 4.0.3 and 5.0.4: `gfix -replica none` on a sync and an async replica,
+online or after a shutdown; whether a promoted database can be published and replicate to others
+with a new `replication.conf`; reseeding the old primary from the new one; how to tell every pending
+async segment was applied.
 
 ## 7. Tests
 
@@ -925,7 +992,8 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 
 ## Still open
 
-Two items remain open, both failover (section 6): manual promotion first, then automatic failover
-with fencing of the old primary. The role labels (section 2) were done on 2026-12-19, in the pod
+One item remains open: failover (section 6), designed on 2026-12-19 (one StatefulSet per member,
+roles following pods, promotion on the primary failing), with its Phase 0, failure detection and
+fencing still open. The role labels (section 2) were done on 2026-12-19, in the pod
 templates. Scheduled backups taken from a replica, open until 2026-12-19, are done
 (section 5, [Scheduled backups from a replica](#scheduled-backups-from-a-replica-2026-12-19)).

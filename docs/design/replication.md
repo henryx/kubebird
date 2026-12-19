@@ -633,5 +633,5 @@ run every flow above on Kind, including deleting a replica's pod under writes; w
 
 ### Not done yet
 
-Failover, starting with manual promotion, is still open. The open items are listed in
+Failover (a replica promoted when the primary fails) is still open. The open items are listed in
 [replication-research.md](replication-research.md), section 6.
