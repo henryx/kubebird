@@ -1104,7 +1104,7 @@ extra lock in async mode.
 
 - **Self-fencing, both modes.** The primary pod gets a sidecar that renews a
   `coordination.k8s.io` Lease every few seconds. When it can't renew for a time T, safely shorter
-  than `failover.after` (half of it, for instance), it stops the databases. The operator promotes
+  than `failover.after` (half of it, for instance), it stops the server (below). The operator promotes
   only once the Lease has gone unrenewed for longer than T plus a margin, judged by the Lease no
   longer changing over that time, not by comparing its timestamps, so clocks that differ between
   nodes don't matter. By the time a new primary exists, the old one has already stopped itself:
@@ -1112,6 +1112,17 @@ extra lock in async mode.
   in async mode a stopping primary archives its current segment (failover's Phase 0, where
   force-deleting the pod still let it archive), so the writes it committed before fencing reach
   the replicas, and the promotion applies them like any pending segment.
+- **Fencing stops the pod's server, and keeps it stopped** (decided 2026-12-19): when the sidecar
+  can't reach the API server, the primary stops serving altogether, dropping every open connection,
+  rather than only its databases being shut down. The pod can't be deleted from a node cut off from
+  the API server, and a container that exits is restarted by the kubelet within seconds
+  (`restartPolicy: Always`), so the Firebird container's command becomes a wrapper: it starts the
+  server only once the sidecar has renewed the Lease, and on the sidecar's signal (a file in a
+  shared `emptyDir`) stops it cleanly and waits, serving nothing, until the sidecar renews the Lease
+  again. The operator moves the Lease's holder to the promoted member, so after a promotion the old
+  primary's sidecar finds itself no longer the holder and stays fenced; after a partition shorter
+  than `failover.after`, with no promotion, it renews and the server starts again. A primary that
+  restarts, or wakes from a freeze, never serves without a fresh Lease.
 - **The operator stops the old primary too**, when it can reach it (deleting the pod, or `gfix
   -shut`): a best effort on top of self-fencing, since in a partition it can't.
 - **Epoch check, async mode.** At each promotion the operator writes a new epoch to the replication
@@ -1151,8 +1162,8 @@ StatefulSet per member the new primary runs on its own PVC, so the old one's Rea
 stops nothing); and a NetworkPolicy isolating the old primary (enforced on the old pod's node,
 which a partition may keep from getting it, and only with network plugins that support it).
 
-**Phase 0, to run on Kind before step 2:** whether `gfix -shut full -force 0` closes and archives
-the open segment as a server stop does (if not, the sidecar stops the server instead); the archive
+**Phase 0, to run on Kind before step 2:** whether the wrapper's server stop archives the open
+segment (deleting the pod did, in failover's Phase 0); the archive
 command spilling with the replication volume unreachable, including an NFS server that hangs, and
 the sidecar draining the spill directory in order once it's back; whether the
 sidecar fences the primary within T once its node is cut off from the API server (simulated with
