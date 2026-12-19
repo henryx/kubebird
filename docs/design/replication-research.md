@@ -1123,6 +1123,28 @@ extra lock in async mode.
   self-fencing alone.
 - **The missed-changes reseed ignores a member that doesn't hold the role**, as step 2 already says.
 
+**Archiving with the replication volume unreachable** (decided 2026-12-19). Segments, the open one
+included at a fencing stop, are archived to the replication volume; when it can't be reached, the
+archive command puts them in a spill directory on the primary's data PV instead, and they are moved
+to the replication volume once it's back. The archive command then always succeeds at once, which
+also removes what an unavailable replication volume costs today (section 4, "Async mode"): commits
+paying the archiver's retries once per waiting segment, 5.0 logging each retry, and replication
+stopping past `journal_segment_count`. Its consequences:
+
+- The spill directory sits on the data PV outside Firebird's `journal_directory`, and keeps the
+  order: while anything waits in it, new segments go there too, and they are moved oldest first,
+  since replicas apply segments only in sequence.
+- The copy to the replication volume runs under a timeout: an unreachable NFS volume tends to hang
+  (a hard mount) rather than fail, and a hung archive command holds every commit.
+- The fencing sidecar moves the spilled segments, on a timer: the archive command only runs when a
+  segment is archived, so an idle database would never drain them.
+- `async.maxPendingSegments` caps the spill directory, keeping its documented meaning (segments
+  waiting on the primary's volume; past it, the replicas are reseeded), so a long outage can't fill
+  the data PV.
+- The epoch check covers the move too: segments still spilled at a promotion are never delivered,
+  since applying them after the new primary's would mix the two histories. They are the writes the
+  old primary still holds, and a reason to keep its PVC (still open, see "Promotion: design").
+
 Rejected: the operator stopping the old primary as the only fencing (it can't reach a partitioned
 node; force-deleting a pod only removes it from the API server); fencing through storage (with one
 StatefulSet per member the new primary runs on its own PVC, so the old one's ReadWriteOnce volume
@@ -1130,7 +1152,9 @@ stops nothing); and a NetworkPolicy isolating the old primary (enforced on the o
 which a partition may keep from getting it, and only with network plugins that support it).
 
 **Phase 0, to run on Kind before step 2:** whether `gfix -shut full -force 0` closes and archives
-the open segment as a server stop does (if not, the sidecar stops the server instead); whether the
+the open segment as a server stop does (if not, the sidecar stops the server instead); the archive
+command spilling with the replication volume unreachable, including an NFS server that hangs, and
+the sidecar draining the spill directory in order once it's back; whether the
 sidecar fences the primary within T once its node is cut off from the API server (simulated with
 iptables inside the Kind node container); whether the archive script's epoch check stops a segment
 written after a promotion.
