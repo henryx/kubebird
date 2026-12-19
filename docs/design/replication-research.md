@@ -1147,7 +1147,10 @@ extra lock in async mode.
   each replica's name in the headless Service from the replica list it already mounts. CoreDNS
   keeps answering from what it last loaded while the API server is down, and no pod is rescheduled
   meanwhile, so the addresses don't go stale; a CoreDNS pod restarted during the outage can't load
-  anything, and the primary then fences, the safe side.
+  anything, and the primary then fences, the safe side. Considered and dropped: the replicas' pod
+  IPs in the primary's `hostAliases` (part of the pod template, so every new replica IP would
+  restart the primary), and the sidecar's own cache of them, from a watch on the replica pods kept
+  in an `emptyDir` (no CoreDNS dependency, but more code and RBAC on pods); CoreDNS was kept.
 - **The operator stops the old primary too**, when it can reach it (deleting the pod, or `gfix
   -shut`): a best effort on top of self-fencing, since in a partition it can't.
 - **Epoch check, async mode.** At each promotion the operator writes a new epoch to the replication
