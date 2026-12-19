@@ -1136,6 +1136,18 @@ extra lock in async mode.
   stop and promotion is possible again after W. Each side measures its own elapsed time, so clocks
   don't matter. A standalone instance, or one with `failover.enabled: false`, has no failover, and
   so no sidecar and no fencing: an API server outage never stops it.
+- **T and W come from the probes** (decided 2026-12-19): T is the readiness probe's failure window
+  (period times failure threshold), W the liveness probe's. The primary counts T from when it sent
+  each confirmation request, never later than the replica's confirmation, and fences at most T
+  after the oldest confirmation of its last complete round, then takes the server's stop time to
+  stop; so W must exceed T by at least that stop time, and the liveness window must be the longer
+  one by that much (3 x 10s readiness and 6 x 10s liveness would do). If the probes' timing becomes
+  configurable, a validation rule enforces it. T is well below `failover.after`, as fencing needs.
+- **The primary's sidecar finds the replicas through CoreDNS** (decided 2026-12-19): it resolves
+  each replica's name in the headless Service from the replica list it already mounts. CoreDNS
+  keeps answering from what it last loaded while the API server is down, and no pod is rescheduled
+  meanwhile, so the addresses don't go stale; a CoreDNS pod restarted during the outage can't load
+  anything, and the primary then fences, the safe side.
 - **The operator stops the old primary too**, when it can reach it (deleting the pod, or `gfix
   -shut`): a best effort on top of self-fencing, since in a partition it can't.
 - **Epoch check, async mode.** At each promotion the operator writes a new epoch to the replication
@@ -1184,14 +1196,13 @@ iptables inside the Kind node container); whether the archive script's epoch che
 written after a promotion; the failsafe, with the API server
 unreachable from every node (the primary keeps serving), from the primary's node only (it fences)
 and from the primary's node with one replica still reaching it (that replica refuses promotion
-until the primary has fenced).
+until the primary has fenced); CoreDNS answering for the headless Service with the API server
+stopped (on Kind, by moving the kube-apiserver manifest out of the control-plane node).
 
 **Still open:** what the sidecar runs (the Firebird image has no API client; the operator's image
-with a subcommand is one way), and the ServiceAccount and Role it needs for the Lease; T's value and
-whether it is configurable, and W's; how the primary's sidecar finds the replicas' sidecars during
-an API server outage (the replica list it already mounts and the headless Service's DNS, which
-CoreDNS keeps serving from its cache, or addresses it cached); and authenticating the confirmation
-calls, since a forged one would hold off a failover.
+with a subcommand is one way), and the ServiceAccount and Role it needs for the Lease; the probes'
+timing, which sets T and W, and whether it is configurable (already open, see "Promotion: design");
+and authenticating the confirmation calls, since a forged one would hold off a failover.
 
 ## 7. Tests
 
