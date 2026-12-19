@@ -1265,10 +1265,13 @@ The maintainer answered five of failover's open questions on 2026-12-19.
 - **An unreachable old primary**: the probes decide whether it's unreachable. Its member and its PVC
   are kept for as long as it is; its segments still spilled at the promotion are never delivered
   (the epoch check, see [Fencing](#fencing-decided-2026-12-19)), so when it's back the member is
-  removed and its PVC kept, with those writes, for manual recovery. Still open: a fenced old
-  primary's server is held stopped, so its readiness probe never passes again, and "back" needs
-  another signal, such as its sidecar reaching the API server again; and whether the new-named
-  replica that restores `spec.replicas` is added at once or waits for the old member to go.
+  removed and its PVC kept, with those writes, for manual recovery. A fenced old primary's server
+  is held stopped, so its readiness probe never passes again: it is back once its sidecar reaches
+  the API server again (decided 2026-12-20). Suggested, not decided: the operator sees it through
+  the sidecar container's own readiness probe, passing only while the sidecar reaches the API
+  server, which the kubelet reports in the pod's status once the node is back, with no further
+  RBAC. Still open: whether the new-named replica that restores `spec.replicas` is added at once
+  or waits for the old member to go.
 - **A failure during an operation** (an upgrade, a seed, a backup): the operation is rolled back and
   a failed state recorded; the next reconcile tries again, up to five attempts in all, after which
   it stays failed until the spec it follows changes again (`spec.version` for an upgrade). In the
