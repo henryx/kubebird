@@ -1201,11 +1201,29 @@ and from the primary's node with one replica still reaching it (that replica ref
 until the primary has fenced); CoreDNS answering for the headless Service with the API server
 stopped (on Kind, by moving the kube-apiserver manifest out of the control-plane node).
 
-**Still open:** what the sidecar runs (the Firebird image has no API client; the operator's image
-with a subcommand is one way), and the ServiceAccount and Role it needs for the Lease; the probes'
-timing, which sets T and W, fixed by Kubebird ([Open questions
-answered](#open-questions-answered-2026-12-19)), its values chosen in step 2; and authenticating the
-confirmation calls, since a forged one would hold off a failover.
+**The sidecar has an image of its own, versioned apart from the operator** (decided 2026-12-19):
+the Firebird image has no client for the API server, so the sidecar is a Go program, built from
+this repository (`cmd/fence`, for instance) into its own image (`quay.io/kubebird/fence`, for
+instance), which the release workflow publishes only when the sidecar's code changes. The sidecar's
+image is part of the pod template, and the replicas carry a sidecar too (for the failsafe's
+confirmations), so a new sidecar version restarts the primary and every replica once ("pod template
+changes restart pods"; in sync mode, the replicas are reseeded too); an operator upgrade that ships
+none restarts nothing. The cost is a second image in the release pipeline, and a compatibility
+contract: an operator must work with the sidecar version already running (the Lease, the epoch file
+and the confirmation protocol). Considered and dropped: the operator's own image with a subcommand
+(every operator upgrade would restart every Firebird pod, and in sync mode reseed the replicas, each
+seed holding the primary for the whole copy); the operator's image switched only when the pod
+restarts anyway (no second image, but older operator images kept pullable and a wider compatibility
+window); and the logic in the Firebird container (an init container copying it in changes the
+template just the same, and the image has no HTTP client). Not decided: running it as a native
+sidecar (an init container with `restartPolicy: Always`, Kubernetes 1.29 and later), which starts
+it before Firebird, as the wrapper's gate wants.
+
+**Still open:** the ServiceAccount and Role the sidecar needs for the Lease (the operator creating
+them in each watched namespace needs those permissions itself, under RBAC's escalation rules); the
+probes' timing, which sets T and W, fixed by Kubebird ([Open questions
+answered](#open-questions-answered-2026-12-19)), its values chosen in step 2; and authenticating
+the confirmation calls, since a forged one would hold off a failover.
 
 ### Open questions answered (2026-12-19)
 
