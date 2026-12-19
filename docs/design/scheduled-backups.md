@@ -238,6 +238,14 @@ In the non-incremental modes, `pruneExpiredPoolsScript` deletes pools older than
 pools left behind after switching away from incremental mode expire under the same retention as any
 other backup.
 
+### From a replica
+
+With read-only replicas, `spec.backup.source: replica` has a run take its backups from a replica
+through `<name>-ro`, streamed with `gbak ... stdout` into the same files rather than written by the
+server, falling back to the primary when no replica answers as the run starts. Only logical backups
+can: the CRD refuses `source: replica` with `mode.type: physical`. Described in
+[replication.md](replication.md), "Scheduled backups from a replica".
+
 ### With an S3 destination
 
 The flow above is the one for a `local` destination. With an `s3` destination next to it, the backup

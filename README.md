@@ -228,6 +228,7 @@ spec:
     image: firebirdsql/firebird:3.0.14 # uses a specific image (default is the same image used for instance)
     backupOnDelete: true # if enabled, execute a last backup using gbak in configured destinations when CR is deleted. default is true 
     compress: false # compress backup using gzip command. default is false
+    source: primary # where scheduled backups (retention) are taken from: primary (default) or replica (a read-only replica through "<name>-ro", falling back to the primary when replicas is 0 or none answers). replica needs mode.type logical
     mode: # how scheduled backups (retention) are taken; the backupOnDelete backup is always made with gbak
       type: logical # can be logical with gbak or physical with nbackup. default is logical
       incremental: false # only when backup is physical: keep a pool of a level 0 backup plus level 1 incrementals, starting a new pool (and deleting the old one) once the level 0 is older than the retention. allows only one retention frequency. default is false
@@ -674,6 +675,38 @@ each new backup file right after it's written when `backup.compress` is `true`. 
 with any long-running transaction, a backup of a large, busy database holds back garbage collection
 of old record versions until it finishes.
 
+### Scheduled backups from a replica (`backup.source`)
+
+With read-only replicas (`replicas` greater than 0), `backup.source: replica` takes the scheduled
+backups from a replica instead of the primary, so the primary's server doesn't spend its CPU and I/O
+on them. Each run asks the `<name>-ro` Service, which only routes to ready replicas, whether a replica
+answers (within 10 seconds), then streams every database's `gbak` backup from it with `gbak -backup
+-se <name>-ro/<port>:service_mgr <database> stdout`, writing it into the same
+`<frequency>/<database>-<timestamp>.fbk` file on the backup volume (or the same object in S3) a backup
+from the primary would have. When no replica answers, or `replicas` is 0, the run backs up from the
+primary instead and says so in its log (`kubectl logs job/<job>`); a replica failing in the middle of
+a run fails that run, without trying the primary. The backup taken on deletion always comes from the
+primary.
+
+With more than one replica, Kubebird doesn't pick one: `<name>-ro` is a plain ClusterIP Service, so
+Kubernetes picks a ready replica for each connection (at random with kube-proxy's default iptables
+mode, round robin with IPVS). Each database's backup is a single connection, so it comes whole from
+one replica, but the probe and each database of a run can each reach a different one, and the log
+doesn't say which. In `sync` mode the replicas hold the same data; in `async` mode each applies the
+journal at its own pace, so a run's databases may come from slightly different points in time (as
+they already do from the primary, each database's backup being its own snapshot, taken in turn).
+
+Keep in mind:
+- Only `gbak` backups can come from a replica: the CRD refuses `source: replica` with `mode.type:
+  physical`.
+- A replica's backup holds the database as the replica has it: in `async` mode, that's behind the
+  primary by up to `replication.async.archiveTimeoutSeconds` and the time to apply the journal.
+- A database just added to `databases` is copied to the replicas by a seed, which takes them out of
+  `<name>-ro` until it's done; a run starting in between can still fail on it.
+- A backup taken from a replica restores as a read-only replica, refusing every write, unless restored
+  with `gbak -create -replica none` (see "Restoring a scheduled backup by hand" below). Kubebird's own
+  restores, after a delete/recreate or an upgrade, always pass `-replica none` on Firebird 4.0 and later.
+
 ### Copying backups to S3 (`destinations[].s3`)
 
 An `s3` entry in `backup.destinations` backs up to an S3-compatible bucket, so the backups survive
@@ -859,7 +892,9 @@ Since it's the backups that exist, not whether an `Instance` is meant to be new,
 Scheduled backups are kept for you to restore by hand, into a new database or over an existing one:
 
 - a `gbak` backup on the backup volume, `<frequency>/<database>-<timestamp>.fbk[.gz]`, with
-  `gbak -create` (after `gunzip`, if compressed);
+  `gbak -create` (after `gunzip`, if compressed), adding `-replica none` on Firebird 4.0 and later
+  when it may have been taken from a replica (`backup.source: replica`): otherwise the restored
+  database is a read-only replica, refusing writes. It's harmless on a backup of the primary;
 - a physical one, `<frequency>/<database>-<timestamp>.nbk[.gz]`, with `nbackup -R`, or, for
   `incremental` pools, the pool's level 0 plus a run's level 1 (see "Physical scheduled backups"
   above);

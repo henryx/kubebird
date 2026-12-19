@@ -488,6 +488,78 @@ Reading then goes on from offset 0. Lines Firebird appends during the rewrite ar
 decision over a spool or a pause. The read limit keeps up with the flood: reads go on every
 `waitRequeueInterval` (5s) while more is left, so ~200 KB/s against the flood's ~90 KB/s.
 
+### Scheduled backups from a replica
+
+`spec.backup.source: replica` takes the scheduled backups (`spec.backup.retention`, see
+[scheduled-backups.md](scheduled-backups.md)) from a replica, to keep their load off the primary. It
+was researched and confirmed against the 4.0.3 and 5.0.4 images on 2026-12-19 (see
+[replication-research.md](replication-research.md), section 5, "Scheduled backups from a replica"):
+`gbak` backs up a `read_only` replica, sync or async, through its Services API, while the primary
+commits at its usual rate and the replica keeps applying its changes.
+
+`backupFromReplica` is true with `source: replica` and `spec.replicas` above 0 (and a logical mode,
+which the CRD already requires: `source: replica` with `mode.type: physical` is refused, since
+`nbackup` on a replica records its level 0 in the replica's own `RDB$BACKUP_HISTORY`, which a reseed
+discards). With 0 replicas, the CronJobs are rendered exactly as without the field; scaling renders
+them again on the next reconcile. The delete-time backup (`backupOnDelete`) and a major upgrade's
+backup still come from the primary.
+
+When it's true, the scheduled backup script (`scheduledBackupScript`, or
+`streamingScheduledBackupScript` for an S3-only `Instance`) first runs `backupSourceScript`: an
+`fbsvcmgr <name>-ro/<port>:service_mgr -info_server_version` probe (`replicaBackupServiceConnection`,
+`spec.replication.service.port`, 3050 by default) under `timeout -s KILL 10`
+(`backupSourceProbeTimeout`), killed rather than terminated since a connection to a replica that just
+went away can get no answer, and `isql` was found to ignore SIGTERM while connecting to such an
+address (see "Sync replication" in [testing.md](testing.md)); `fbsvcmgr` uses the same client
+library. If it answers, `$CONN` is the replicas' Service, else the
+primary's (`backupServiceConnection`), and the script says which in its log. `<name>-ro` only routes
+to ready replicas, and a replica is only ready once seeded (its readiness checks the seeded marker,
+which fencing and a reseed remove), so a seeding, fenced or failed replica is never picked. The choice
+is made once per run: a replica failing in the middle of a backup fails the run (`gbak` exits 1,
+"Error reading data from the connection", confirmed by killing the replica's server mid-backup),
+without trying the primary.
+
+Which replica serves a backup is left to Kubernetes: `mutateReplicaReadOnlyService` sets no
+`sessionAffinity`, so kube-proxy picks a ready endpoint of `<name>-ro` per TCP connection (randomly in
+iptables mode, round robin in IPVS mode). A `gbak` backup through the Services API is one connection,
+so each database's backup comes whole from one replica, but the probe and each database's `gbak` are
+separate connections: with several replicas, a run's databases can come from different ones, and the
+log doesn't name the pod. In sync mode that changes nothing; in async mode the replicas may lag by
+different amounts, which only matters as much as the databases of a run being taken in turn, each its
+own snapshot, already does. Pinning the backups to one replica (e.g. the highest-numbered one,
+through the headless `<name>-replica` Service) was considered on 2026-12-19 and left out.
+
+A replica has no backup volume, so the server can't write the backup itself the way
+`-action_backup`'s `-bkp_file` has the primary do. `writeReplicaBackup` streams it instead: `gbak
+-backup -se "$CONN" <database> stdout`, redirected into the same `<frequency>/<database>-$TS.fbk` on
+the Job's mount of the backup PVC, the file deleted before the script fails when `gbak` does, so a
+truncated backup is never left looking like a good one. The Job still runs on the primary's node,
+since the backup PVC is `ReadWriteOnce`; the backup's bytes cross the network from the replica. The
+file is written by the Job, as its user, rather than by the server. Compression (`gzip -f` after the
+backup), the timestamp claim and pruning are unchanged. Without a `local` destination, the streaming
+script passes `"$CONN"` to the same `gbak ... stdout` it already pipes into the bucket. Falling back
+to the primary also streams with `gbak` rather than using `-action_backup`, so that a run takes the
+same path whichever server answers.
+
+Restoring: a backup taken from a replica keeps the replica flag ("read-only replica" in `gstat -h`)
+and restores as a read-only replica, refusing every write ("attempted update during read-only
+transaction"), unless restored with `gbak -create -replica none`, which restores it writable and
+changes nothing for a backup of the primary (confirmed on both images: publications, replica mode
+and writability come out the same as without it). Kubebird's own restore
+(`gbakRestoreArgs`, used by `restoreDatabaseIfBackedUp` after a delete/recreate, a major upgrade or a
+restore from S3) only restores `base/` backups, always taken from the primary, but adds `-replica
+none` whenever `gbakHasReplicaSwitch`: Firebird 4.0 or later by `spec.version`'s major, else by the
+detected version, the switch left out when neither says. Firebird 3.0's `gbak` refuses the switch
+("found unknown switch", confirmed against 3.0.14). The security database's restore in
+`security-database-init` is left alone: scheduled backups never include it.
+
+Async replicas lag behind the primary, so their backups do too: in the Phase 0 run, with
+`journal_archive_timeout = 2`, a backup taken from the replica under writes held about 100 fewer
+commits than the primary had made; with Kubebird's default `archiveTimeoutSeconds` of 60, expect up
+to a minute or more. A database added to `spec.databases` is in `status.databases` before its seed
+has copied it to the replicas; the seed takes them out of `<name>-ro` while it runs, but a run
+starting in between fails on that database.
+
 ### Testing
 
 The unit tests are plain Go tests on a fake client, most of them running the rendered shell scripts
@@ -539,8 +611,21 @@ on from 0. All three rendered async scripts were also run under dash in the 5.0.
 and version label tests (`TestFenceBeforeMajorChange`, `TestLabelReplicaVersions`) are described in
 [version-upgrades.md](version-upgrades.md) and [reconcile-flow.md](reconcile-flow.md), step 6a.
 
+`instance_backup_replica_test.go` covers scheduled backups from a replica: `backupFromReplica`, the
+`-ro` connection's port, and runs the rendered scripts under `sh` with stub `fbsvcmgr` (the probe,
+answering or not) and `gbak` against a temporary backup volume: backups streamed from the replica, or
+from the primary when none answers, the expired backup pruned, a failed `gbak` leaving no partial
+file and pruning nothing, compression, the primary's `-action_backup` kept for `source: primary` or
+0 replicas, and the S3 streaming script through either connection. `TestGbakRestoreArgs` and
+`TestGbakHasReplicaSwitch` cover `-replica none`. The rendered local script was also run in the 4.0.3
+and 5.0.4 images against a real primary and sync replica: from the replica, falling back when the
+replica was stopped or paused (the probe killed after 10 seconds), and failing with no file left
+when the replica was killed mid-backup; its backup, restored with `gbakRestoreArgs`'s exact flags,
+was writable and held every row.
+
 The envtest `Context("When validating spec.replicas and spec.replication", ...)` covers the CEL
-rules. The e2e specs `instanceReplicationSpecs` (sync) and `instanceAsyncReplicationSpecs` (async)
+rules, and `Context("When validating spec.backup.source", ...)` the `source` default, its enum and
+its refusal with `mode.type: physical`. The e2e specs `instanceReplicationSpecs` (sync) and `instanceAsyncReplicationSpecs` (async)
 run every flow above on Kind, including deleting a replica's pod under writes; what each checks is in
 [testing.md](testing.md).
 
@@ -549,4 +634,4 @@ run every flow above on Kind, including deleting a replica's pod under writes; w
 The `kubebird.github.io/role` labels are deferred until failover: the replicas'
 `app.kubernetes.io/component: firebird-replica` label already keeps them out of the primary's Service
 and `firebirdPodSelector`. The open items are listed in
-[replication-research.md](replication-research.md), sections 2, 5 and 6.
+[replication-research.md](replication-research.md), sections 2 and 6.

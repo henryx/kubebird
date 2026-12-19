@@ -4,6 +4,13 @@
 
 ### Added
 
+- `spec.backup.source` (`primary`, the default, or `replica`): with read-only replicas, scheduled
+  backups are taken from a replica through `<name>-ro`, streamed with `gbak` into the same files (or
+  objects), to keep their load off the primary. A run backs up from the primary when `replicas` is 0
+  or no replica answers within 10 seconds as it starts. The CRD refuses `replica` with
+  `mode.type: physical`. A replica's backup restores as a read-only replica unless restored with
+  `gbak -create -replica none`; Kubebird's own restores now pass `-replica none` on Firebird 4.0 and
+  later.
 - `spec.affinity`, a standard Kubernetes `Affinity` copied as is into the Firebird pod (e.g. a pod
   anti-affinity spreading an instance's pods across nodes). Changing it restarts the pod. The
   scheduled backup Jobs and the delete-time backup Pod don't get it. In a *required* pod

@@ -83,22 +83,58 @@ func gbakCalls(t *testing.T, r *s3ScriptRun) []string {
 }
 
 // TestGbakRestoreArgs checks a restore skips the backup's shadows (-kill)
-// unless the database asks for one, since gbak -create restores them.
+// unless the database asks for one, since gbak -create restores them, and
+// takes the database out of replica mode only when gbak has the switch.
 func TestGbakRestoreArgs(t *testing.T) {
 	for _, shadow := range []bool{false, true} {
-		db := kubebirdv1.DatabaseSpec{Name: streamingTestDatabaseA, Shadow: shadow}
-		args := gbakRestoreArgs(db, "OWNER", "pw", "/b/a.fbk", "/d/a.fdb")
-		hasKill := false
-		for _, a := range args {
-			if a == flagGbakKill {
-				hasKill = true
+		for _, replicaSwitch := range []bool{false, true} {
+			db := kubebirdv1.DatabaseSpec{Name: streamingTestDatabaseA, Shadow: shadow}
+			args := gbakRestoreArgs(db, replicaSwitch, "OWNER", "pw", "/b/a.fbk", "/d/a.fdb")
+			hasKill, hasReplicaNone := false, false
+			for i, a := range args {
+				if a == flagGbakKill {
+					hasKill = true
+				}
+				if a == flagGbakReplica && i+1 < len(args) && args[i+1] == gbakReplicaNone {
+					hasReplicaNone = true
+				}
+			}
+			if hasKill == shadow {
+				t.Errorf("shadow %v: -kill present = %v, want %v (args %v)", shadow, hasKill, !shadow, args)
+			}
+			if hasReplicaNone != replicaSwitch {
+				t.Errorf("replicaSwitch %v: -replica none present = %v (args %v)", replicaSwitch, hasReplicaNone, args)
+			}
+			if last := args[len(args)-1]; last != "/d/a.fdb" {
+				t.Errorf("shadow %v: last argument = %v, want the database path", shadow, last)
 			}
 		}
-		if hasKill == shadow {
-			t.Errorf("shadow %v: -kill present = %v, want %v (args %v)", shadow, hasKill, !shadow, args)
+	}
+}
+
+// TestGbakHasReplicaSwitch checks -replica is only passed to a gbak that
+// has it, Firebird 4.0 and later, judged by spec.version, else by the
+// detected version.
+func TestGbakHasReplicaSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		spec, detected string
+		want           bool
+	}{
+		{spec: testVersion, want: false},
+		{spec: testFirebird4Version, want: true},
+		{spec: testFirebird5Version, want: true},
+		// An upgrade from 3.0: the restore runs on the new version.
+		{spec: testFirebird4Version, detected: testVersion, want: true},
+		{spec: testLatestVersion, detected: testFirebird5Version, want: true},
+		{spec: testLatestVersion, detected: testVersion, want: false},
+		{spec: testLatestVersion, want: false},
+	} {
+		instance := &kubebirdv1.Instance{
+			Spec:   kubebirdv1.InstanceSpec{Version: tc.spec},
+			Status: kubebirdv1.InstanceStatus{FirebirdVersion: tc.detected},
 		}
-		if last := args[len(args)-1]; last != "/d/a.fdb" {
-			t.Errorf("shadow %v: last argument = %v, want the database path", shadow, last)
+		if got := gbakHasReplicaSwitch(instance); got != tc.want {
+			t.Errorf("gbakHasReplicaSwitch(spec %q, detected %q) = %v, want %v", tc.spec, tc.detected, got, tc.want)
 		}
 	}
 }

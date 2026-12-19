@@ -1002,6 +1002,63 @@ var _ = Describe("Instance Controller", func() {
 		})
 	})
 
+	Context("When validating spec.backup.source", func() {
+		ctx := context.Background()
+
+		instanceWithSource := func(name string, source kubebirdv1.BackupSource, modeType kubebirdv1.BackupModeType) *kubebirdv1.Instance {
+			return &kubebirdv1.Instance{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resourceNamespace},
+				Spec: kubebirdv1.InstanceSpec{
+					Image:     testImage,
+					Version:   testFirebird4Version,
+					Databases: []kubebirdv1.DatabaseSpec{{Name: testDatabaseName}},
+					Storage: kubebirdv1.StorageSpec{
+						Primary: kubebirdv1.StorageVolumeSpec{Size: apiresource.MustParse("1Gi")},
+					},
+					Backup: kubebirdv1.BackupSpec{
+						Source:    source,
+						Mode:      kubebirdv1.BackupModeSpec{Type: modeType},
+						Retention: kubebirdv1.RetentionSpec{Day: "3d"},
+					},
+				},
+			}
+		}
+
+		It("defaults source to primary", func() {
+			instance := instanceWithSource("test-source-default", "", "")
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			Expect(instance.Spec.Backup.Source).To(Equal(kubebirdv1.BackupSourcePrimary))
+			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
+		})
+
+		It("rejects source replica with mode.type physical", func() {
+			err := k8sClient.Create(ctx, instanceWithSource("test-source-replica-physical",
+				kubebirdv1.BackupSourceReplica, kubebirdv1.BackupModePhysical))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("source replica needs mode.type logical"))
+		})
+
+		It("rejects a source other than primary or replica", func() {
+			err := k8sClient.Create(ctx, instanceWithSource("test-source-other", "secondary", ""))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.backup.source"))
+		})
+
+		It("accepts source replica with mode.type logical, or left to its default, and source primary with physical", func() {
+			for name, instance := range map[string]*kubebirdv1.Instance{
+				"test-source-replica-logical": instanceWithSource("test-source-replica-logical",
+					kubebirdv1.BackupSourceReplica, kubebirdv1.BackupModeLogical),
+				"test-source-replica-default": instanceWithSource("test-source-replica-default",
+					kubebirdv1.BackupSourceReplica, ""),
+				"test-source-primary-physical": instanceWithSource("test-source-primary-physical",
+					kubebirdv1.BackupSourcePrimary, kubebirdv1.BackupModePhysical),
+			} {
+				Expect(k8sClient.Create(ctx, instance)).To(Succeed(), name)
+				Expect(k8sClient.Delete(ctx, instance)).To(Succeed(), name)
+			}
+		})
+	})
+
 	Context("When validating an s3 backup destination", func() {
 		ctx := context.Background()
 

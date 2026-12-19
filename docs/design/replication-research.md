@@ -1,7 +1,7 @@
 # Read-only replicas: research and design log
 
 This is the working log of how Kubebird's replication was researched, designed and built, between
-2026-11-30 and 2026-12-16. It records the Firebird behaviour the design relies on, each point
+2026-11-30 and 2026-12-19. It records the Firebird behaviour the design relies on, each point
 confirmed against the 4.0.3 and 5.0.4 images before it was used (the "Phase 0" experiments run
 before each part was built), the designs that were considered and dropped, and the maintainer's
 decisions, with their dates and the commits that implemented them. It is a historical record, kept
@@ -30,7 +30,7 @@ weren't kept; the findings below are what remains of them.
 | 2026-12-14 | Same-major version changes with async replicas (6a1c90b) |
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
-| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory |
+| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0 |
 
 ## Starting point (2026-11-30)
 
@@ -831,6 +831,53 @@ primary's.
 Still open: running scheduled backups against a replica, optionally, to offload the primary. That
 first needs checking whether `gbak` works on a `read_only` replica.
 
+Settled on 2026-12-19: see [Scheduled backups from a replica](#scheduled-backups-from-a-replica-2026-12-19).
+
+### Scheduled backups from a replica (2026-12-19)
+
+Phase 0 was run against the 4.0.3 and 5.0.4 images with throwaway scripts (`p0/sync.sh`,
+`p0/async.sh`, `p0/real.sh`, not kept): a primary and a replica in two containers on one Docker
+network, the replica seeded with a copy of the database taken while it was shut down, then set
+`gfix -replica read_only`; in sync mode the primary's `replication.conf` named it in a
+`sync_replica`, in async mode both mounted a shared volume, the primary archiving its journal into it
+(`journal_archive_timeout = 2`) and the replica reading it as its `journal_source_directory`. The
+database held a 2,000,000-row table (about 145 MB, a backup of about 4 seconds).
+
+- `gbak -backup -se <replica>/3050:service_mgr <db> stdout`, run from another container, streams a
+  backup of the read-only replica, exit 0, sync and async alike, and `fbsvcmgr -action_backup` writes
+  one into the replica's own filesystem. `gbak -g` works too.
+- Under writes, three backups in a row from the replica while the primary committed a row per `isql`
+  call for 40 seconds: every backup succeeded, the primary committed at its baseline rate (7.8 commits
+  a second against 8 with no backup running, on both images), and the replica ended with exactly the
+  primary's row count, in both modes. Each backup held a contiguous run of the rows committed under
+  load, as of its start: a snapshot. In async mode it held about 100 commits fewer than the primary
+  had made by then, the lag of the archive timeout and the replica's apply.
+- Restored with `gbak -create`, a replica's backup is a read-only replica (`MON$REPLICA_MODE = 1`,
+  "read-only replica" in `gstat -h`) refusing writes with "attempted update during read-only
+  transaction". `gbak -create -replica none` restores it writable (`MON$REPLICA_MODE = 0`), alone and
+  with `-verify -kill` as `gbakRestoreArgs` passes them. On a published backup of the primary, it
+  changes nothing: `RDB$PUBLICATIONS`, `RDB$PUBLICATION_TABLES`, the replica mode and writability come
+  out as without it. Both restores drop the `RDB$DEFAULT` publication's active flag on 4.0.3 (5.0.4
+  keeps it), which `forgetPublications` already covers, a restored database being published again.
+  Firebird 3.0.14's `gbak` refuses the switch ("found unknown switch").
+- `fbsvcmgr -action_nbak` on the replica exits 0 and writes a row into the replica's own
+  `RDB$BACKUP_HISTORY` (the primary has none), replication carrying on afterwards. The history is the
+  replica's, discarded by its next reseed, so an incremental pool built on it would break.
+- The script Kubebird renders, run as is in a third container with the backup volume mounted and the
+  primary and replica reachable as `test` and `test-ro`: from the replica; from the primary when the
+  replica's container was stopped (5 to 8 seconds, the name no longer resolving) or paused (the probe
+  killed by `timeout -s KILL 10`, 11 seconds); and failing (`gbak` exit 1, "Error reading data from
+  the connection") with no file left when the replica was killed two seconds into the backup.
+
+The maintainer's decisions (2026-12-19): the field is `spec.backup.source: primary | replica`
+(primary by default), next to `mode` and `retention`, rather than `spec.backup.mode.source` or
+`spec.replication.backups`; a run with no replica to back up from falls back to the primary (with
+`replicas: 0` the CronJob is rendered against the primary; with replicas, the script probes `<name>-ro`
+first) rather than failing; the CRD refuses `source: replica` with `mode.type: physical` rather than
+silently backing up physical runs from the primary; and Kubebird's own restores add `-replica none`
+on Firebird 4.0 and later rather than only documenting it. What was built is described in
+[replication.md](replication.md), "Scheduled backups from a replica".
+
 ## 6. Failover (not started)
 
 Failover is still open, in two steps. Manual promotion comes first: `gfix -replica none` on a
@@ -867,9 +914,8 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 
 ## Still open
 
-Four items remain open. The role labels (section 2), deferred until failover: labelling the primary
+Three items remain open. The role labels (section 2), deferred until failover: labelling the primary
 and replica pods `kubebird.github.io/role` and selecting on it in the Services, so that failover
-becomes a relabel. Scheduled backups taken from a replica
-to offload the primary (section 5, [Deletion, version labels and backups](#deletion-version-labels-and-backups)),
-which first needs checking whether `gbak` works on a `read_only` replica. And failover (section 6):
-manual promotion first, then automatic failover with fencing of the old primary.
+becomes a relabel. And failover (section 6): manual promotion first, then automatic failover with
+fencing of the old primary. Scheduled backups taken from a replica, open until 2026-12-19, are done
+(section 5, [Scheduled backups from a replica](#scheduled-backups-from-a-replica-2026-12-19)).

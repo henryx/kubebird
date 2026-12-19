@@ -61,6 +61,10 @@ const (
 	// flagGbakKill makes gbak -create skip the backup's shadows (see
 	// restoreDatabaseIfBackedUp).
 	flagGbakKill = "-kill"
+	// flagGbakReplica and gbakReplicaNone restore a database out of
+	// replica mode (see gbakRestoreArgs).
+	flagGbakReplica = "-replica"
+	gbakReplicaNone = "none"
 )
 
 // reconcileDatabases exec's isql inside the Firebird pod, once it is
@@ -572,7 +576,7 @@ func (r *InstanceReconciler) restoreDatabaseIfBackedUp(ctx context.Context, inst
 	}
 	dbPath := path.Join(primaryDataMountPath, db.Name)
 	if _, err := r.execInPodWithSecrets(ctx, instance.Namespace, podName, "",
-		gbakRestoreArgs(db, owner, ownerPassword, backupPath, dbPath)...); err != nil {
+		gbakRestoreArgs(db, gbakHasReplicaSwitch(instance), owner, ownerPassword, backupPath, dbPath)...); err != nil {
 		return false, fmt.Errorf("gbak restore failed: %w", err)
 	}
 
@@ -592,12 +596,39 @@ func (r *InstanceReconciler) restoreDatabaseIfBackedUp(ctx context.Context, inst
 // the 3.0.14, 4.0.3 and 5.0.4 images), so a database without shadow: true
 // is restored with -kill: a backup taken while it had one would otherwise
 // get it back, or fail when the shadow volume isn't mounted.
-func gbakRestoreArgs(db kubebirdv1.DatabaseSpec, owner, ownerPassword, backupPath, dbPath string) []any {
+//
+// With replicaSwitch (see gbakHasReplicaSwitch), it's also restored with
+// "-replica none": a backup taken from a read-only replica, as scheduled
+// backups can be (spec.backup.source), restores as a read-only replica
+// otherwise, refusing every write ("attempted update during read-only
+// transaction"), while "-replica none" restores it writable, and changes
+// nothing for a backup of the primary (confirmed against the 4.0.3 and
+// 5.0.4 images). The backups restored here are the backupOnDelete ones,
+// always taken from the primary, but one restored by hand into base/
+// needn't be.
+func gbakRestoreArgs(db kubebirdv1.DatabaseSpec, replicaSwitch bool, owner, ownerPassword, backupPath, dbPath string) []any {
 	args := []any{binGbak, "-create", flagVerify}
 	if !db.Shadow {
 		args = append(args, flagGbakKill)
 	}
+	if replicaSwitch {
+		args = append(args, flagGbakReplica, gbakReplicaNone)
+	}
 	return append(args, flagUser, owner, flagPassword, secret(ownerPassword), backupPath, dbPath)
+}
+
+// gbakHasReplicaSwitch reports whether the gbak restoring instance's
+// databases, the one in spec.version's image, has the -replica switch:
+// Firebird 4.0 and later, the first with replication. Firebird 3.0's gbak
+// fails on it ("found unknown switch", confirmed against the 3.0.14
+// image). A spec.version with no major version in it (e.g. "latest") is
+// judged by the detected one, and with neither the switch is left out.
+func gbakHasReplicaSwitch(instance *kubebirdv1.Instance) bool {
+	major, ok := firebirdMajorVersion(instance.Spec.Version)
+	if !ok {
+		major, ok = firebirdMajorVersion(instance.Status.FirebirdVersion)
+	}
+	return ok && major >= replicationMinMajorVersion
 }
 
 // restoredShadowScript renders the isql script that gives a restored

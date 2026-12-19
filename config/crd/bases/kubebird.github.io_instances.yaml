@@ -1260,6 +1260,23 @@ spec:
                         pattern: ^([0-9]+[hdwmy])?$
                         type: string
                     type: object
+                  source:
+                    default: primary
+                    description: |-
+                      source is where scheduled backups (see retention) are taken from:
+                      primary (the default) or replica, a read-only replica reached
+                      through the "<name>-ro" Service, to keep the backups' load off the
+                      primary. With replica, a run takes its backups from the primary
+                      instead when spec.replicas is 0 or no replica answers as the run
+                      starts. Only allowed with mode.type logical. A replica's backup is
+                      as old as the replica, which in async mode lags behind the primary,
+                      and it restores as a read-only replica unless restored with
+                      "gbak -create -replica none". The backupOnDelete backup always
+                      comes from the primary.
+                    enum:
+                    - primary
+                    - replica
+                    type: string
                 type: object
                 x-kubernetes-validations:
                 - message: 'mode.type physical needs a local destination: nbackup
@@ -1267,6 +1284,10 @@ spec:
                   rule: '!has(self.mode) || !has(self.mode.type) || self.mode.type
                     != ''physical'' || !has(self.destinations) || !self.destinations.exists(d,
                     has(d.s3)) || self.destinations.exists(d, has(d.local))'
+                - message: 'source replica needs mode.type logical: nbackup backups
+                    are only taken from the primary'
+                  rule: '!has(self.source) || self.source != ''replica'' || !has(self.mode)
+                    || !has(self.mode.type) || self.mode.type != ''physical'''
                 - message: retention can enable at most one frequency when mode.incremental
                     is true
                   rule: '!has(self.mode) || !has(self.mode.incremental) || !self.mode.incremental

@@ -247,6 +247,7 @@ type StorageSpec struct {
 
 // BackupSpec configures backing up the instance's databases.
 // +kubebuilder:validation:XValidation:rule="!has(self.mode) || !has(self.mode.type) || self.mode.type != 'physical' || !has(self.destinations) || !self.destinations.exists(d, has(d.s3)) || self.destinations.exists(d, has(d.local))",message="mode.type physical needs a local destination: nbackup backups can't be streamed to an s3 destination"
+// +kubebuilder:validation:XValidation:rule="!has(self.source) || self.source != 'replica' || !has(self.mode) || !has(self.mode.type) || self.mode.type != 'physical'",message="source replica needs mode.type logical: nbackup backups are only taken from the primary"
 // +kubebuilder:validation:XValidation:rule="!has(self.mode) || !has(self.mode.incremental) || !self.mode.incremental || !has(self.retention) || [has(self.retention.hour) ? self.retention.hour : '0', has(self.retention.day) ? self.retention.day : '0', has(self.retention.week) ? self.retention.week : '0', has(self.retention.month) ? self.retention.month : '0', has(self.retention.year) ? self.retention.year : '0'].filter(r, r.matches('[1-9]')).size() <= 1",message="retention can enable at most one frequency when mode.incremental is true"
 type BackupSpec struct {
 	// enabled turns on backing up the instance's databases. It only makes
@@ -308,6 +309,20 @@ type BackupSpec struct {
 	// +optional
 	Mode BackupModeSpec `json:"mode,omitzero"`
 
+	// source is where scheduled backups (see retention) are taken from:
+	// primary (the default) or replica, a read-only replica reached
+	// through the "<name>-ro" Service, to keep the backups' load off the
+	// primary. With replica, a run takes its backups from the primary
+	// instead when spec.replicas is 0 or no replica answers as the run
+	// starts. Only allowed with mode.type logical. A replica's backup is
+	// as old as the replica, which in async mode lags behind the primary,
+	// and it restores as a read-only replica unless restored with
+	// "gbak -create -replica none". The backupOnDelete backup always
+	// comes from the primary.
+	// +kubebuilder:default=primary
+	// +optional
+	Source BackupSource `json:"source,omitempty"`
+
 	// retention configures recurring scheduled backups, one frequency at
 	// a time; see RetentionSpec. Only takes effect when a destination
 	// exists (see destinations); has no effect otherwise, matching
@@ -325,6 +340,18 @@ const (
 	BackupModeLogical BackupModeType = "logical"
 	// BackupModePhysical takes nbackup backups ("<database>-<timestamp>.nbk").
 	BackupModePhysical BackupModeType = "physical"
+)
+
+// BackupSource is where scheduled backups are taken from.
+// +kubebuilder:validation:Enum=primary;replica
+type BackupSource string
+
+const (
+	// BackupSourcePrimary takes scheduled backups from the primary.
+	BackupSourcePrimary BackupSource = "primary"
+	// BackupSourceReplica takes scheduled backups from a read-only
+	// replica, falling back to the primary when none answers.
+	BackupSourceReplica BackupSource = "replica"
 )
 
 // BackupModeSpec selects how scheduled backups (see RetentionSpec) are

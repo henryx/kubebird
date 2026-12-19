@@ -71,6 +71,7 @@ spec:
     image: firebirdsql/firebird:3.0.14 # uses a specific image (default is the same image used for instance)
     backupOnDelete: true # if enabled, execute a last backup using gbak in configured destinations when CR is deleted. default is true
     compress: false # compress backup using gzip command. default is false
+    source: primary # where scheduled backups (retention) are taken from: primary (default) or replica (a read-only replica through "<name>-ro", falling back to the primary when replicas is 0 or none answers). replica needs mode.type logical
     mode: # how scheduled backups (retention) are taken; the backupOnDelete backup is always made with gbak
       type: logical # can be logical with gbak or physical with nbackup. default is logical
       incremental: false # only when backup is physical: keep a pool of a level 0 backup plus level 1 incrementals, starting a new pool (and deleting the old one) once the level 0 is older than the retention. allows only one retention frequency. default is false

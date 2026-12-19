@@ -256,8 +256,9 @@ trap '%[2]s s3 rm --only-show-errors %[6]s >/dev/null 2>&1 || true' EXIT
 // scheduledBackupScript's, but to the client's stdout) is streamed into
 // "<prefix>/<frequency>/<database>-$TS.fbk" (".fbk.gz" when
 // spec.backup.compress is true), the same name it would have on a backup
-// volume; then the frequency's objects older than its retention are
-// pruned (see s3PruneScript). Under set -e, a failed backup fails the Job
+// volume, from a replica when backupFromReplica (see backupSourceScript);
+// then the frequency's objects older than its retention are pruned (see
+// s3PruneScript). Under set -e, a failed backup fails the Job
 // before pruning anything. Expects $SYSDBA_PASSWORD to be set.
 func streamingScheduledBackupScript(instance *kubebirdv1.Instance, s3 *kubebirdv1.S3BackupSpec, freq backupFrequency) string {
 	aws := awsCommand(streamingAWSBin, s3)
@@ -272,6 +273,10 @@ func streamingScheduledBackupScript(instance *kubebirdv1.Instance, s3 *kubebirdv
 	b.WriteString(s3SetupScript(aws, s3))
 	b.WriteString(streamingFunctionsScript(aws, backupFirebirdVersion(instance, instance.Spec.Version), instance.Spec.Backup.Compress))
 	b.WriteString(s3ClaimTimestampScript(aws, instance, s3, freq.name))
+	if backupFromReplica(instance) {
+		b.WriteString(backupSourceScript(instance))
+		conn = `"$CONN"`
+	}
 	for _, name := range instance.Status.Databases {
 		obj := fmt.Sprintf("%q\"$TS\"%s", uri+"/"+strings.TrimSuffix(name, ".fdb")+"-", suffix)
 		fmt.Fprintf(&b, "s3_stream %s %s -backup -se %s %q %s %s %s %s \"$SYSDBA_PASSWORD\"\n",

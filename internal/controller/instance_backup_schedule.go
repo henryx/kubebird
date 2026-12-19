@@ -415,6 +415,59 @@ func backupServiceConnection(instance *kubebirdv1.Instance) string {
 	return fmt.Sprintf("%s/%d:service_mgr", instance.Name, port)
 }
 
+// backupSourceProbeTimeout is how many seconds backupSourceScript gives a
+// replica to answer before backing up from the primary instead. The probe
+// is killed rather than terminated, since a connection through "<name>-ro"
+// to a replica that just went away can get no answer at all, and isql was
+// found to ignore SIGTERM while connecting to such an address (on the
+// 4.0.3 and 5.0.4 images, see "Sync replication" in
+// docs/design/testing.md); fbsvcmgr uses the same client library. Against
+// a paused replica, the probe was killed after 10 seconds and the run
+// backed up from the primary.
+const backupSourceProbeTimeout = 10
+
+// backupFromReplica reports whether a frequency's runs take their backups
+// from a replica (spec.backup.source replica): only with replicas to take
+// them from (spec.replicas above 0), and only gbak ones, as the CRD
+// requires (nbackup on a replica records a level 0 in the replica's own
+// RDB$BACKUP_HISTORY, which a reseed discards).
+func backupFromReplica(instance *kubebirdv1.Instance) bool {
+	return instance.Spec.Backup.Source == kubebirdv1.BackupSourceReplica && replicationEnabled(instance) &&
+		instance.Spec.Backup.Mode.Type != kubebirdv1.BackupModePhysical
+}
+
+// replicaBackupServiceConnection is backupServiceConnection for the
+// replicas: their "<name>-ro" Service, which only routes to ready, seeded
+// replicas, on spec.replication.service.port (3050 by default).
+func replicaBackupServiceConnection(instance *kubebirdv1.Instance) string {
+	port := instance.Spec.Replication.Service.Port
+	if port == 0 {
+		port = firebirdPort
+	}
+	return fmt.Sprintf("%s/%d:service_mgr", replicaReadOnlyServiceName(instance), port)
+}
+
+// backupSourceScript renders the snippet that sets $CONN, the Services
+// API connection a run backs up through when backupFromReplica: the
+// replicas' (replicaBackupServiceConnection) if one answers within
+// backupSourceProbeTimeout seconds, else the primary's
+// (backupServiceConnection), so a run with no replica ready still takes
+// its backups. The choice is made once, as the run starts: a replica that
+// fails during a backup fails the run, without trying the primary.
+// Expects $SYSDBA_PASSWORD to be set.
+func backupSourceScript(instance *kubebirdv1.Instance) string {
+	replica := replicaBackupServiceConnection(instance)
+	return fmt.Sprintf(`if timeout -s KILL %[1]d %[2]s %[3]s %[4]s %[5]s %[6]s "$SYSDBA_PASSWORD" -info_server_version >/dev/null 2>&1; then
+	CONN=%[3]s
+	echo "Backing up from a replica, through %[3]s"
+else
+	CONN=%[7]s
+	echo "No replica answered through %[3]s: backing up from the primary"
+fi
+`, backupSourceProbeTimeout, binFbsvcmgr, replica, flagUser, sysdbaUsername, flagPassword,
+		backupServiceConnection(instance))
+}
+
 // scheduledBackupDir returns the backup volume's subdirectory for a
 // given spec.backup.retention frequency's scheduled backups, e.g.
 // "/var/lib/firebird/backup/hour" — a sibling of instanceBackupDir's
@@ -492,6 +545,10 @@ func scheduledBackupScript(instance *kubebirdv1.Instance, freq backupFrequency) 
 		b.WriteString("flock 9\n")
 	}
 	b.WriteString(scheduledBackupUniqueTimestampScript(dir))
+	fromReplica := backupFromReplica(instance)
+	if fromReplica {
+		b.WriteString(backupSourceScript(instance))
+	}
 
 	if mode.Type == kubebirdv1.BackupModePhysical && mode.Incremental {
 		b.WriteString(incrementalBackupScript(instance, dir, retention))
@@ -508,14 +565,34 @@ func scheduledBackupScript(instance *kubebirdv1.Instance, freq backupFrequency) 
 			continue
 		}
 		dst := fmt.Sprintf("%s/%s-$TS.fbk", dir, strings.TrimSuffix(name, ".fdb"))
-		fmt.Fprintf(&b, "%s %s %s %s %s \"$SYSDBA_PASSWORD\" -action_backup -dbname %q -bkp_file %q\n",
-			binFbsvcmgr, conn, flagUser, sysdbaUsername, flagPassword, serverDBPath, dst)
+		if fromReplica {
+			writeReplicaBackup(&b, serverDBPath, dst)
+		} else {
+			fmt.Fprintf(&b, "%s %s %s %s %s \"$SYSDBA_PASSWORD\" -action_backup -dbname %q -bkp_file %q\n",
+				binFbsvcmgr, conn, flagUser, sysdbaUsername, flagPassword, serverDBPath, dst)
+		}
 		writeGzip(&b, instance, "", strconv.Quote(dst))
 	}
 
 	b.WriteString(pruneScheduledBackupsScript(dir, retention))
 	b.WriteString(pruneExpiredPoolsScript(dir))
 	return b.String()
+}
+
+// writeReplicaBackup appends scheduledBackupScript's backup of the
+// server-side database dbPath when backupFromReplica. A replica has no
+// backup volume to write into, so the server can't write the backup
+// itself, as -action_backup's -bkp_file has it do on the primary: gbak
+// streams it to the Job's stdout instead (confirmed against the 4.0.3 and
+// 5.0.4 images on a read-only replica, sync and async, see
+// "Scheduled backups from a replica" in docs/design/replication.md), into
+// dst on the Job's own mount of the backup volume. A failed gbak leaves
+// a truncated file, deleted before the script fails so that nothing
+// mistakes it for a backup. Expects $CONN (see backupSourceScript) and
+// $SYSDBA_PASSWORD to be set.
+func writeReplicaBackup(b *strings.Builder, dbPath, dst string) {
+	fmt.Fprintf(b, "if ! %s -backup -se \"$CONN\" %q %s %s %s %s \"$SYSDBA_PASSWORD\" > %q; then\n\trm -f %q\n\texit 1\nfi\n",
+		binGbak, dbPath, streamingGbakStdout, flagUser, sysdbaUsername, flagPassword, dst, dst)
 }
 
 // nbackupCommand renders the fbsvcmgr call taking a level nbackup

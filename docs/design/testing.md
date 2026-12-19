@@ -246,6 +246,14 @@ for both in the primary's `replication.conf`. The replica's pod must not set
 `<name>-ro`. A table and a row created on the primary must be readable through `<name>-ro`, an insert
 there must be refused as read-only, and the regular user must log in there.
 
+With `spec.backup.source: replica` and a yearly retention patched in (a frequency whose real
+schedule can't tick during a run), the yearly CronJob's script must name `<name>-ro`, and a Job
+created from it (`createDetachedJob`) must succeed, logging that it backed up from a replica. Its
+backup, restored with plain `gbak -create` in the primary's pod, must be a read-only replica
+(`MON$REPLICA_MODE = 1`), which proves it came from the replica; restored with `-replica none`, it
+must be writable and hold the marker row. Removing `source` and `retention` again must delete the
+CronJob, so the later specs see no scheduled backups.
+
 `kubectl scale --replicas=2` must seed the second replica. While it does, the phase must be
 `Seeding`; once both replicas stream, the primary's pod must be ready and the phase back to `Ready`,
 and both replicas, each read through its headless DNS name, must hold the copied rows and a new one.

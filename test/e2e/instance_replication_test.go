@@ -44,18 +44,16 @@ const (
 	replicationSeedTimeout    = 8 * time.Minute
 )
 
-// instanceReplicationSpecs exercises sync replication (spec.replicas) on a
-// real Firebird 4.0+ server: the security database and the databases
-// published, a replica seeded from the primary and streaming rows and DDL
-// through "<name>-ro", writes refused there, a regular user logging in on
-// it, a second replica seeded when scaled to 2, a database added later
-// seeded to both and, once removed from spec.databases, dropped from both,
-// a replica whose pod was deleted while the primary took writes marked
-// Failed (the primary's commits carrying on) and seeded again with every
-// row, a move to another release of the same major version and back with
-// the primary held while the replicas restart (no seed, reads served
-// through "<name>-ro" meanwhile), both replicas serving reads during a major upgrade to 5.0.4 (from
-// 4.x only) and seeded again on it, and everything removed again once scaled to 0 through the scale
+// instanceReplicationSpecs exercises sync replication (spec.replicas) on a real Firebird 4.0+
+// server: the security database and the databases published, a replica seeded from the primary and
+// streaming rows and DDL through "<name>-ro", writes refused there, a regular user logging in on
+// it, a scheduled backup taken from it (spec.backup.source), a second replica seeded when scaled to
+// 2, a database added later seeded to both and, once removed from spec.databases, dropped from
+// both, a replica whose pod was deleted while the primary took writes marked Failed (the primary's
+// commits carrying on) and seeded again with every row, a move to another release of the same major
+// version and back with the primary held while the replicas restart (no seed, reads served through
+// "<name>-ro" meanwhile), both replicas serving reads during a major upgrade to 5.0.4 (from 4.x
+// only) and seeded again on it, and everything removed again once scaled to 0 through the scale
 // subresource.
 //
 // It must be called from inside the "Manager" Ordered Describe in
@@ -202,6 +200,76 @@ spec:
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(output).To(MatchRegexp(`U\s+` + strings.ToUpper(replicationReader)))
 			}, time.Minute, 2*time.Second).Should(Succeed())
+		})
+
+		It("should take scheduled backups from the replica when spec.backup.source is replica", func() {
+			const cronJob = replicationInstanceName + "-backup-year"
+			const job = replicationInstanceName + "-backup-from-replica"
+			By("rendering the yearly CronJob against the read-only Service")
+			cmd := exec.Command("kubectl", "patch", "instance", replicationInstanceName, "-n", namespace, "--type=merge",
+				"-p", `{"spec":{"backup":{"source":"replica","retention":{"year":"1y"}}}}`)
+			_, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "cronjob", cronJob, "-n", namespace,
+					"-o", "jsonpath={.spec.jobTemplate.spec.template.spec.containers[0].command[2]}")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(ContainSubstring(repl.roService() + "/3050:service_mgr"))
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("backing up from the replica in a Job created from it")
+			createDetachedJob(job, cronJob)
+			DeferCleanup(func() {
+				cmd := exec.Command("kubectl", "delete", "job", job, "-n", namespace, "--ignore-not-found")
+				_, _ = utils.Run(cmd)
+			})
+			cmd = exec.Command("kubectl", "wait", "--for=condition=complete", "job/"+job, "-n", namespace, "--timeout=3m")
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			cmd = exec.Command("kubectl", "logs", "job/"+job, "-n", namespace)
+			output, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(ContainSubstring("Backing up from a replica"))
+
+			By("restoring the backup as a read-only replica without -replica none, and writable with it")
+			password, err := getSecretField(repl.sysdbaSecret(), "password")
+			Expect(err).NotTo(HaveOccurred())
+			cmd = exec.Command("kubectl", "exec", repl.podName(), "-n", namespace, "-c", firebirdContainer, "--", "sh", "-c",
+				`set -e
+F=$(ls /var/lib/firebird/backup/year/repl-*.fbk)
+rm -f /tmp/as-replica.fdb /tmp/restored.fdb
+gbak -create "$F" /tmp/as-replica.fdb -user SYSDBA -password "$1"
+gbak -create -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "$1"`, "sh", password)
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				cmd := exec.Command("kubectl", "exec", repl.podName(), "-n", namespace, "-c", firebirdContainer,
+					"--", "rm", "-f", "/tmp/as-replica.fdb", "/tmp/restored.fdb")
+				_, _ = utils.Run(cmd)
+			})
+			output, err = repl.runSQL(Default, "SYSDBA", repl.sysdbaSecret(), "/tmp/as-replica.fdb",
+				"SELECT MON$REPLICA_MODE AS M FROM MON$DATABASE;")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(MatchRegexp(`M\s+1`))
+			output, err = repl.runSQL(Default, "SYSDBA", repl.sysdbaSecret(), "/tmp/restored.fdb",
+				"SELECT MON$REPLICA_MODE AS M FROM MON$DATABASE;\nINSERT INTO MARKER VALUES (100);\nCOMMIT;\n"+
+					"SELECT COUNT(*) AS N FROM MARKER WHERE ID IN (1, 100);")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(MatchRegexp(`M\s+0`))
+			Expect(output).To(MatchRegexp(`N\s+2`))
+
+			By("removing the CronJob once retention is off again")
+			cmd = exec.Command("kubectl", "patch", "instance", replicationInstanceName, "-n", namespace, "--type=merge",
+				"-p", `{"spec":{"backup":{"source":null,"retention":null}}}`)
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "cronjob", cronJob, "-n", namespace, "--ignore-not-found", "-o", "name")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(BeEmpty())
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 		})
 
 		It("should seed a second replica when scaled to 2", func() {
