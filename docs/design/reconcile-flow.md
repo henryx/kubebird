@@ -249,7 +249,11 @@ reaches the destination as a clean end of file (confirmed on Kind: `cat > file` 
 truncated data), so the destination must never act on end of file alone, for example by renaming the
 file into place: only `execRelay`'s error, or a checksum, tells a complete copy from a truncated one.
 Tests replace the SPDY executor through the reconciler's unexported `newExecutor` field
-(`fakeExecReconciler` in `instance_exec_test.go`).
+(`fakeExecReconciler` in `instance_exec_test.go`). Their fake `cat` destination reads its stdin
+through `eofOnError`, so a source failing mid-stream reaches it as a clean end of file as on Kind;
+until 2026-12-19 it failed on the pipe's error instead, and `TestExecRelay`'s "source failing
+mid-stream" subtest went through the both-failed branch rather than the source-only one it
+describes, which had no coverage.
 
 ## 4a. Regular users and database owners
 

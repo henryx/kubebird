@@ -249,6 +249,17 @@ func (zeroes) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// eofOnError reads r, turning any error into io.EOF.
+type eofOnError struct{ r io.Reader }
+
+func (e eofOnError) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil {
+		err = io.EOF
+	}
+	return n, err
+}
+
 func TestExecRelay(t *testing.T) {
 	const size = 8 << 20
 	data := make([]byte, size)
@@ -259,10 +270,13 @@ func TestExecRelay(t *testing.T) {
 	dst := execTarget{namespace: "ns", pod: relayDestinationPod, container: relayContainer,
 		command: []string{"sh", "-c", "cat > /data/test.fdb.partial"}}
 
-	// cat on the destination side: copies its stdin, succeeds on EOF.
+	// cat on the destination side: copies its stdin, succeeds on EOF. The
+	// remote command never sees why its stdin ended: the SPDY executor
+	// just closes the stream when reading opts.Stdin fails, so cat gets a
+	// clean EOF (as confirmed on Kind), and the fake does the same.
 	catInto := func(received *bytes.Buffer) fakeExecHandler {
 		return func(_ context.Context, _ url.Values, opts remotecommand.StreamOptions) error {
-			_, err := io.Copy(received, opts.Stdin)
+			_, err := io.Copy(received, eofOnError{opts.Stdin})
 			if err == nil {
 				_, err = io.WriteString(opts.Stdout, "done")
 			}
@@ -328,6 +342,9 @@ func TestExecRelay(t *testing.T) {
 		n, err := r.execRelay(ctx(t), src, dst, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "relay source test-0/replica-seed failed") {
 			t.Fatalf("execRelay = %v, want the source's failure", err)
+		}
+		if strings.Contains(err.Error(), "relay destination") {
+			t.Fatalf("execRelay = %v, reports the destination failing on a clean EOF", err)
 		}
 		if n != 1<<20 || received.Len() != 1<<20 {
 			t.Fatalf("relayed %d bytes, destination got %d, want %d", n, received.Len(), 1<<20)
