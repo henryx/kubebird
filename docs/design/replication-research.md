@@ -1221,9 +1221,18 @@ template just the same, and the image has no HTTP client). Not decided: running 
 sidecar (an init container with `restartPolicy: Always`, Kubernetes 1.29 and later), which starts
 it before Firebird, as the wrapper's gate wants.
 
-**Still open:** the ServiceAccount and Role the sidecar needs for the Lease (the operator creating
-them in each watched namespace needs those permissions itself, under RBAC's escalation rules); the
-probes' timing, which sets T and W, fixed by Kubebird ([Open questions
+**The sidecar's identity is a ServiceAccount per instance** (decided 2026-12-20). A ServiceAccount
+is set per pod, so the sidecar has its pod's; the Firebird pods, which run as the namespace's
+`default` today, get `<name>-firebird` instead, created by the operator with a Role allowing only
+that instance's Lease (`resourceNames`) and a RoleBinding. Granting the Role to `default` was
+dropped: every other pod running as `default` in the namespace could renew or take the Lease and
+hold off fencing. The pods set `automountServiceAccountToken: false`, and a projected token volume
+is mounted into the sidecar alone, keeping the token out of the Firebird container. To create the
+Role, the operator must hold the same Lease permissions in each watched namespace (RBAC's
+escalation rules), and create ServiceAccounts, Roles and RoleBindings there: new RBAC markers and a
+regenerated Helm chart.
+
+**Still open:** the probes' timing, which sets T and W, fixed by Kubebird ([Open questions
 answered](#open-questions-answered-2026-12-19)), its values chosen in step 2; and authenticating
 the confirmation calls, since a forged one would hold off a failover.
 
