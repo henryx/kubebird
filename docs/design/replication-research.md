@@ -1270,8 +1270,12 @@ The maintainer answered five of failover's open questions on 2026-12-19.
   the API server again (decided 2026-12-20). Suggested, not decided: the operator sees it through
   the sidecar container's own readiness probe, passing only while the sidecar reaches the API
   server, which the kubelet reports in the pod's status once the node is back, with no further
-  RBAC. Still open: whether the new-named replica that restores `spec.replicas` is added at once
-  or waits for the old member to go.
+  RBAC. The new-named replica that restores `spec.replicas` waits for the old member to go
+  (decided 2026-12-20), so the instance runs one replica short meanwhile. An old primary that never
+  comes back (a node lost for good) keeps it short until an administrator acts: deleting the lost
+  node's `Node` object lets the pod be recreated elsewhere, where storage allows it, and its sidecar
+  then reaches the API server; with storage bound to the lost node, the old member must be removed
+  by hand.
 - **A failure during an operation** (an upgrade, a seed, a backup): the operation is rolled back and
   a failed state recorded; the next reconcile tries again, up to five attempts in all, after which
   it stays failed until the spec it follows changes again (`spec.version` for an upgrade). In the
