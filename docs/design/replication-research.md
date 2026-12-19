@@ -15,8 +15,8 @@ as open where they arise, and gathered in [Still open](#still-open) at the end.
 
 The experiments were run with throwaway scripts in the session's scratchpad (`seed.sh`,
 `relay/main.go`, `async/lib.sh`, `async/phase0.sh`, `async/phase0b.sh`, `async/phase0c.sh`,
-`async/archive.sh`, `patch/run.sh`), named below where they were used. They were never committed and
-weren't kept; the findings below are what remains of them.
+`async/archive.sh`, `patch/run.sh`, `shadow/phase0.sh`), named below where they were used. They were
+never committed and weren't kept; the findings below are what remains of them.
 
 ## Timeline
 
@@ -30,7 +30,7 @@ weren't kept; the findings below are what remains of them.
 | 2026-12-14 | Same-major version changes with async replicas (6a1c90b) |
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
-| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0 |
+| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0; shadows on every member, after their own Phase 0 |
 
 ## Starting point (2026-11-30)
 
@@ -941,8 +941,8 @@ primary, the primary switches over to it, the legacy `<name>` StatefulSet is rem
 `<name>-primary` (and `<name>-shadow`) released, and the replicas are new-named members seeded from
 the new primary, on fresh PVCs. So no legacy name survives once an instance has replicas, and
 failover only ever deals with new-named members. Enabling replicas on a legacy instance costs a seed
-(a primary hold, section 4) and a switchover. Still open: what becomes of the shadow, which only the
-primary has today.
+(a primary hold, section 4) and a switchover. The shadow, which only the primary has today, goes to
+every member (see [Shadows on every member](#shadows-on-every-member-decided-2026-12-19)).
 
 **Trigger** (decided 2026-12-19). The operator promotes when the primary fails, with no request
 from the user; `spec.replication.promote: <pod>`, planned for a manual promotion, isn't part of it.
@@ -1040,6 +1040,52 @@ steps run by hand. Both versions behaved the same, except where noted.
 Not checked: a crash that loses unarchived segments (force-deleting the pod still let the primary
 archive on shutdown), and replication across major versions (the rolling upgrade's Phase 0).
 
+### Shadows on every member (decided 2026-12-19)
+
+**Decision** (2026-12-19). When a database has `shadow: true` (and `spec.storage.shadow` is set),
+every member carries its shadow, replicas included, in sync and async mode alike: the members stay
+interchangeable, and a promoted replica already has the shadow the primary had. Each member gets its
+own shadow PVC, sized by `spec.storage.shadow`, so shadow storage grows with `replicas + 1`. This
+supersedes, for the per-member layout, the 2026-12-05 decision that replicas carry no shadow
+([Decisions on seeding](#decisions-on-seeding-2026-12-05)). Two alternatives were weighed and
+dropped: a shadow on the primary only, standalone or async, and none with sync replicas (the
+replicas being the redundancy); and the shadow kept for standalone instances only.
+
+**Phase 0: confirmed against 4.0.3 and 5.0.4 (2026-12-19)**, in Docker containers laid out like
+Kubebird's pods (data at `/var/lib/firebird/data`, shadows at `/var/lib/firebird/shadow`, a shared
+volume for async mode's archive), in sync and in async mode, with a throwaway `shadow/phase0.sh`. On
+the primary, three databases, each with `CREATE SHADOW 1` and published; the primary stopped and the
+databases copied raw onto the replica's volume, each installed a different way, with embedded tools
+as the seed script runs them; then rows written on the primary (1000 rows of 1500 bytes each, to
+touch many pages). All four runs behaved the same.
+
+- **A: the shadow file copied too**, from the stopped primary to the replica's shadow volume at the
+  same path, then `gfix -replica read_only`: succeeds, `RDB$FILES` keeps the shadow.
+- **B: the shadow created on the replica**, by `gfix -kill` (failing with status 1 as before), an
+  embedded `CREATE SHADOW 1 '<path>'`, then `gfix -replica read_only`: succeeds, the shadow is
+  created locally from the copy.
+- **C: `CREATE SHADOW` after `gfix -replica read_only` is refused** ("attempted update during
+  read-only transaction", SQLSTATE 42000 on 4.0.3, 25006 on 5.0.4), even embedded as SYSDBA. So a
+  replica's shadow must exist before the copy becomes a replica.
+- **Replicated changes reach the replica's shadow**, in both modes and with either A or B: after
+  the writes, a copy of each replica's shadow file, activated with `gfix -activate`, held every row
+  (1003 of 1003), and was itself in replica mode (`MON$REPLICA_MODE` 1). A shadow mirrors page
+  writes, whoever makes them, the replication apply included.
+- **A promotion keeps the shadow.** After `gfix -replica none`, `RDB$FILES` still lists it, and a row
+  written on the promoted database was in its activated shadow.
+
+**The seed creates the replica's shadow (B), rather than copying the file (A)** (decided
+2026-12-19). B writes the shadow on the replica's own disks, while A would send the shadow file
+through the exec relay too, doubling the transfer and the primary's hold (section 4). It adds the
+`CREATE SHADOW` to `replicaSeedScript` between `gfix -kill` and `gfix -replica read_only`, made
+rerunnable the way `restoredShadowScript` is (`CREATE SHADOW` only when `RDB$FILES` has no
+shadow 1), since a container stopped after it would otherwise fail with "Shadow 1 already exists"
+on its next start. It belongs to step 1 of the failover work.
+
+Not checked: a replica whose shadow PVC is lost after seeding (the server drops a shadow whose file
+is missing on first open, section 4's Phase 0, so it would run without one until reseeded), and
+enabling or disabling `shadow: true` on a database that already has replicas.
+
 ## 7. Tests
 
 The unit tests cover `replication.conf` rendering for the primary in sync mode, the Firebird 3
@@ -1071,6 +1117,8 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 
 One item remains open: failover (section 6), designed on 2026-12-19 (one StatefulSet per member,
 roles following pods, promotion once the primary has been unreachable for
-`spec.replication.failover.after`), its Phase 0 done the same day; fencing is still open. The role labels (section 2) were done on 2026-12-19, in the pod
-templates. Scheduled backups taken from a replica, open until 2026-12-19, are done
-(section 5, [Scheduled backups from a replica](#scheduled-backups-from-a-replica-2026-12-19)).
+`spec.replication.failover.after`), its Phase 0 done the same day; fencing is still open. Shadows go
+to every member, decided and confirmed the same day ([Shadows on every
+member](#shadows-on-every-member-decided-2026-12-19)). The role labels (section 2) were done on
+2026-12-19, in the pod templates. Scheduled backups taken from a replica, open until 2026-12-19, are
+done (section 5, [Scheduled backups from a replica](#scheduled-backups-from-a-replica-2026-12-19)).
