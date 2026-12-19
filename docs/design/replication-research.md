@@ -30,7 +30,7 @@ never committed and weren't kept; the findings below are what remains of them.
 | 2026-12-14 | Same-major version changes with async replicas (6a1c90b) |
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
-| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0; shadows on every member, after their own Phase 0; fencing decided |
+| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0; shadows on every member, after their own Phase 0; fencing decided; five more open questions answered |
 
 ## Starting point (2026-11-30)
 
@@ -961,9 +961,9 @@ sync mode, and in async mode only once their apply state is reset (Phase 0 below
 
 The old primary is never reseeded (decided 2026-12-19). Its member is kept until the writes it holds
 are completed, the segments it still has to hand over applied to the promoted replica, and then
-removed; `spec.replicas` is restored with a new-named member seeded from the new primary. Still
-open: how long to wait for those writes when the old primary is unreachable (its unarchived segments
-are lost otherwise), and whether its PVC is deleted with it or kept.
+removed; `spec.replicas` is restored with a new-named member seeded from the new primary. How long
+to wait for those writes when the old primary is unreachable, and what becomes of its PVC, were
+answered later the same day ([Open questions answered](#open-questions-answered-2026-12-19)).
 
 **Failure detection** (decided 2026-12-19). The primary has failed when it has been unreachable for
 a configurable duration: its pod not ready, through a readiness probe, for
@@ -987,19 +987,18 @@ healthy primary, is needed next to failover. The maintainer's draft of a major u
 replicas, from 4.x to 5.x (in TODO.md, "Replication upgrade: new approach"), keeps a writable
 primary throughout: add a temporary member on the new version and seed it, promote it, upgrade the
 old replica, then the old primary, promote the old primary back, and remove the temporary member.
-Its two promotions aren't failures, so failure detection never starts them. Whether users also get
-to ask for one (`promote: <pod>`, e.g. before draining a node) is still open; the flow above,
-without the failure detection, serves both.
+Its two promotions aren't failures, so failure detection never starts them. Users don't get to ask
+for one ([Open questions answered](#open-questions-answered-2026-12-19)); the flow above, without
+the failure detection, serves the operator's own.
 
 A failure during the draft upgrade (decided 2026-12-19): once the temporary member is the primary,
 on the new version, it stays the primary as long as it's ready, whatever else fails (the old replica
 or the old primary being upgraded); a failover never moves the primary back to a member on the old
 version, which would lose what clients wrote to the new one.
 
-**Still open:** what happens when the primary fails during an upgrade, a seed or a backup, including
-the temporary member itself failing while it's the primary in the draft upgrade (with no other
-member on the new version to take over); whether users can ask for a switchover; whether the probes'
-own timing (period, failure threshold) is configurable or fixed.
+What happens when the primary fails during an upgrade, a seed or a backup, whether users can ask for
+a switchover, and whether the probes' timing is configurable, open until then, were answered later
+the same day ([Open questions answered](#open-questions-answered-2026-12-19)).
 
 **Phase 0: confirmed against 4.0.3 and 5.0.4 (2026-12-19)**, on Kind, with a sync and an async
 `Instance` of two replicas per version, set up by the operator, which was then stopped, and the
@@ -1204,8 +1203,41 @@ stopped (on Kind, by moving the kube-apiserver manifest out of the control-plane
 
 **Still open:** what the sidecar runs (the Firebird image has no API client; the operator's image
 with a subcommand is one way), and the ServiceAccount and Role it needs for the Lease; the probes'
-timing, which sets T and W, and whether it is configurable (already open, see "Promotion: design");
-and authenticating the confirmation calls, since a forged one would hold off a failover.
+timing, which sets T and W, fixed by Kubebird ([Open questions
+answered](#open-questions-answered-2026-12-19)), its values chosen in step 2; and authenticating the
+confirmation calls, since a forged one would hold off a failover.
+
+### Open questions answered (2026-12-19)
+
+The maintainer answered five of failover's open questions on 2026-12-19.
+
+- **Async replicas after a promotion**: every replica applies every pending segment first, then its
+  `{GUID}` apply state is reset, so it follows the promoted database's segments from sequence 1
+  (Phase 0 above showed the reset correct only in that case). A replica that can't apply them all
+  (a segment missing) no longer holds what the promoted database holds, and is reseeded.
+- **An unreachable old primary**: the probes decide whether it's unreachable. Its member and its PVC
+  are kept for as long as it is; its segments still spilled at the promotion are never delivered
+  (the epoch check, see [Fencing](#fencing-decided-2026-12-19)), so when it's back the member is
+  removed and its PVC kept, with those writes, for manual recovery. Still open: a fenced old
+  primary's server is held stopped, so its readiness probe never passes again, and "back" needs
+  another signal, such as its sidecar reaching the API server again; and whether the new-named
+  replica that restores `spec.replicas` is added at once or waits for the old member to go.
+- **A failure during an operation** (an upgrade, a seed, a backup): the operation is rolled back and
+  a failed state recorded; the next reconcile tries again, up to five attempts in all, after which
+  it stays failed until the spec it follows changes again (`spec.version` for an upgrade). In the
+  rolling upgrade a rollback is only possible before the switchover: once the temporary member on
+  the new version is the primary, it keeps the role (as decided in "Promotion: design"), and a
+  failure of that member waits for it to be ready again rather than going back to the old version.
+  This also answers the rolling upgrade's open `UpgradeFailed` retry question (TODO.md).
+- **Switchover on request**: none. Users get no `promote: <pod>` field; a promotion follows the
+  primary becoming unreachable (a node lost, the pod gone for longer than `failover.after`). The
+  operator still runs switchovers itself, for the rolling upgrade and for enabling replicas on a
+  legacy instance. A pod deleted, or evicted by a drain, is usually recreated within
+  `failover.after`: a restart, with its downtime, not a switchover.
+- **The probes' timing** is fixed by Kubebird, with no spec field: T and W (fencing's readiness and
+  liveness failure windows) always come from it, so no validation rule is needed. Its values, the
+  liveness window longer than the readiness one by at least the server's stop time (3 x 10s and
+  6 x 10s, for instance), are chosen in step 2.
 
 ## 7. Tests
 
@@ -1239,8 +1271,9 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 One item remains open: failover (section 6), designed on 2026-12-19 (one StatefulSet per member,
 roles following pods, promotion once the primary has been unreachable for
 `spec.replication.failover.after`), its Phase 0 done the same day; fencing decided the same day, its
-Phase 0 still to run. Shadows go to every member, decided and confirmed the same day ([Shadows on
-every member](#shadows-on-every-member-decided-2026-12-19)). The role labels (section 2) were done
-on 2026-12-19, in the pod templates. Scheduled backups taken from a replica, open until 2026-12-19,
-are done (section 5, [Scheduled backups from a
+Phase 0 still to run; five more questions answered the same day ([Open questions
+answered](#open-questions-answered-2026-12-19)). Shadows go to every member, decided and confirmed
+the same day ([Shadows on every member](#shadows-on-every-member-decided-2026-12-19)). The role
+labels (section 2) were done on 2026-12-19, in the pod templates. Scheduled backups taken from a
+replica, open until 2026-12-19, are done (section 5, [Scheduled backups from a
 replica](#scheduled-backups-from-a-replica-2026-12-19)).
