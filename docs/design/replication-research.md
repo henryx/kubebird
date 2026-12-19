@@ -30,7 +30,7 @@ weren't kept; the findings below are what remains of them.
 | 2026-12-14 | Same-major version changes with async replicas (6a1c90b) |
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
-| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing |
+| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0 |
 
 ## Starting point (2026-11-30)
 
@@ -956,7 +956,8 @@ can't be applied (a missing or unreadable one, and every one after it, since seg
 sequence) are discarded, and the promotion goes on without them (decided 2026-12-19); segments the
 old primary never archived, on its own volume, are lost; run `gfix -replica none` on each of the
 replica's databases; swap the two members' templates (the primary side and `role: primary` to the
-new one); reseed every other replica from the new primary.
+new one). The other replicas then follow the new primary: as they are in sync mode, and in async
+mode only once their apply state is reset (Phase 0 below), else reseeded.
 
 The old primary is never reseeded (decided 2026-12-19). Its member is kept until the writes it holds
 are completed, the segments it still has to hand over applied to the promoted replica, and then
@@ -1001,9 +1002,43 @@ backup, including the temporary member itself failing while it's the primary in 
 (with no other member on the new version to take over); whether users can ask for a switchover;
 whether the probes' own timing (period, failure threshold) is configurable or fixed.
 
-**Phase 0, still to do** on 4.0.3 and 5.0.4: `gfix -replica none` on a sync and an async replica,
-online or after a shutdown; whether a promoted database can be published and replicate to others
-with a new `replication.conf`; how to tell every pending async segment was applied.
+**Phase 0: confirmed against 4.0.3 and 5.0.4 (2026-12-19)**, on Kind, with a sync and an async
+`Instance` of two replicas per version, set up by the operator, which was then stopped, and the
+steps run by hand. Both versions behaved the same, except where noted.
+
+- **Promotion works online.** `gfix -replica none` succeeds on a sync replica while the primary is
+  attached to it, and on an async replica while its replication server is; `MON$REPLICA_MODE` goes
+  from 1 to 0 and the database takes writes at once. No shutdown is needed.
+- **A promoted database is already published.** `RDB$DEFAULT` stays active with every table, carried
+  over with the copy, so it needs no `ENABLE PUBLICATION`.
+- **Sync: the other replicas follow the promoted one without a reseed.** With a `replication.conf`
+  on the promoted pod naming the other replica as `sync_replica`, the next commit reached it; the
+  replica took the new primary's changes as it took the old one's. A new attachment read the
+  rewritten `replication.conf` without restarting the server.
+- **An unfenced old primary keeps committing.** Its writes succeed locally; its next replicated
+  change fails on the promoted database ("Database is not in the replica mode"), and with
+  `disable_on_error` replication stops for every replica, so the others got none of them here, only
+  because the promoted one failed first. The two primaries then diverge: fencing is required, not
+  optional. The operator as it stands reads that error in `replication.log` and reseeds every
+  replica from the old primary, which wiped a promotion during the checks: failover must keep the
+  missed-changes reseed (section 5) from acting on the old primary.
+- **Async: segments pending at promotion are never applied.** A segment still in the source
+  directory when `gfix -replica none` runs stays there, the replica logging "Database is not in the
+  replica mode". `gfix -replica read_only` on a promoted database that took no writes yet puts it
+  back, and it applies them. So every pending segment must be applied before promoting; that's the
+  case once the source directory holds no `*.journal-*` file, only the `{GUID}` state file (a
+  56-byte `FBREPLCTL` file in 4.0.3, 40 bytes in 5.0.4, recording the last applied sequence).
+- **Async: the other replicas silently skip the promoted database's segments.** The promoted
+  database journals from sequence 1 (its header's "Replication sequence"; a replica's own counter
+  stays 0), with the old primary's GUID, while the other replicas have recorded the old primary's
+  last sequence. A segment shipped to one of them wasn't applied and nothing was logged: 4.0.3
+  deleted it (sequence 1, below its 3), 5.0.4 left it in place (sequence 1, equal to its 1).
+  Removing the replica's `{GUID}` state file made it apply the segment on both versions. That's only
+  correct when the replica had applied exactly what the promoted database had, which applying every
+  pending segment to every replica before promoting guarantees; otherwise it must be reseeded.
+
+Not checked: a crash that loses unarchived segments (force-deleting the pod still let the primary
+archive on shutdown), and replication across major versions (the rolling upgrade's Phase 0).
 
 ## 7. Tests
 
@@ -1036,6 +1071,6 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 
 One item remains open: failover (section 6), designed on 2026-12-19 (one StatefulSet per member,
 roles following pods, promotion once the primary has been unreachable for
-`spec.replication.failover.after`), with its Phase 0 and fencing still open. The role labels (section 2) were done on 2026-12-19, in the pod
+`spec.replication.failover.after`), its Phase 0 done the same day; fencing is still open. The role labels (section 2) were done on 2026-12-19, in the pod
 templates. Scheduled backups taken from a replica, open until 2026-12-19, are done
 (section 5, [Scheduled backups from a replica](#scheduled-backups-from-a-replica-2026-12-19)).
