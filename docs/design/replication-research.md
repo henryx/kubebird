@@ -30,7 +30,7 @@ never committed and weren't kept; the findings below are what remains of them.
 | 2026-12-14 | Same-major version changes with async replicas (6a1c90b) |
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
-| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0; shadows on every member, after their own Phase 0 |
+| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0; shadows on every member, after their own Phase 0; fencing decided |
 
 ## Starting point (2026-11-30)
 
@@ -950,14 +950,14 @@ The new primary is the lowest-numbered replica member that is seeded and ready (
 one still seeding, or failed, holds no usable copy. Progress is recorded in a
 `status.replication.promotion` stage, like `status.upgrade`.
 
-**Flow.** Make sure the old primary takes no more writes (fencing, open below); in async mode, apply
-the segments still pending to the replica, in order, so as little as possible is lost; any that
-can't be applied (a missing or unreadable one, and every one after it, since segments only apply in
-sequence) are discarded, and the promotion goes on without them (decided 2026-12-19); segments the
-old primary never archived, on its own volume, are lost; run `gfix -replica none` on each of the
-replica's databases; swap the two members' templates (the primary side and `role: primary` to the
-new one). The other replicas then follow the new primary: as they are in sync mode, and in async
-mode only once their apply state is reset (Phase 0 below), else reseeded.
+**Flow.** Make sure the old primary takes no more writes ([fencing](#fencing-decided-2026-12-19));
+in async mode, apply the segments still pending to the replica, in order, so as little as possible
+is lost; any that can't be applied (a missing or unreadable one, and every one after it, since
+segments only apply in sequence) are discarded, and the promotion goes on without them (decided
+2026-12-19); segments the old primary never archived, on its own volume, are lost; run `gfix
+-replica none` on each of the replica's databases; swap the two members' templates (the primary side
+and `role: primary` to the new one). The other replicas then follow the new primary: as they are in
+sync mode, and in async mode only once their apply state is reset (Phase 0 below), else reseeded.
 
 The old primary is never reseeded (decided 2026-12-19). Its member is kept until the writes it holds
 are completed, the segments it still has to hand over applied to the promoted replica, and then
@@ -996,11 +996,10 @@ on the new version, it stays the primary as long as it's ready, whatever else fa
 or the old primary being upgraded); a failover never moves the primary back to a member on the old
 version, which would lose what clients wrote to the new one.
 
-**Still open:** fencing, so an old primary still running somewhere (a partitioned node) takes no
-writes after the promotion; what happens when the primary fails during an upgrade, a seed or a
-backup, including the temporary member itself failing while it's the primary in the draft upgrade
-(with no other member on the new version to take over); whether users can ask for a switchover;
-whether the probes' own timing (period, failure threshold) is configurable or fixed.
+**Still open:** what happens when the primary fails during an upgrade, a seed or a backup, including
+the temporary member itself failing while it's the primary in the draft upgrade (with no other
+member on the new version to take over); whether users can ask for a switchover; whether the probes'
+own timing (period, failure threshold) is configurable or fixed.
 
 **Phase 0: confirmed against 4.0.3 and 5.0.4 (2026-12-19)**, on Kind, with a sync and an async
 `Instance` of two replicas per version, set up by the operator, which was then stopped, and the
@@ -1086,6 +1085,62 @@ Not checked: a replica whose shadow PVC is lost after seeding (the server drops 
 is missing on first open, section 4's Phase 0, so it would run without one until reseeded), and
 enabling or disabling `shadow: true` on a database that already has replicas.
 
+### Fencing (decided 2026-12-19)
+
+**The problem.** A primary that isn't ready isn't necessarily stopped. On a node cut off from the
+cluster, the control plane marks its pods not ready, but Firebird keeps running and committing for
+any client that still reaches it: connections opened before the promotion, and clients using the
+pod's IP rather than the `<name>` Service, which moving the role label doesn't redirect. Phase 0
+(above) showed the consequences: in sync mode the two primaries diverge, and the old one's
+replication to the other replicas only stops because the promoted database refuses it first, which
+depends on the order Firebird pushes in; in async mode the old primary keeps archiving segments into
+every replica's source directory, and the replicas apply them (same GUID, sequences continuing),
+then skip the new primary's, which restart at 1: a silent mix of both histories. And the
+missed-changes reseed (section 5) would act on the old primary's `replication.log` errors and undo
+the promotion.
+
+**Decision** (2026-12-19): the primary fences itself, with an epoch check on the archive path as an
+extra lock in async mode.
+
+- **Self-fencing, both modes.** The primary pod gets a sidecar that renews a
+  `coordination.k8s.io` Lease every few seconds. When it can't renew for a time T, safely shorter
+  than `failover.after` (half of it, for instance), it stops the databases. The operator promotes
+  only once the Lease has gone unrenewed for longer than T plus a margin, judged by the Lease no
+  longer changing over that time, not by comparing its timestamps, so clocks that differ between
+  nodes don't matter. By the time a new primary exists, the old one has already stopped itself:
+  the guarantee comes from timing, as in Patroni's leader key. The stop must be clean, not a kill:
+  in async mode a stopping primary archives its current segment (failover's Phase 0, where
+  force-deleting the pod still let it archive), so the writes it committed before fencing reach
+  the replicas, and the promotion applies them like any pending segment.
+- **The operator stops the old primary too**, when it can reach it (deleting the pod, or `gfix
+  -shut`): a best effort on top of self-fencing, since in a partition it can't.
+- **Epoch check, async mode.** At each promotion the operator writes a new epoch to the replication
+  volume, and the primary's archive script refuses to ship a segment when its own epoch is older.
+  It covers what timing can't: a primary frozen rather than cut off (a paused VM, a stalled node),
+  which can wake after the promotion and commit before its sidecar notices the lost Lease. In
+  async mode the archive script runs once per segment and is the only way into the replicas, so a
+  late segment never reaches them. Sync mode has no such hook in Firebird; it relies on
+  self-fencing alone.
+- **The missed-changes reseed ignores a member that doesn't hold the role**, as step 2 already says.
+
+Rejected: the operator stopping the old primary as the only fencing (it can't reach a partitioned
+node; force-deleting a pod only removes it from the API server); fencing through storage (with one
+StatefulSet per member the new primary runs on its own PVC, so the old one's ReadWriteOnce volume
+stops nothing); and a NetworkPolicy isolating the old primary (enforced on the old pod's node,
+which a partition may keep from getting it, and only with network plugins that support it).
+
+**Phase 0, to run on Kind before step 2:** whether `gfix -shut full -force 0` closes and archives
+the open segment as a server stop does (if not, the sidecar stops the server instead); whether the
+sidecar fences the primary within T once its node is cut off from the API server (simulated with
+iptables inside the Kind node container); whether the archive script's epoch check stops a segment
+written after a promotion.
+
+**Still open:** what the sidecar runs (the Firebird image has no API client; the operator's image
+with a subcommand is one way), and the ServiceAccount and Role it needs for the Lease; T's value and
+whether it is configurable; and an API server outage, which would make every primary fence itself,
+turning a control plane outage into a database outage (Patroni added a failsafe mode for this: a
+primary that can't reach its store keeps running while every replica still confirms it).
+
 ## 7. Tests
 
 The unit tests cover `replication.conf` rendering for the primary in sync mode, the Firebird 3
@@ -1117,8 +1172,9 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 
 One item remains open: failover (section 6), designed on 2026-12-19 (one StatefulSet per member,
 roles following pods, promotion once the primary has been unreachable for
-`spec.replication.failover.after`), its Phase 0 done the same day; fencing is still open. Shadows go
-to every member, decided and confirmed the same day ([Shadows on every
-member](#shadows-on-every-member-decided-2026-12-19)). The role labels (section 2) were done on
-2026-12-19, in the pod templates. Scheduled backups taken from a replica, open until 2026-12-19, are
-done (section 5, [Scheduled backups from a replica](#scheduled-backups-from-a-replica-2026-12-19)).
+`spec.replication.failover.after`), its Phase 0 done the same day; fencing decided the same day, its
+Phase 0 still to run. Shadows go to every member, decided and confirmed the same day ([Shadows on
+every member](#shadows-on-every-member-decided-2026-12-19)). The role labels (section 2) were done
+on 2026-12-19, in the pod templates. Scheduled backups taken from a replica, open until 2026-12-19,
+are done (section 5, [Scheduled backups from a
+replica](#scheduled-backups-from-a-replica-2026-12-19)).
