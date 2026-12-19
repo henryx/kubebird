@@ -952,11 +952,20 @@ replica's databases; swap the two members' templates (the primary side and `role
 new one); reseed every other replica from the new primary, and the old primary once it comes back,
 as a replica.
 
-**Open, from the trigger decision:** what counts as a failed primary, and after how long (a pod not
-ready, a node lost; a restart that comes back in seconds shouldn't promote); fencing, so an old
-primary still running somewhere (a partitioned node) takes no writes after the promotion; what
-happens when the primary fails during an upgrade, a seed or a backup; whether a planned switchover
-(`promote: <pod>`, e.g. before draining a node) is still wanted next to it.
+**Failure detection** (decided 2026-12-19). The primary has failed when it has been unreachable for
+a configurable duration: its pod not ready, through a readiness probe, for
+`spec.replication.failover.after`, 5 minutes by default. A node lost counts too, since the node
+controller marks its pods not ready. The primary gets a liveness and a readiness probe, which it has
+none of today (only the replicas have probes), both TCP on `firebirdPort` like the replicas'
+liveness probe; the liveness probe restarts a hung server, and a restart that comes back within the
+duration promotes nothing. Adding them changes the primary's pod template, so it restarts once on
+upgrade. Failover is on by default with `replicas > 0`, and `spec.replication.failover.enabled:
+false` turns it off, for an instance whose replicas only scale reads.
+
+**Still open:** fencing, so an old primary still running somewhere (a partitioned node) takes no
+writes after the promotion; what happens when the primary fails during an upgrade, a seed or a
+backup; whether a planned switchover (`promote: <pod>`, e.g. before draining a node) is still wanted
+next to it; whether the probes' own timing (period, failure threshold) is configurable or fixed.
 
 **Phase 0, still to do** on 4.0.3 and 5.0.4: `gfix -replica none` on a sync and an async replica,
 online or after a shutdown; whether a promoted database can be published and replicate to others
@@ -993,7 +1002,7 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 ## Still open
 
 One item remains open: failover (section 6), designed on 2026-12-19 (one StatefulSet per member,
-roles following pods, promotion on the primary failing), with its Phase 0, failure detection and
-fencing still open. The role labels (section 2) were done on 2026-12-19, in the pod
+roles following pods, promotion once the primary has been unreachable for
+`spec.replication.failover.after`), with its Phase 0 and fencing still open. The role labels (section 2) were done on 2026-12-19, in the pod
 templates. Scheduled backups taken from a replica, open until 2026-12-19, are done
 (section 5, [Scheduled backups from a replica](#scheduled-backups-from-a-replica-2026-12-19)).
