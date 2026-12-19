@@ -1232,9 +1232,27 @@ Role, the operator must hold the same Lease permissions in each watched namespac
 escalation rules), and create ServiceAccounts, Roles and RoleBindings there: new RBAC markers and a
 regenerated Helm chart.
 
+**The confirmation calls are authenticated with a key per instance** (decided 2026-12-20). Both
+directions need it: a forged request to a replica holds off a failover (it keeps refusing
+promotion), and a forged answer to the primary keeps a cut-off primary serving while the operator
+promotes the real replica, which never confirmed: two primaries. And it must work without the API
+server, since the calls only happen while it's unreachable. The operator generates a random key
+into a Secret, `<name>-fence`, owned by the `Instance` (it holds no user data), mounted into the
+members' sidecars only. Each request carries the sender, the target, the sidecar's boot ID (random,
+drawn at start) and a counter, signed with an HMAC of the key; a replica remembers the last counter
+per boot ID, so a captured request can't be replayed. Each answer signs the request's values with
+the replica's pod name and UID, so it can't be replayed or given by another pod. No clock,
+certificate or API call is involved, and a Secret mounted as a volume can be rotated without
+changing the pod template. On top of it, a NetworkPolicy allows the sidecar's port only from the
+instance's own Firebird pods; it only works with network plugins that enforce NetworkPolicy, and
+does no harm where they don't. Dropped: mutual TLS with a per-instance CA (certificates can't be
+renewed during an API server outage, and one expiring in it would fence every primary), and the
+pods' ServiceAccount tokens (a TokenReview needs the API server; verifying them offline means
+caching the cluster's signing keys). The operator needs RBAC on NetworkPolicies in each watched
+namespace.
+
 **Still open:** the probes' timing, which sets T and W, fixed by Kubebird ([Open questions
-answered](#open-questions-answered-2026-12-19)), its values chosen in step 2; and authenticating
-the confirmation calls, since a forged one would hold off a failover.
+answered](#open-questions-answered-2026-12-19)), its values chosen in step 2.
 
 ### Open questions answered (2026-12-19)
 
