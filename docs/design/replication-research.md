@@ -1145,8 +1145,10 @@ extra lock in async mode.
 - **The primary's sidecar finds the replicas through CoreDNS** (decided 2026-12-19): it resolves
   each replica's name in the headless Service from the replica list it already mounts. CoreDNS
   keeps answering from what it last loaded while the API server is down, and no pod is rescheduled
-  meanwhile, so the addresses don't go stale; a CoreDNS pod restarted during the outage can't load
-  anything, and the primary then fences, the safe side. Considered and dropped: the replicas' pod
+  meanwhile, so the addresses don't go stale. Any DNS failure counts as that replica not answering,
+  so the primary fences (decided 2026-12-20): CoreDNS unreachable, a lookup timing out, or a name
+  not resolving, as when a CoreDNS pod restarted during the outage can't load anything. It only
+  matters during an API server outage; while the API server answers, the Lease is enough. Considered and dropped: the replicas' pod
   IPs in the primary's `hostAliases` (part of the pod template, so every new replica IP would
   restart the primary), and the sidecar's own cache of them, from a watch on the replica pods kept
   in an `emptyDir` (no CoreDNS dependency, but more code and RBAC on pods); CoreDNS was kept.
