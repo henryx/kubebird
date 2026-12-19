@@ -180,7 +180,7 @@ What the controller does and why, step by step, with the Firebird behaviour each
 
 ## Rules that are easy to break
 
-- **Selectors.** Every object Kubebird creates carries `kubebird.github.io/instance: <name>`, but backup Jobs and the delete-time backup Pod carry it too: select Firebird pods with `firebirdPodSelector` (adds `app.kubernetes.io/component: firebird`), replica pods with `replicaPodSelector` (`firebird-replica`), never with the instance label alone.
+- **Selectors.** Every object Kubebird creates carries `kubebird.github.io/instance: <name>`, but backup Jobs and the delete-time backup Pod carry it too: select Firebird pods with `firebirdPodSelector` (adds `app.kubernetes.io/component: firebird`), replica pods with `replicaPodSelector` (`firebird-replica`), never with the instance label alone. The `<name>` and `<name>-ro` Services select on the role instead (`primaryServiceSelector`, `replicaServiceSelector`: `kubebird.github.io/role`, set in the pod templates, never in a StatefulSet's selector).
 - **Backup gating.** "Backup enabled" means `hasBackupDestination(instance)` (`spec.backup.enabled` plus a `local` or `s3` destination); only the backup PVC and the scheduled backup `mkdir` are gated on `backupVolumeSpec` (a `local` entry) alone.
 - **Ownership.** PVCs (primary, backup, shadow, replication) and user Secrets are never owner-referenced, so they outlive the `Instance`; the primary and shadow PVCs are deleted explicitly on deletion (`releasePrimaryAndShadowStorage`), the backup PVC and Secrets never.
 - **Passwords never go into an exec's command** (it lands in API server audit logs): use `execInPodWithSecrets`.

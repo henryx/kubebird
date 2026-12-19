@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"path"
 	"strings"
 
@@ -82,19 +83,29 @@ const (
 	// change to the live server itself.
 	sysdbaPasswordAnnotationKey = "kubebird.github.io/sysdba-password-hash"
 
-	// firebirdComponentLabelKey/firebirdComponentValue scope the Service's
-	// selector (and the StatefulSet's own Selector/pod template) to just
-	// the Firebird server Pod itself, via firebirdPodSelector below.
-	// Every other Pod Kubebird creates for an Instance - the scheduled
-	// backup CronJob's Job pods (instance_backup_schedule.go) and the
-	// delete-time gbak backup Pod (createDatabaseBackupPod) - is labelled
-	// with plain labelsForInstance and so is deliberately left out:
-	// neither listens on firebirdPort, and a Service selector of
-	// labelsForInstance alone (as it used to be) would match them too,
-	// adding them as broken Endpoints and causing connections
-	// occasionally routed to them by kube-proxy to fail to connect.
+	// firebirdComponentLabelKey/firebirdComponentValue scope the
+	// StatefulSet's own Selector/pod template to just the Firebird server
+	// Pod itself, via firebirdPodSelector below. Every other Pod Kubebird
+	// creates for an Instance - the scheduled backup CronJob's Job pods
+	// (instance_backup_schedule.go) and the delete-time gbak backup Pod
+	// (createDatabaseBackupPod) - is labelled with plain labelsForInstance
+	// and so is deliberately left out: neither listens on firebirdPort, and
+	// a Service selector of labelsForInstance alone (as it used to be)
+	// would match them too, adding them as broken Endpoints. The Services
+	// select on roleLabelKey instead, which those Pods don't carry either.
 	firebirdComponentLabelKey = "app.kubernetes.io/component"
 	firebirdComponentValue    = "firebird"
+
+	// roleLabelKey is a Firebird server pod's role, rolePrimary or
+	// roleReplica, which the "<name>" and "<name>-ro" Services select on
+	// (primaryServiceSelector, replicaServiceSelector), so a promotion
+	// moves clients by moving the label. It's part of the pod templates,
+	// not patched onto the pods: a recreated pod gets it from its
+	// StatefulSet, so the Services reach it with the operator down. It
+	// stays out of the StatefulSets' selectors, which are immutable.
+	roleLabelKey = "kubebird.github.io/role"
+	rolePrimary  = "primary"
+	roleReplica  = "replica"
 )
 
 func labelsForInstance(name string) map[string]string {
@@ -107,14 +118,33 @@ func labelsForInstance(name string) map[string]string {
 }
 
 // firebirdPodSelector returns labelsForInstance(name) plus the component
-// label that identifies the actual Firebird server Pod - used for the
-// Service's selector and the StatefulSet's own Selector/pod template, so
-// only that Pod ever becomes a Service Endpoint. See
-// firebirdComponentLabelKey.
+// label that identifies the primary's Firebird server Pod - used for the
+// StatefulSet's own Selector/pod template and the scheduled backups' pod
+// affinity. See firebirdComponentLabelKey.
 func firebirdPodSelector(name string) map[string]string {
 	labels := labelsForInstance(name)
 	labels[firebirdComponentLabelKey] = firebirdComponentValue
 	return labels
+}
+
+// withRole returns a copy of labels with roleLabelKey set to role.
+func withRole(labels map[string]string, role string) map[string]string {
+	out := maps.Clone(labels)
+	out[roleLabelKey] = role
+	return out
+}
+
+// primaryServiceSelector selects the pod holding the primary role, for the
+// "<name>" Service. Backup Job and Pod pods carry the instance label but
+// no role, so they never match.
+func primaryServiceSelector(name string) map[string]string {
+	return withRole(labelsForInstance(name), rolePrimary)
+}
+
+// replicaServiceSelector selects the pods holding the replica role, for
+// the "<name>-ro" Service.
+func replicaServiceSelector(name string) map[string]string {
+	return withRole(labelsForInstance(name), roleReplica)
 }
 
 // sysdbaSecretRefName returns the Secret name backing
@@ -436,7 +466,7 @@ func (r *InstanceReconciler) mutateService(svc *corev1.Service, instance *kubebi
 
 	svc.Labels = withFirebirdVersionLabel(instance, labelsForInstance(instance.Name))
 	svc.Spec.Type = svcType
-	svc.Spec.Selector = firebirdPodSelector(instance.Name)
+	svc.Spec.Selector = primaryServiceSelector(instance.Name)
 	svc.Spec.Ports = []corev1.ServicePort{
 		{
 			Name:       containerName,
@@ -477,7 +507,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	sts.Spec.Replicas = &replicas
 	sts.Spec.ServiceName = instance.Name
 	template := &sts.Spec.Template
-	template.Labels = labels
+	template.Labels = withRole(labels, rolePrimary)
 	// Forces a rolling recreate of the pod whenever the SYSDBA Secret's
 	// password changes: FIREBIRD_ROOT_PASSWORD (see firebirdContainer) is
 	// only resolved and applied by the image's entrypoint at container

@@ -163,7 +163,7 @@ func TestReplicaAliasesAndServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	if readOnly.Spec.Type != corev1.ServiceTypeClusterIP || readOnly.Spec.Ports[0].Port != firebirdPort ||
-		readOnly.Spec.Selector[firebirdComponentLabelKey] != replicaComponentValue {
+		readOnly.Spec.Selector[roleLabelKey] != roleReplica {
 		t.Errorf("read-only Service = %+v, want ClusterIP on 3050 selecting the replicas", readOnly.Spec)
 	}
 	instance.Spec.Replication.Service = kubebirdv1.ServiceSpec{Type: corev1.ServiceTypeNodePort, Port: 3051}

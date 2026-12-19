@@ -30,7 +30,7 @@ weren't kept; the findings below are what remains of them.
 | 2026-12-14 | Same-major version changes with async replicas (6a1c90b) |
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
-| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0 |
+| 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates |
 
 ## Starting point (2026-11-30)
 
@@ -214,15 +214,26 @@ entries, was left to check (later, dd6d702 on 2026-12-16 reduced a reseed to one
 section 5). Each database is published once (`ENABLE PUBLICATION` plus `INCLUDE ALL TO PUBLICATION`)
 through the existing `isql`-over-exec path, and recorded in status so it only runs once.
 
-Role labels are still open, deferred until failover (section 6). The replicas' own
-`app.kubernetes.io/component: firebird-replica` label already keeps them out of the primary's Service
-and out of `firebirdPodSelector`. The plan is to label the primary pod `kubebird.github.io/role:
-primary` and the replica pods `kubebird.github.io/role: replica`, and to select on that label in the
-`<name>` and `<name>-ro` Services. The label must stay out of the StatefulSets' selectors, which are
-immutable, and out of the pod templates, where a change restarts the pod: it would be patched onto
-the pods directly, like the version label, and applied again whenever a pod is recreated (until then
-the Service has no endpoint for it). Failover then becomes a relabel. `firebirdPodSelector`, which
-the scheduled-backup pod affinity uses, must keep matching the primary only.
+Role labels were deferred until failover (section 6), and done first of it on 2026-12-19. The
+replicas' own `app.kubernetes.io/component: firebird-replica` label already kept them out of the
+primary's Service and out of `firebirdPodSelector`. The plan then was to label the primary pod
+`kubebird.github.io/role: primary` and the replica pods `kubebird.github.io/role: replica`, and to
+select on that label in the `<name>` and `<name>-ro` Services. The label had to stay out of the
+StatefulSets' selectors, which are immutable, and was to stay out of the pod templates, where a
+change restarts the pod: it would be patched onto the pods directly, like the version label, and
+applied again whenever a pod is recreated (until then the Service has no endpoint for it). Failover
+then becomes a relabel. `firebirdPodSelector`, which the scheduled-backup pod affinity uses, must
+keep matching the primary only.
+
+On 2026-12-19, planning manual promotion, the maintainer decided to put the label in the pod
+templates instead (`role: primary` in the primary's, `role: replica` in the replicas'; still out of
+the selectors). Patched onto the pods, a primary pod recreated while the operator is down would have
+no endpoint in `<name>` until the operator came back, an outage the component selector never had.
+In the template it costs one primary restart when upgrading from 0.5.0, and nothing at promotion:
+with one StatefulSet per member (section 6), promotion changes the old and the new primary's
+templates anyway. `<name>` selects on `labelsForInstance` plus `role: primary`
+(`primaryServiceSelector`), `<name>-ro` on `role: replica` (`replicaServiceSelector`); the headless
+`<name>-replica` Service, which gives replica pods their DNS names, keeps `replicaPodSelector`.
 
 ## 3. Replica side
 
@@ -914,8 +925,7 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 
 ## Still open
 
-Three items remain open. The role labels (section 2), deferred until failover: labelling the primary
-and replica pods `kubebird.github.io/role` and selecting on it in the Services, so that failover
-becomes a relabel. And failover (section 6): manual promotion first, then automatic failover with
-fencing of the old primary. Scheduled backups taken from a replica, open until 2026-12-19, are done
+Two items remain open, both failover (section 6): manual promotion first, then automatic failover
+with fencing of the old primary. The role labels (section 2) were done on 2026-12-19, in the pod
+templates. Scheduled backups taken from a replica, open until 2026-12-19, are done
 (section 5, [Scheduled backups from a replica](#scheduled-backups-from-a-replica-2026-12-19)).

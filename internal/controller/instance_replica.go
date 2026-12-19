@@ -47,8 +47,8 @@ import (
 // writes replicaSeededMarker, the readiness probe's condition.
 const (
 	// replicaComponentValue is the replica pods' app.kubernetes.io/component
-	// label, so neither the primary's Service nor firebirdPodSelector (the
-	// scheduled backups' pod affinity) ever matches them.
+	// label, so firebirdPodSelector (the scheduled backups' pod affinity)
+	// never matches them; the Services select on roleLabelKey.
 	replicaComponentValue = "firebird-replica"
 
 	// replicaDataVolumeName is the volumeClaimTemplate each replica's data
@@ -158,7 +158,7 @@ func (r *InstanceReconciler) mutateReplicaReadOnlyService(svc *corev1.Service, i
 	}
 	svc.Labels = withFirebirdVersionLabel(instance, labelsForInstance(instance.Name))
 	svc.Spec.Type = svcType
-	svc.Spec.Selector = replicaPodSelector(instance.Name)
+	svc.Spec.Selector = replicaServiceSelector(instance.Name)
 	svc.Spec.Ports = []corev1.ServicePort{{
 		Name:       containerName,
 		Protocol:   corev1.ProtocolTCP,
@@ -217,7 +217,7 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 		WhenDeleted: appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
 		WhenScaled:  appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
 	}
-	sts.Spec.Template.Labels = labels
+	sts.Spec.Template.Labels = withRole(labels, roleReplica)
 	sts.Spec.Template.Spec.InitContainers = []corev1.Container{{
 		Name:            securityDatabaseInitContainerName,
 		Image:           image,

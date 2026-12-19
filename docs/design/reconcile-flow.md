@@ -32,11 +32,19 @@ steps in order:
 Every object Kubebird creates is labelled `kubebird.github.io/instance: <name>`, as part of the
 `labelsForInstance` set. That label alone doesn't identify the Firebird server, though: the scheduled
 backup Jobs' pods (see [scheduled-backups.md](scheduled-backups.md)) and the delete-time backup Pod
-(`createDatabaseBackupPod`, section 8) carry the same set. So the Service's selector, and the
-StatefulSet's own `Selector` and pod template, also require `app.kubernetes.io/component: firebird`
-(`firebirdPodSelector`), a label only the StatefulSet's pod carries. Neither backup pod listens on
-`firebirdPort`, and a selector of `labelsForInstance` alone would add them to the Service as broken
-endpoints.
+(`createDatabaseBackupPod`, section 8) carry the same set. So the StatefulSet's own `Selector` and
+pod template also require `app.kubernetes.io/component: firebird` (`firebirdPodSelector`), a label
+only the StatefulSet's pod carries. Neither backup pod listens on `firebirdPort`, and a selector of
+`labelsForInstance` alone would add them to the Service as broken endpoints.
+
+The Service selects on the pod's role instead: `kubebird.github.io/role: primary`
+(`primaryServiceSelector`), which the primary's pod template carries and the backup pods don't
+(since 2026-12-19; the replicas' pod template carries `role: replica`, which `<name>-ro` selects on,
+see [replication.md](replication.md)). The role is what a promotion will move, so clients follow
+the primary to another pod. It's in the pod templates rather than patched onto the pods like the version
+label: a recreated pod gets it from its StatefulSet, so the Service reaches it even with the
+operator down. It never goes into a StatefulSet's `Selector`, which is immutable. Upgrading from
+0.5.0 restarts the primary once, for the new template label.
 
 Backups are gated on two different conditions, and the difference matters throughout this document.
 `hasBackupDestination(instance)` is true when `spec.backup.enabled` is true and

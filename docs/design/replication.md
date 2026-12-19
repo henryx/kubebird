@@ -161,8 +161,10 @@ keeps its path, sized by `replication.storage` or else `storage.primary`, with a
 data is only a copy of the primary's. The selector, the pod management policy and the claim
 templates are immutable, so they're only set when the StatefulSet is created: a later change to
 `replication.storage`, like one to `storage.primary`, doesn't resize anything. The pods are labelled
-`app.kubernetes.io/component: firebird-replica` (`replicaPodSelector`), so neither the primary's
-Service nor `firebirdPodSelector` (which the scheduled backups' pod affinity uses) matches them, and
+`app.kubernetes.io/component: firebird-replica` (`replicaPodSelector`), so `firebirdPodSelector`
+(which the scheduled backups' pod affinity uses) never matches them, and `kubebird.github.io/role:
+replica` in their pod template (not the selector), which `<name>-ro` selects on
+(`replicaServiceSelector`) while the primary's `<name>` Service selects on `role: primary`; and
 nothing else in the controller lists pods or StatefulSets by `labelsForInstance` alone, so the
 replicas don't leak into existing flows. `spec.affinity` is copied into their pod template as into the
 primary's.
@@ -631,7 +633,5 @@ run every flow above on Kind, including deleting a replica's pod under writes; w
 
 ### Not done yet
 
-The `kubebird.github.io/role` labels are deferred until failover: the replicas'
-`app.kubernetes.io/component: firebird-replica` label already keeps them out of the primary's Service
-and `firebirdPodSelector`. The open items are listed in
-[replication-research.md](replication-research.md), sections 2 and 6.
+Failover, starting with manual promotion, is still open. The open items are listed in
+[replication-research.md](replication-research.md), section 6.
