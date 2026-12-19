@@ -1123,6 +1123,19 @@ extra lock in async mode.
   primary's sidecar finds itself no longer the holder and stays fenced; after a partition shorter
   than `failover.after`, with no promotion, it renews and the server starts again. A primary that
   restarts, or wakes from a freeze, never serves without a fresh Lease.
+- **Failsafe for an API server outage** (decided 2026-12-19, after Patroni's failsafe mode): a
+  sidecar that can't reach the API server doesn't fence at once. It calls every replica's sidecar
+  directly, over the pod network, every few seconds, and the primary keeps serving only while every
+  replica confirms within T; one that doesn't answer (a replica down counts) and the primary
+  fences. Confirming is a promise: a replica that confirmed refuses to be promoted for a window W,
+  longer than T, after its last confirmation, and a promotion starts at the candidate's sidecar,
+  which turns it down within that window. Without that promise a partial partition would break it:
+  a primary cut off from the API server but not from a replica keeps serving on that replica's
+  confirmation, while the operator, which still reaches the replica, promotes it. With it, no
+  replica can be promoted while the primary serves, and once the primary fences, the confirmations
+  stop and promotion is possible again after W. Each side measures its own elapsed time, so clocks
+  don't matter. A standalone instance, or one with `failover.enabled: false`, has no failover, and
+  so no sidecar and no fencing: an API server outage never stops it.
 - **The operator stops the old primary too**, when it can reach it (deleting the pod, or `gfix
   -shut`): a best effort on top of self-fencing, since in a partition it can't.
 - **Epoch check, async mode.** At each promotion the operator writes a new epoch to the replication
@@ -1168,13 +1181,17 @@ command spilling with the replication volume unreachable, including an NFS serve
 the sidecar draining the spill directory in order once it's back; whether the
 sidecar fences the primary within T once its node is cut off from the API server (simulated with
 iptables inside the Kind node container); whether the archive script's epoch check stops a segment
-written after a promotion.
+written after a promotion; the failsafe, with the API server
+unreachable from every node (the primary keeps serving), from the primary's node only (it fences)
+and from the primary's node with one replica still reaching it (that replica refuses promotion
+until the primary has fenced).
 
 **Still open:** what the sidecar runs (the Firebird image has no API client; the operator's image
 with a subcommand is one way), and the ServiceAccount and Role it needs for the Lease; T's value and
-whether it is configurable; and an API server outage, which would make every primary fence itself,
-turning a control plane outage into a database outage (Patroni added a failsafe mode for this: a
-primary that can't reach its store keeps running while every replica still confirms it).
+whether it is configurable, and W's; how the primary's sidecar finds the replicas' sidecars during
+an API server outage (the replica list it already mounts and the headless Service's DNS, which
+CoreDNS keeps serving from its cache, or addresses it cached); and authenticating the confirmation
+calls, since a forged one would hold off a failover.
 
 ## 7. Tests
 
