@@ -1265,9 +1265,17 @@ and the confirmation protocol). Considered and dropped: the operator's own image
 seed holding the primary for the whole copy); the operator's image switched only when the pod
 restarts anyway (no second image, but older operator images kept pullable and a wider compatibility
 window); and the logic in the Firebird container (an init container copying it in changes the
-template just the same, and the image has no HTTP client). Not decided: running it as a native
-sidecar (an init container with `restartPolicy: Always`, Kubernetes 1.29 and later), which starts
-it before Firebird, as the wrapper's gate wants.
+template just the same, and the image has no HTTP client).
+
+**The sidecar is a native sidecar** (decided 2026-12-20): the first of the pod's init containers,
+with `restartPolicy: Always` (beta and on by default since Kubernetes 1.29, GA since 1.33). The
+kubelet starts it before the other init containers and keeps it running for the pod's life, so it
+renews the Lease through the init containers' holds (the seed's, section 4), which a regular
+container, started only once every init container is done, would miss; a startup probe passing once
+the Lease is renewed holds the Firebird container back until then, though the wrapper still checks,
+since it alone stops and holds the server while fenced. On deletion it stops after Firebird. This
+makes Kubernetes 1.29 the minimum, a first for the project: documented in the README, and declared
+as the Helm chart's `kubeVersion`.
 
 **The sidecar's identity is a ServiceAccount per instance** (decided 2026-12-20). A ServiceAccount
 is set per pod, so the sidecar has its pod's; the Firebird pods, which run as the namespace's
@@ -1315,10 +1323,13 @@ The maintainer answered five of failover's open questions on 2026-12-19.
   (the epoch check, see [Fencing](#fencing-decided-2026-12-19)), so when it's back the member is
   removed and its PVC kept, with those writes, for manual recovery. A fenced old primary's server
   is held stopped, so its readiness probe never passes again: it is back once its sidecar reaches
-  the API server again (decided 2026-12-20). Suggested, not decided: the operator sees it through
-  the sidecar container's own readiness probe, passing only while the sidecar reaches the API
-  server, which the kubelet reports in the pod's status once the node is back, with no further
-  RBAC. The new-named replica that restores `spec.replicas` waits for the old member to go
+  the API server again (decided 2026-12-20). The operator doesn't learn it through a readiness
+  probe on the sidecar (decided 2026-12-20): a pod is ready only when every container is, native
+  sidecars included, so a probe tied to the API server would take a primary the failsafe keeps
+  serving out of the `<name>` Service. Suggested, not decided: each member's sidecar renews a Lease
+  of its own, which needs only the kind of permission it already has, rather than annotating its
+  own pod, which needs RBAC on pods and would let a compromised sidecar set the role label the
+  Services select on. The new-named replica that restores `spec.replicas` waits for the old member to go
   (decided 2026-12-20), so the instance runs one replica short meanwhile. An old primary that never
   comes back (a node lost for good) keeps it short until an administrator acts: deleting the lost
   node's `Node` object lets the pod be recreated elsewhere, where storage allows it, and its sidecar
