@@ -79,8 +79,12 @@
   `replication.async.archiveTimeoutSeconds`. Seeding works as in sync mode, holding the primary for
   the copy. Replication stopped on the primary (once `replication.async.maxPendingSegments` segments
   wait, e.g. while the volume is unavailable) and errors in a replica's own `replication.log` set the
-  replicas concerned `Failed` and seed them again; Kubebird trims either log past 16 MiB. Async mode
-  doesn't restrict the SYSDBA password.
+  replicas concerned `Failed` and seed them again; Kubebird trims either log past 16 MiB. A volume
+  that hangs rather than fails (e.g. an NFS server unreachable from a hard mount) doesn't stop the
+  primary: every access to it gives up after a few seconds (2s, 30s for copying a segment), the
+  segments waiting on the primary's volume and shipped once it's back, while sessions are attached;
+  meanwhile each commit takes up to that timeout longer per waiting segment. Async mode doesn't
+  restrict the SYSDBA password.
 - With async replicas, a version change within a major version moves the two sides in turn, so a
   replica is never older than the primary: on an upgrade the replicas restart on the new image one
   at a time, the primary keeping its writes, then the primary follows; on a downgrade the primary
@@ -111,15 +115,6 @@
 
 ### Fixed
 
-- In async replication mode, a replication volume that hangs (e.g. an NFS server unreachable from a
-  hard mount) no longer stops the primary. The archive command used to hang with it, and Firebird
-  waited on it: the session that started the archiving never detached, and new logins failed (4.0)
-  or hung (5.0) until the volume answered again. Every access the archive command makes to the
-  volume now gives up after a few seconds (2s, 30s for copying a segment), failing the command, which
-  Firebird retries; the segments wait on the primary's volume meanwhile, as when the replication
-  volume fails outright. Commits still slow down while it hangs, by up to the timeout once per
-  waiting segment. The new archive command restarts each async primary once on the operator upgrade,
-  without a reseed.
 - Restoring a `shadow: true` database from its backup no longer fails once with "Shadow 1 already
   exists" (recorded in `status.error` until the next reconcile): `gbak` restores the shadow itself, so
   Kubebird only creates it when the backup had none. A database without `shadow: true` is restored

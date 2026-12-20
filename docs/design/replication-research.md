@@ -1221,9 +1221,9 @@ protocol) has no behaviour of theirs to confirm, and is left to step 3's unit te
   failed (4.0.3: "I/O error during lock operation" on `security4.fdb`, after a second) or hung
   (5.0.4: still waiting at 60 seconds). The database was unavailable for as long as the volume
   hung. The 2026-12-12 Phase 0 ("Async mode") only saw a volume that failed at once, which Firebird
-  retries harmlessly; a hanging one is the case its findings missed. This is a defect of the
-  released async mode, not only of failover. Fixed on 2026-12-21, ahead of failover: see "The
-  hung replication volume, fixed" below.
+  retries harmlessly; a hanging one is the case its findings missed. This is a defect of the async
+  mode already built (still unreleased: 0.5.0 has no replication), not only of failover. Fixed on
+  2026-12-21, ahead of failover: see "The hung replication volume, fixed" below.
 - **NFS waits are killable.** `timeout 5 cp` to the hung volume returned after 5 seconds (status
   124), `SIGTERM` being enough: the kernel waits on NFS in a killable state. Killing the hung
   archive script made Firebird log `Unexpected result (36608)` and run it again at once, which hung
@@ -1282,8 +1282,9 @@ off from the NFS server by an iptables rule on port 2049):
 - After reconnecting, the replica held every row after about 3.5 to 4 minutes, the hard mount's
   `timeo=600` included, with no reseed and no primary restart.
 
-The new script is in the `<name>-replication` Secret, hashed into the primary's pod template, so the
-operator upgrade restarts each async primary once, without a reseed.
+Async mode has never been released (0.5.0 has no replication), so the change reached no user; on a
+cluster running a build from `main`, the new script, hashed into the primary's pod template through
+the `<name>-replication` Secret, restarts each async primary once, without a reseed.
 
 **The sidecar has an image of its own, versioned apart from the operator** (decided 2026-12-19):
 the Firebird image has no client for the API server, so the sidecar is a Go program, built from
@@ -1431,7 +1432,7 @@ One item remains open: failover (section 6), designed on 2026-12-19 (one Statefu
 roles following pods, promotion once the primary has been unreachable for
 `spec.replication.failover.after`), its Phase 0 done the same day; fencing decided the same day, its
 Phase 0 run on 2026-12-20, which found that a replication volume that hangs stops an async primary
-in the released code (fixed on 2026-12-21); five more questions answered the same day ([Open questions
+in the async mode already built, still unreleased (fixed on 2026-12-21); five more questions answered the same day ([Open questions
 answered](#open-questions-answered-2026-12-19)). Shadows go to every member, decided and confirmed
 the same day ([Shadows on every member](#shadows-on-every-member-decided-2026-12-19)). The role
 labels (section 2) were done on 2026-12-19, in the pod templates. Scheduled backups taken from a
