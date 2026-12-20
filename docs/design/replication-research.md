@@ -1277,6 +1277,15 @@ since it alone stops and holds the server while fenced. On deletion it stops aft
 makes Kubernetes 1.29 the minimum, a first for the project: documented in the README, and declared
 as the Helm chart's `kubeVersion`.
 
+**The sidecar's image is built and published on its own** (decided 2026-12-20): a dedicated
+Makefile target builds it, and CI publishes it only when its code changes, under a tag of its own.
+Suggested, not decided, after the operator's release workflows
+([release.md](release.md)): a tag such as `fence-1.0.0` runs a release workflow of its own,
+publishing `quay.io/kubebird/fence:1.0.0` (the operator's `release.yml` only matches plain
+`X.Y.Z` tags, so neither starts the other); a push to `main` touching the sidecar's paths publishes
+its `:dev`; the operator names the sidecar version it runs in a constant, so a sidecar release is
+cut before the operator release that starts using it. `release.md` is updated with the change.
+
 **The sidecar's identity is a ServiceAccount per instance** (decided 2026-12-20). A ServiceAccount
 is set per pod, so the sidecar has its pod's; the Firebird pods, which run as the namespace's
 `default` today, get `<name>-firebird` instead, created by the operator with a Role allowing only
