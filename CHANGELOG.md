@@ -111,6 +111,15 @@
 
 ### Fixed
 
+- In async replication mode, a replication volume that hangs (e.g. an NFS server unreachable from a
+  hard mount) no longer stops the primary. The archive command used to hang with it, and Firebird
+  waited on it: the session that started the archiving never detached, and new logins failed (4.0)
+  or hung (5.0) until the volume answered again. Every access the archive command makes to the
+  volume now gives up after a few seconds (2s, 30s for copying a segment), failing the command, which
+  Firebird retries; the segments wait on the primary's volume meanwhile, as when the replication
+  volume fails outright. Commits still slow down while it hangs, by up to the timeout once per
+  waiting segment. The new archive command restarts each async primary once on the operator upgrade,
+  without a reseed.
 - Restoring a `shadow: true` database from its backup no longer fails once with "Shadow 1 already
   exists" (recorded in `status.error` until the next reconcile): `gbak` restores the shadow itself, so
   Kubebird only creates it when the backup had none. A database without `shadow: true` is restored

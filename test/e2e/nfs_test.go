@@ -20,6 +20,7 @@ package e2e
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -232,4 +233,49 @@ func teardownNFS() {
 	cmd := exec.Command("kubectl", "delete", "-f", "-", "--ignore-not-found", "--timeout=2m")
 	cmd.Stdin = strings.NewReader(nfsManifest)
 	_, _ = utils.Run(cmd)
+}
+
+// nfsCutRule is the iptables rule cutNodeFromNFS inserts into the Kind
+// node's OUTPUT chain: it drops the node's own NFS traffic (the kernel
+// client, which every NFS mount on the node goes through), not the pods'
+// (forwarded, not output), so the server keeps running and only the mounts
+// hang, as with an unreachable NFS server and a hard mount.
+var nfsCutRule = []string{"OUTPUT", "-p", "tcp", "--dport", "2049", "-j", "DROP",
+	"-m", "comment", "--comment", "kubebird-e2e-nfs-cut"}
+
+// kindNodeExec runs a command in the Kind cluster's node container, the
+// suite's cluster having a single node, through $CONTAINER_TOOL (docker
+// by default).
+func kindNodeExec(args ...string) (string, error) {
+	cluster := os.Getenv("KIND_CLUSTER")
+	if cluster == "" {
+		cluster = "kind"
+	}
+	tool := os.Getenv("CONTAINER_TOOL")
+	if tool == "" {
+		tool = "docker"
+	}
+	return utils.Run(exec.Command(tool, append([]string{"exec", cluster + "-control-plane"}, args...)...))
+}
+
+// cutNodeFromNFS cuts the Kind node off from the NFS server (see
+// nfsCutRule), and returns a function reconnecting it, to run with defer
+// in the spec: deferred, it runs before AfterEach, whose failure dump reads
+// the NFS volume, and on a failed spec too. Reconnecting twice is
+// harmless.
+func cutNodeFromNFS() func() {
+	By("cutting the Kind node off from the NFS server")
+	_, err := kindNodeExec(append([]string{"iptables", "-I"}, nfsCutRule...)...)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	reconnected := false
+	return func() {
+		if reconnected {
+			return
+		}
+		reconnected = true
+		By("reconnecting the Kind node to the NFS server")
+		if _, err := kindNodeExec(append([]string{"iptables", "-D"}, nfsCutRule...)...); err != nil {
+			_, _ = fmt.Fprintf(GinkgoWriter, "failed to reconnect the Kind node to the NFS server: %v\n", err)
+		}
+	}
 }

@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -183,6 +184,63 @@ func TestAsyncArchiveScriptStagesOutsideSource(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(source, asyncTestSegment)); got != "segment content" {
 		t.Errorf("replica's copy = %q", got)
+	}
+}
+
+// TestAsyncArchiveScriptHungVolume checks every access the archive command
+// makes to the replication volume is bounded, and that one timing out
+// fails the command: a hard NFS mount whose server is unreachable hangs
+// rather than fails, and a hung archive command stopped the primary
+// (confirmed against 4.0.3 and 5.0.4). Each command touching the volume is
+// replaced in turn by a stub that hangs, and a stub timeout runs the real
+// one with a short bound; a check timing out must not read as false (a
+// missing marker would skip the replica and report the segment archived).
+func TestAsyncArchiveScriptHungVolume(t *testing.T) {
+	realTimeout, err := exec.LookPath("timeout")
+	if err != nil {
+		t.Skip("no timeout on PATH")
+	}
+	for hung := range strings.FieldsSeq("find test rm cp mv") {
+		t.Run(hung, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "archive")
+			segment := filepath.Join(t.TempDir(), asyncTestSegment)
+			writeFile(t, segment, "segment content")
+			for _, replica := range []string{testReplica0, testReplica1} {
+				dir := filepath.Join(root, replica, streamingTestDatabaseA)
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(dir, replicaReceiveMarkerName), "")
+			}
+			// testReplica1 is scaled away, so the script deletes its
+			// directory (rm) before delivering to testReplica0.
+			writeFile(t, root+".replicas", testReplica0+"\n")
+
+			stubs := t.TempDir()
+			// "timeout -k 1 <seconds> <command>...": the same, bounded at
+			// a fraction of a second.
+			writeStub(t, stubs, "timeout", "shift 3\nexec "+shellQuote(realTimeout)+" -k 1 0.3 \"$@\"\n")
+			writeStub(t, stubs, hung, "exec sleep 30\n")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", "-c", asyncArchiveScript, "sh",
+				segment, asyncTestSegment, root, streamingTestDatabaseA, root+".replicas")
+			cmd.Env = append(os.Environ(), "PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"))
+			// A hung stub left behind holds the output pipe open.
+			cmd.WaitDelay = time.Second
+			start := time.Now()
+			out, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("archive script still running after 10s with %s hung: an access isn't bounded\n%s", hung, out)
+			}
+			if err == nil {
+				t.Fatalf("archive script succeeded with %s hung, so Firebird would drop the segment\n%s", hung, out)
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Errorf("archive script took %s to fail with %s hung", elapsed, hung)
+			}
+		})
 	}
 }
 

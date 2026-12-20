@@ -338,7 +338,24 @@ write must be refused.
 
 Deleting a replica's pod while the primary commits a row every half second must, unlike sync mode,
 cost nothing: every commit succeeds, the replica stays `Streaming` throughout and then catches up on
-every row, with the same `seedID` (no reseed) and the primary's start time unchanged. Scaling to 2
+every row, with the same `seedID` (no reseed) and the primary's start time unchanged.
+
+The replication volume hanging must not stop the primary. The spec cuts the Kind node off from the
+NFS server (`cutNodeFromNFS`, `test/e2e/nfs_test.go`: an iptables rule in the node container's
+`OUTPUT` chain dropping TCP to port 2049, which only the node's kernel NFS client sends, so pods
+reach the server as before and the mounts hang as with an unreachable server), and waits until
+`stat -f` of the archive root times out in the primary's pod. Five rows are then committed, each in
+a session of its own (its detach archives a segment), and each must succeed within 2 minutes: with
+the unbounded archive script, the first one hung. Once reconnected, through a `defer`, so it runs on
+a failed spec too, before the failure dump, which also bounds its reads of the volume, the spec
+commits a row on every poll, since Firebird retries a failed archive command only while the database
+is attached, until the replica holds every row, with the same `seedID` and the primary's start time
+unchanged (3.5 to 4 minutes after reconnecting on 4.0.3 and 5.0.4, the hard mount's `timeo=600` included). The
+unit test `TestAsyncArchiveScriptHungVolume` covers the same in seconds: it replaces each command the
+script runs on the volume by a stub that hangs, in turn, and a stub `timeout` shortens the bound,
+and the script must fail within the bound rather than hang or report the segment archived.
+
+Scaling to 2
 must leave both replicas holding every row. A database added must be seeded to both and its rows
 shipped, and once removed it must be dropped from both, its receive marker gone.
 

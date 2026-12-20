@@ -32,6 +32,7 @@ never committed and weren't kept; the findings below are what remains of them.
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
 | 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0; shadows on every member, after their own Phase 0; fencing decided; five more open questions answered |
 | 2026-12-20 | Fencing's details decided (CoreDNS failures, the sidecar's identity and authentication, the old primary's return); its Phase 0 on Kind, which found a hanging replication volume stopping an async primary |
+| 2026-12-21 | That defect fixed: every access of the archive script to the replication volume bounded by `timeout`, e2e-tested on Kind against 4.0.3 and 5.0.4 |
 
 ## Starting point (2026-11-30)
 
@@ -1176,7 +1177,9 @@ stopping past `journal_segment_count`. Its consequences:
   order: while anything waits in it, new segments go there too, and they are moved oldest first,
   since replicas apply segments only in sequence.
 - The copy to the replication volume runs under a timeout: an unreachable NFS volume tends to hang
-  (a hard mount) rather than fail, and a hung archive command holds every commit.
+  (a hard mount) rather than fail, and a hung archive command holds every commit. Done ahead of
+  failover on 2026-12-21, for every access to the volume (see "The hung replication volume,
+  fixed").
 - The fencing sidecar moves the spilled segments, on a timer: the archive command only runs when a
   segment is archived, so an idle database would never drain them.
 - `async.maxPendingSegments` caps the spill directory, keeping its documented meaning (segments
@@ -1219,7 +1222,8 @@ protocol) has no behaviour of theirs to confirm, and is left to step 3's unit te
   (5.0.4: still waiting at 60 seconds). The database was unavailable for as long as the volume
   hung. The 2026-12-12 Phase 0 ("Async mode") only saw a volume that failed at once, which Firebird
   retries harmlessly; a hanging one is the case its findings missed. This is a defect of the
-  released async mode, not only of failover.
+  released async mode, not only of failover. Fixed on 2026-12-21, ahead of failover: see "The
+  hung replication volume, fixed" below.
 - **NFS waits are killable.** `timeout 5 cp` to the hung volume returned after 5 seconds (status
   124), `SIGTERM` being enough: the kernel waits on NFS in a killable state. Killing the hung
   archive script made Firebird log `Unexpected result (36608)` and run it again at once, which hung
@@ -1250,6 +1254,36 @@ protocol) has no behaviour of theirs to confirm, and is left to step 3's unit te
 
 Not checked: the sidecar itself (there is none yet), a cluster with CoreDNS spread over several
 nodes, and an outage longer than a few minutes.
+
+**The hung replication volume, fixed (2026-12-21).** `asyncArchiveScript` now runs every access to
+the replication volume as a command of its own under `timeout -k 1`: the listing of the archive root
+(`find`, where the glob was), the marker and existing copy checks (`test`, where the builtin was),
+the deletion of a scaled-away replica's directory, and the rename, 2s each; the copy of a segment,
+30s. A timed out access exits the script with status 1 (Firebird's `Unexpected result (256)`, which
+`transientAsyncLogError` already drops) rather than reading as a missing file, since a marker check
+read as false would skip the replica and report the segment archived. The timeout is short because,
+as section 4 found, every commit pays the archiver's time once per waiting segment. It only bounds
+the hang: the spill directory, still part of failover's step 2, is what makes the command succeed
+while the volume is away. Confirmed on Kind against 4.0.3 and 5.0.4 with the e2e spec (the node cut
+off from the NFS server by an iptables rule on port 2049):
+
+- With the old script, the first commit in a new session hung past 2 minutes (4.0.3), as Phase 0
+  found.
+- With the new one, five commits, each in a session of its own, took 2.2s, then 6.2, 8.2, 10.2 and
+  12.2s, on both versions: one 2s timeout per waiting segment, as predicted. Firebird (4.0.3) retried the
+  command every 2s meanwhile, logging each failure.
+- **Firebird retries a failed archive command only while the database is attached** (seen on
+  4.0.3): the retries stopped with the last session's detach, and the five waiting segments stayed
+  in the primary's journal directory for the 8 minutes the spec then waited, the replica missing
+  their rows while still `Streaming`. They were shipped, in order and with no gap, once sessions
+  attached again (a commit on every poll), on both versions. This holds for any failed archive
+  command, not only a hung one, and is what the fencing sidecar's timer is for: an idle database
+  would never drain them.
+- After reconnecting, the replica held every row after about 3.5 to 4 minutes, the hard mount's
+  `timeo=600` included, with no reseed and no primary restart.
+
+The new script is in the `<name>-replication` Secret, hashed into the primary's pod template, so the
+operator upgrade restarts each async primary once, without a reseed.
 
 **The sidecar has an image of its own, versioned apart from the operator** (decided 2026-12-19):
 the Firebird image has no client for the API server, so the sidecar is a Go program, built from
@@ -1397,7 +1431,7 @@ One item remains open: failover (section 6), designed on 2026-12-19 (one Statefu
 roles following pods, promotion once the primary has been unreachable for
 `spec.replication.failover.after`), its Phase 0 done the same day; fencing decided the same day, its
 Phase 0 run on 2026-12-20, which found that a replication volume that hangs stops an async primary
-in the released code; five more questions answered the same day ([Open questions
+in the released code (fixed on 2026-12-21); five more questions answered the same day ([Open questions
 answered](#open-questions-answered-2026-12-19)). Shadows go to every member, decided and confirmed
 the same day ([Shadows on every member](#shadows-on-every-member-decided-2026-12-19)). The role
 labels (section 2) were done on 2026-12-19, in the pod templates. Scheduled backups taken from a

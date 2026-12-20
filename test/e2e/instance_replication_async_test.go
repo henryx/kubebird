@@ -19,6 +19,7 @@ limitations under the License.
 package e2e
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -209,6 +210,64 @@ spec:
 			}, asyncShipTimeout+2*time.Minute, 2*time.Second).Should(Succeed())
 			Expect(repl.jsonPath(Default, "{.status.replication.seedID}")).To(Equal(seedID))
 			Expect(repl.podField(Default, "{.status.startTime}")).To(Equal(primaryStart))
+		})
+
+		It("should keep the primary serving while the replication volume hangs", func() {
+			primaryStart := repl.podField(Default, "{.status.startTime}")
+			seedID := repl.jsonPath(Default, "{.status.replication.seedID}")
+			password, err := getSecretField(repl.sysdbaSecret(), "password")
+			Expect(err).NotTo(HaveOccurred())
+			// commit inserts a row in a session of its own, so its detach
+			// archives a segment (the last detach always does), bounded:
+			// with a hung archive command the detach never returned, and
+			// new logins failed (4.0.3) or hung (5.0.4).
+			commit := func(id int) (string, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, "kubectl", "exec", "-i", repl.podName(), "-n", namespace,
+					"-c", firebirdContainer, "--", "isql", "-q", "-user", "SYSDBA", "-password", password,
+					"localhost:"+replicationDataPath+replicationDatabase)
+				cmd.Stdin = strings.NewReader(fmt.Sprintf("SET BAIL ON;\nINSERT INTO MARKER VALUES (%d);\nCOMMIT;\nQUIT;\n", id))
+				cmd.WaitDelay = 5 * time.Second
+				return utils.Run(cmd)
+			}
+
+			reconnect := cutNodeFromNFS()
+			defer reconnect()
+			By("seeing the replication volume hang in the primary's pod")
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "exec", repl.podName(), "-n", namespace, "-c", firebirdContainer,
+					"--", "sh", "-c", "timeout 5 stat -f "+asyncReplicationArchive+"; echo status=$?")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(ContainSubstring("status=124"))
+			}, 2*time.Minute, 5*time.Second).Should(Succeed())
+
+			By("committing rows in new sessions while it hangs")
+			for id := 200; id < 205; id++ {
+				start := time.Now()
+				output, err := commit(id)
+				Expect(err).NotTo(HaveOccurred(), "commit %d with the replication volume hung:\n%s", id, output)
+				_, _ = fmt.Fprintf(GinkgoWriter, "commit %d took %s\n", id, time.Since(start))
+			}
+			Expect(repl.podField(Default, "{.status.startTime}")).To(Equal(primaryStart))
+
+			reconnect()
+			By("shipping every row once the volume is back, with no seed and no primary restart")
+			// Firebird retries a failed archive command only while the
+			// database is attached (4.0.3: the retries stopped with the last
+			// detach, and the waiting segments stayed on the primary), so
+			// commit a row on every poll.
+			id := 205
+			Eventually(func(g Gomega) {
+				id++
+				repl.sql(g, "localhost", replicationDatabase, fmt.Sprintf("INSERT INTO MARKER VALUES (%d);\nCOMMIT;", id))
+				repl.expectStreaming(g, 1, securityDatabase, replicationDatabase)
+				g.Expect(count(g, repl.replicaHost(0))).To(Equal(count(g, "localhost")))
+			}, 8*time.Minute, 10*time.Second).Should(Succeed())
+			Expect(repl.jsonPath(Default, "{.status.replication.seedID}")).To(Equal(seedID))
+			Expect(repl.podField(Default, "{.status.startTime}")).To(Equal(primaryStart))
+			expectNoReconcileError(asyncReplicationInstanceName)
 		})
 
 		It("should seed a second replica when scaled to 2", func() {
@@ -414,11 +473,11 @@ func dumpAsyncReplicationState(repl replicationInstance) {
 	run("Pods", "get", "pods", "-n", namespace, "-o", "wide")
 	inPod("Primary", repl.podName(), "cat /opt/firebird/replication.conf; echo; "+
 		"tail -c 20000 /opt/firebird/replication.log; "+
-		"echo; ls -laR "+replicationDataPath+".kubebird-journal /var/lib/firebird/replication; "+
+		"echo; ls -laR "+replicationDataPath+".kubebird-journal; timeout 10 ls -laR /var/lib/firebird/replication; "+
 		"cat /opt/firebird/kubebird-replication/replicas")
 	for n := range 2 {
 		inPod("Replica", repl.replicaPodName(n), "cat /opt/firebird/replication.conf; echo; "+
-			"tail -c 20000 /opt/firebird/replication.log; echo; ls -laR /var/lib/firebird/replication")
+			"tail -c 20000 /opt/firebird/replication.log; echo; timeout 10 ls -laR /var/lib/firebird/replication")
 	}
 	run("NFS server", "exec", "-n", nfsNamespace, "deploy/nfs-provisioner", "--", "sh", "-c",
 		"tail -c 20000 /export/ganesha.log")

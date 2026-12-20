@@ -421,6 +421,23 @@ in 15 minutes of the replication volume being unavailable), so the operator trim
 missing from `replicas` (scaled away), since nothing else would and segments would pile up there;
 without a readable list it deletes nothing.
 
+Every access the script makes to the replication volume runs under `timeout`, as a command of its own
+(`find`, `test`, `rm`, `cp`, `mv`, never a glob or a shell builtin, which `timeout` can't bound): 2s
+each (`replicationVolumeTimeoutSeconds`), 30s for copying a segment
+(`replicationCopyTimeoutSeconds`). An unreachable NFS server hangs a hard mount rather than failing
+it, and the unbounded script used to hang with it, which stopped the primary: Firebird waited on the
+command at the last detach, and new logins failed (4.0.3) or hung (5.0.4) until the volume answered
+again (section 6 of `replication-research.md`, "Fencing"). NFS waits are killable, so `timeout`'s
+`SIGTERM` ends them. A timed out access fails the whole command (exit 1, which Firebird retries)
+rather than reading as a missing file: a timed out marker check read as false would skip the replica
+and report the segment archived. So a hung volume now behaves like one that fails outright, except
+that each retry costs the timeout: every commit pays it once per waiting segment (4.0.3 and 5.0.4 on Kind: 2s,
+then 6, 8, 10 and 12s for the next commits, each in a session of its own). Firebird retries the
+command only while the database is attached: once the last session detaches, the waiting segments
+stay on the primary until the next attachment, as with any failed archive command. A missing archive
+root now fails the command too, where the glob used to find nothing and report success; the init
+container always creates it.
+
 Firebird creates neither the journal nor the archive directory, and a missing one is an `ERROR`, with
 the commits made meanwhile never journaled. So `security-database-init` also runs
 `asyncReplicationInitScript` (`mkdir -p` and `chown firebird` of the archive root, the journal root
@@ -601,7 +618,8 @@ primary, a log longer than one read, fencing, the log's mount, the poll interval
 `TestDetachUnreachableReplicas`. `instance_replication_async_test.go` runs the archive script under
 `sh` (marked replicas only, no temporary file left, never one in the source directory
 (`TestAsyncArchiveScriptStagesOutsideSource`), retries, no replica, a failed copy, a scaled-away
-replica's directory deleted), the async seed script (stale directory removed, installed databases
+replica's directory deleted, every access to a hung volume bounded and failing the command
+(`TestAsyncArchiveScriptHungVolume`)), the async seed script (stale directory removed, installed databases
 marked, an unseeded one's directory empty, a seeded restart keeping pending segments and creating new
 directories) and the drop script, and covers both configurations, the init script, both pod
 templates, the Secret (replica list unhashed) and the replication PVC's lifecycle.
