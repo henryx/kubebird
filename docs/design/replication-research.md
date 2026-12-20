@@ -31,6 +31,7 @@ never committed and weren't kept; the findings below are what remains of them.
 | 2026-12-15 | Same-major version changes with sync replicas (c5f572b); replicas fenced before a major change (c1f0487) |
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
 | 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0; shadows on every member, after their own Phase 0; fencing decided; five more open questions answered |
+| 2026-12-20 | Fencing's details decided (CoreDNS failures, the sidecar's identity and authentication, the old primary's return); its Phase 0 on Kind, which found a hanging replication volume stopping an async primary |
 
 ## Starting point (2026-11-30)
 
@@ -1191,17 +1192,64 @@ StatefulSet per member the new primary runs on its own PVC, so the old one's Rea
 stops nothing); and a NetworkPolicy isolating the old primary (enforced on the old pod's node,
 which a partition may keep from getting it, and only with network plugins that support it).
 
-**Phase 0, to run on Kind before step 2:** whether the wrapper's server stop archives the open
-segment (deleting the pod did, in failover's Phase 0); the archive
-command spilling with the replication volume unreachable, including an NFS server that hangs, and
-the sidecar draining the spill directory in order once it's back; whether the
-sidecar fences the primary within T once its node is cut off from the API server (simulated with
-iptables inside the Kind node container); whether the archive script's epoch check stops a segment
-written after a promotion; the failsafe, with the API server
-unreachable from every node (the primary keeps serving), from the primary's node only (it fences)
-and from the primary's node with one replica still reaching it (that replica refuses promotion
-until the primary has fenced); CoreDNS answering for the headless Service with the API server
-stopped (on Kind, by moving the kube-apiserver manifest out of the control-plane node).
+**Phase 0: confirmed against 4.0.3 and 5.0.4 on Kind (2026-12-20)**, on a cluster of a control
+plane and three workers, with the NFS server of the e2e suite for the replication volume (a hard
+NFS 4.0 mount, `timeo=600,retrans=2`) and an async `Instance` of two replicas per version, the
+primary and each replica on its own worker, set up by the operator, which was then stopped, and the
+steps run by hand. The scripts (`fence/lib.sh`, `fence/fbchecks.sh`) lived in the session
+scratchpad. Both versions behaved the same, except where noted. The checks cover what Firebird and
+Kubernetes do; the sidecar's own logic (the epoch check, the spill directory's order, the failsafe
+protocol) has no behaviour of theirs to confirm, and is left to step 3's unit tests.
+
+- **Firebird archives the current segment when the last attachment detaches**, whatever
+  `journal_archive_timeout` says (600 seconds here): each short `isql` session, alone on the
+  database, had its rows archived and applied at once. A segment only stays open while an
+  attachment is held, as in production.
+- **A clean stop archives the open segment.** With an attachment held, rows committed stayed in
+  the open segment (the replicas still lacked them 30 seconds later); `SIGTERM` to `fbguard` (the
+  image runs `tini`, `entrypoint.sh`, `fbguard`, then `firebird`) archived it, and both replicas
+  applied every row. So the wrapper stops the server by signalling `fbguard`, and the writes made
+  before fencing reach the replicas. The container then exits, and the kubelet restarts it with a
+  growing backoff: the wrapper must keep the container running while fenced, as decided.
+- **A replication volume that hangs stops the primary, as the archive script stands today.** With
+  the primary's node cut off from the NFS server (iptables), the archive script hung in its first
+  listing of the replication volume (state `D`, with no timeout of its own), and Firebird waited on
+  it: the detach that started the archiving didn't return within 90 or 200 seconds, and new logins
+  failed (4.0.3: "I/O error during lock operation" on `security4.fdb`, after a second) or hung
+  (5.0.4: still waiting at 60 seconds). The database was unavailable for as long as the volume
+  hung. The 2026-12-12 Phase 0 ("Async mode") only saw a volume that failed at once, which Firebird
+  retries harmlessly; a hanging one is the case its findings missed. This is a defect of the
+  released async mode, not only of failover.
+- **NFS waits are killable.** `timeout 5 cp` to the hung volume returned after 5 seconds (status
+  124), `SIGTERM` being enough: the kernel waits on NFS in a killable state. Killing the hung
+  archive script made Firebird log `Unexpected result (36608)` and run it again at once, which hung
+  again. So an archive command that bounds every access to the replication volume with `timeout`,
+  and spills to the data PV past it, keeps the database available; the spill directory decided
+  above needs exactly that, its first listing included.
+- **Recovery is clean.** Once the NFS server was reachable again, the pending archive went
+  through, commits took a second, and the replicas held every row, with no gap.
+- **A node cut off from the API server.** In Kind the kubelet reaches the API server over IPv6,
+  through the control plane's name, so both paths had to be dropped. About 60 seconds after, the
+  node went `Unknown`, the primary pod not ready, and its endpoint in the `<name>` Service not
+  ready; about 5 minutes after that, taint-based eviction set the pod's `deletionTimestamp`, which
+  the kubelet never learned of: the container kept running throughout, and a replica on another
+  node could still connect to the primary's pod IP. That is the split fencing guards against:
+  clients through the Service are moved away, direct connections aren't. The pods on the cut-off
+  node lost the API server too, by timing out rather than failing, so the sidecar needs short
+  timeouts. Once the node was reconnected, the kubelet stopped the evicted pod within seconds and
+  the StatefulSet recreated it on the same node (Kind's storage is bound to its node), so a
+  returning old primary restarts, and its wrapper must not serve without the Lease.
+- **CoreDNS during an API server outage** (the `kube-apiserver` manifest moved out of the control
+  plane node): for the 60 seconds checked, CoreDNS kept resolving the replicas' names in the
+  headless Service, the pod network kept working between nodes (TCP to port 3050 from the primary
+  to both replicas), and the kubelets left every pod running. CoreDNS containers restarted during
+  the outage served nothing ("Plugins not ready: kubernetes"): lookups failed at once, not by
+  timing out, so the primary fences, as decided. Kind runs both CoreDNS pods on the control plane
+  node; on any cluster, losing the node(s) running CoreDNS during an API server outage fences every
+  primary.
+
+Not checked: the sidecar itself (there is none yet), a cluster with CoreDNS spread over several
+nodes, and an outage longer than a few minutes.
 
 **The sidecar has an image of its own, versioned apart from the operator** (decided 2026-12-19):
 the Firebird image has no client for the API server, so the sidecar is a Go program, built from
@@ -1325,7 +1373,8 @@ reseeded (on the 4.x legs only; passing on Kind on 2026-12-05).
 One item remains open: failover (section 6), designed on 2026-12-19 (one StatefulSet per member,
 roles following pods, promotion once the primary has been unreachable for
 `spec.replication.failover.after`), its Phase 0 done the same day; fencing decided the same day, its
-Phase 0 still to run; five more questions answered the same day ([Open questions
+Phase 0 run on 2026-12-20, which found that a replication volume that hangs stops an async primary
+in the released code; five more questions answered the same day ([Open questions
 answered](#open-questions-answered-2026-12-19)). Shadows go to every member, decided and confirmed
 the same day ([Shadows on every member](#shadows-on-every-member-decided-2026-12-19)). The role
 labels (section 2) were done on 2026-12-19, in the pod templates. Scheduled backups taken from a
