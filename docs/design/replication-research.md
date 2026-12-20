@@ -1326,15 +1326,18 @@ The maintainer answered five of failover's open questions on 2026-12-19.
   the API server again (decided 2026-12-20). The operator doesn't learn it through a readiness
   probe on the sidecar (decided 2026-12-20): a pod is ready only when every container is, native
   sidecars included, so a probe tied to the API server would take a primary the failsafe keeps
-  serving out of the `<name>` Service. Suggested, not decided: each member's sidecar renews a Lease
-  of its own, which needs only the kind of permission it already has, rather than annotating its
-  own pod, which needs RBAC on pods and would let a compromised sidecar set the role label the
-  Services select on. The new-named replica that restores `spec.replicas` waits for the old member to go
+  serving out of the `<name>` Service. Instead each member's sidecar renews a Lease of its own
+  (decided 2026-12-20), and the operator sees an old primary back when its Lease is renewed again.
+  It needs only the kind of permission the sidecar already has, the instance's Role listing every
+  member's Lease by name (updated as members come and go); annotating its own pod was dropped, since
+  it needs RBAC on pods and would let a compromised sidecar set the role label the Services select
+  on. The new-named replica that restores `spec.replicas` waits for the old member to go
   (decided 2026-12-20), so the instance runs one replica short meanwhile. An old primary that never
   comes back (a node lost for good) keeps it short until an administrator acts: deleting the lost
   node's `Node` object lets the pod be recreated elsewhere, where storage allows it, and its sidecar
   then reaches the API server; with storage bound to the lost node, the old member must be removed
-  by hand.
+  by hand. Both are documented for users, with no field or annotation of their own (decided
+  2026-12-20), in step 3's write-up.
 - **A failure during an operation** (an upgrade, a seed, a backup): the operation is rolled back and
   a failed state recorded; the next reconcile tries again, up to five attempts in all, after which
   it stays failed until the spec it follows changes again (`spec.version` for an upgrade). In the
