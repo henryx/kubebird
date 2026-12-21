@@ -48,7 +48,7 @@ var replicationFirebirdVersion = func() string {
 type replicationInstance string
 
 // podName returns the primary's pod name.
-func (r replicationInstance) podName() string { return string(r) + "-0" }
+func (r replicationInstance) podName() string { return string(r) + "-0-0" }
 
 // sysdbaSecret returns the name of the generated SYSDBA Secret.
 func (r replicationInstance) sysdbaSecret() string { return string(r) + "-user-sysdba" }

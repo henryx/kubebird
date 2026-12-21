@@ -685,6 +685,22 @@ type InstanceStatus struct {
 	// +optional
 	FirebirdVersion string `json:"firebirdVersion,omitempty"`
 
+	// names is how the Instance's Firebird StatefulSets and their PVCs are
+	// named, decided once, on the first reconcile, and never changed:
+	// "Members", one StatefulSet per member named "<name>-<n>" with its
+	// own "<name>-<n>-data" (and "<name>-<n>-shadow") PVC, or "Legacy",
+	// for an Instance created by Kubebird 0.5.0 (told by its
+	// "<name>-primary" PVC): the "<name>" StatefulSet on "<name>-primary"
+	// (and "<name>-shadow").
+	// +optional
+	Names InstanceNames `json:"names,omitempty"`
+
+	// primaryMember is the name of the StatefulSet holding the primary
+	// role, whose pod every primary-side step (provisioning, users,
+	// backups, upgrades, replication) targets.
+	// +optional
+	PrimaryMember string `json:"primaryMember,omitempty"`
+
 	// upgrade tracks an upgrade of spec.version to a new Firebird major
 	// version while it's in progress; cleared once the Instance is Ready
 	// on the new version. A change within the same major version (e.g.
@@ -807,6 +823,20 @@ type ReplicaSeedTarget struct {
 	// +optional
 	Databases []string `json:"databases,omitempty"`
 }
+
+// InstanceNames is how an Instance's Firebird StatefulSets and PVCs are
+// named (see InstanceStatus.Names).
+// +kubebuilder:validation:Enum=Legacy;Members
+type InstanceNames string
+
+const (
+	// InstanceNamesMembers names each member "<name>-<n>", its PVCs
+	// "<name>-<n>-data" and "<name>-<n>-shadow".
+	InstanceNamesMembers InstanceNames = "Members"
+	// InstanceNamesLegacy keeps Kubebird 0.5.0's names: the "<name>"
+	// StatefulSet on "<name>-primary" and "<name>-shadow".
+	InstanceNamesLegacy InstanceNames = "Legacy"
+)
 
 // ReplicaState is how far a replica is in following the primary.
 // +kubebuilder:validation:Enum=Pending;Seeding;Streaming;Failed

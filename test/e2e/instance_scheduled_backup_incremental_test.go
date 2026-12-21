@@ -61,7 +61,7 @@ const (
 func instanceScheduledBackupIncrementalSpecs(version string) {
 	major, _, _ := strings.Cut(version, ".")
 	incrementalBackupInstanceName := "e2e-incremental-backup-" + major
-	incrementalBackupPodName := incrementalBackupInstanceName + "-0"
+	incrementalBackupPodName := incrementalBackupInstanceName + "-0-0"
 	incrementalBackupSecretName := incrementalBackupInstanceName + "-user-sysdba"
 	incrementalBackupCronJob := incrementalBackupInstanceName + "-backup-hour"
 

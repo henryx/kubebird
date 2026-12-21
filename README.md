@@ -259,9 +259,9 @@ With this CR, Kubebird can:
 - Deploy an instance of Firebird, in a StatefulSet mode using `image` and `version` specified, in whichever namespace the `Instance` itself is created in. The `firebird` container sets `allowPrivilegeEscalation: false` and a `RuntimeDefault` seccomp profile, satisfying the `baseline` Pod Security Standard; it does **not** run as non-root or drop capabilities, since the `firebirdsql/firebird` image's entrypoint needs root's full DAC override (e.g. to manage files owned by its own `firebird` user) whenever `FIREBIRD_ROOT_PASSWORD` is set, which Kubebird always does — so `Instance` pods can't satisfy the stricter `restricted` standard, and the namespace they run in must enforce `baseline` or looser.
 - Schedule the Firebird pods with `affinity` (a standard Kubernetes `Affinity`, copied as is into their pod spec; changing it restarts them), e.g. a pod anti-affinity spreading the primary and its replicas across nodes. Select on both `kubebird.github.io/instance: <name>` and `app.kubernetes.io/component: firebird`: the scheduled backup Jobs' pods carry the instance label too and, with a `local` backup destination, must run on the Firebird pod's node, so a *required* anti-affinity term selecting on the instance label alone leaves them `Pending`. The backup Jobs and the delete-time backup Pod don't get `affinity` themselves: they follow the Firebird pod's volumes.
 - Create a service for the instance. Default service type is `ClusterIP`, exposed on `service.port` (defaults to `3050`); the pod's container port is always `3050` regardless of this setting.
-- Define the PVC used for the instance's primary data (`storage.primary`), named `<instance-name>-primary`, with specified size and storage class. If storage class isn't specified, it uses the default storage class. Size must be a valid Kubernetes quantity (e.g. `3Gi`, `500Mi`); the CRD rejects anything else. This PVC isn't owned by the `Instance` (so it isn't garbage-collected alongside it), but Kubebird always deletes it itself when the `Instance` is deleted — see "Deleting an Instance" below.
+- Define the PVC used for the instance's primary data (`storage.primary`), named `<instance-name>-0-data` (`<instance-name>-primary` for an `Instance` created by Kubebird 0.5.0, see below), with specified size and storage class. If storage class isn't specified, it uses the default storage class. Size must be a valid Kubernetes quantity (e.g. `3Gi`, `500Mi`); the CRD rejects anything else. This PVC isn't owned by the `Instance` (so it isn't garbage-collected alongside it), but Kubebird always deletes it itself when the `Instance` is deleted — see "Deleting an Instance" below.
 - Optionally define a `<instance-name>-backup` PVC, mounted into the pod at `/var/lib/firebird/backup`, sized via `backup.destinations[].local.storage` — created only when `backup.enabled` is `true` *and* `backup.destinations` has a `local` entry (an `s3` entry adds a copy of every backup in an S3 bucket, or, without a `local` entry, takes its place; see "Copying backups to S3" below). `backup.backupOnDelete` (defaults to `true`) controls whether deleting the `Instance` runs one last backup into it first; setting it to `false` skips that final backup, but never affects whether the PVC itself is created or retained. `backup.compress` (defaults to `false`) gzips every scheduled `backup.retention` backup right after it's taken (or, when streamed to S3, on the fly); the delete-time `gbak` backups are never compressed. `backup.mode` picks how the scheduled backups are taken: `gbak` (`type: logical`, the default) or `nbackup` (`type: physical`), the latter optionally `incremental`. See "Backups" and "Restoring an Instance" below for what Kubebird does with it.
-- Declare a list of the databases managed by instance. Based by of the configuration, database can be instantiated in shadow mode; shadow files live on a second, separate PVC (`storage.shadow`, named `<instance-name>-shadow`), which is required if any database has `shadow: true`. Each database can also set `pageSize` (one of `4096`, `8192`, `16384`; defaults to `8192`), `charset` and `collation` (both default to `UTF8`).
+- Declare a list of the databases managed by instance. Based by of the configuration, database can be instantiated in shadow mode; shadow files live on a second, separate PVC (`storage.shadow`, named `<instance-name>-0-shadow`, or `<instance-name>-shadow` for an `Instance` created by Kubebird 0.5.0), which is required if any database has `shadow: true`. Each database can also set `pageSize` (one of `4096`, `8192`, `16384`; defaults to `8192`), `charset` and `collation` (both default to `UTF8`).
 - Register a Firebird alias for each database in `/opt/firebird/databases.conf` using a ConfigMap called `<instance-name>-aliases`, so clients can connect using that alias instead of the in-pod filesystem path. Uses `alias` if set, otherwise falls back to the database's own `name` (e.g. `instance.fdb`). Since this file replaces the image's own `databases.conf` rather than merging with it, Kubebird also adds a `security.db` alias for the instance's security database (`RemoteAccess = false`, so it's only reachable through the embedded/local connection Kubebird itself uses), which the image's default file would otherwise have provided.
 - Keep the security database (`securityN.fdb`, `N` being the Firebird major version) on the primary PVC (`/var/lib/firebird/data`) instead of the image's own ephemeral install directory, so it survives a pod restart. A `security-database-init` init container seeds it there — on every fresh primary PVC, since Kubebird always deletes the previous one on `Instance` deletion — before the `firebird` container starts, either restoring it from a backup or seeding the image's own default (see "Restoring an Instance" below); the `security.db` alias above and a `FIREBIRD_CONF_SecurityDatabase` environment variable both point the engine at this same relocated path.
 - Authentication is optional. `authentication` maps each Firebird user name to its credentials: the `sysdba` key configures SYSDBA itself, and any other key (a letter, then letters, digits or underscores, at most 31 characters) declares a regular user. Firebird user names are case-insensitive, so keys differing only in case are rejected. If a user's `secretRef` is specified, that Secret must already exist — Kubebird reads the password from its `password` key as-is (only adding the `kubebird.github.io/firebird-version` label described below) and fails reconciliation if it's missing, rather than creating it; if it isn't specified, Kubebird creates a `<instance-name>-user-<user>` secret (the user name lowercased, underscores turned into dashes, e.g. `<instance-name>-user-sysdba` or `<instance-name>-user-exampleuser`) with a random password if one doesn't already exist. For an `Instance` created by Kubebird 0.4.0 or earlier, whose generated SYSDBA secret is still named `<instance-name>-sysdba`, the new `<instance-name>-user-sysdba` secret is created with that secret's password, so SYSDBA's password doesn't change; the old secret is left in place and can be deleted afterwards. A generated secret has `username` (`SYSDBA`, or the user's key) and `password` keys, and Kubebird never deletes a user's secret, whether on its own or when the `Instance` is deleted — see "Deleting an Instance" below.
@@ -294,10 +294,10 @@ flowchart TD
     Kubebird -->|"1"| Secret["Secrets<br/>&lt;name&gt;-user-&lt;user&gt;"]
     Kubebird -->|"2"| CM["ConfigMap<br/>&lt;name&gt;-aliases"]
     Kubebird -->|"3"| Service["Service<br/>&lt;name&gt;"]
-    Kubebird -->|"4"| PVCPrimary["PVC<br/>&lt;name&gt;-primary"]
+    Kubebird -->|"4"| PVCPrimary["PVC<br/>&lt;name&gt;-0-data"]
     Kubebird -->|"5: optional"| PVCBackup["PVC<br/>&lt;name&gt;-backup"]
-    Kubebird -->|"6: optional"| PVCShadow["PVC<br/>&lt;name&gt;-shadow"]
-    Kubebird -->|"7"| STS["StatefulSet<br/>&lt;name&gt;"]
+    Kubebird -->|"6: optional"| PVCShadow["PVC<br/>&lt;name&gt;-0-shadow"]
+    Kubebird -->|"7"| STS["StatefulSet<br/>&lt;name&gt;-0"]
 
     Secret -.->|SYSDBA password| STS
     CM -.->|database aliases| STS
@@ -306,7 +306,7 @@ flowchart TD
     PVCBackup -.->|mounted by name| STS
     PVCShadow -.->|mounted by name| STS
 
-    STS -->|Kubernetes creates| Pod["Pod<br/>&lt;name&gt;-0"]
+    STS -->|Kubernetes creates| Pod["Pod<br/>&lt;name&gt;-0-0"]
 
     Kubebird -->|"8: waits for readiness"| Pod
     Kubebird -->|"9: creates the users and databases"| Pod
@@ -328,6 +328,13 @@ shadow `PVC` only exists when
 `storage.shadow` is set. Before the `firebird` container in that Pod starts, a `security-database-init`
 init container (mounting the primary PVC, plus the backup PVC too when it exists)
 seeds the security database onto it if it isn't already there — see above.
+
+The StatefulSet is the `Instance`'s first *member*, `<name>-0`, and its PVCs are named after it
+(`<name>-0-data`, `<name>-0-shadow`): members are numbered so that, with read-only replicas, the
+primary role can later move from one to another. An `Instance` created by Kubebird 0.5.0 keeps the
+names 0.5.0 gave it, the `<name>` StatefulSet (pod `<name>-0`) on `<name>-primary` and
+`<name>-shadow`, with nothing moved or restarted by the operator upgrade. `status.names` says which
+(`Members` or `Legacy`), and `status.primaryMember` names the StatefulSet holding the primary role.
 
 Kubebird also reacts to updates on an existing `Instance`:
 - Changing `spec.service.type`, `spec.service.port`, or `spec.version` reconciles the

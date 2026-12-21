@@ -32,7 +32,7 @@ import (
 
 const (
 	scheduledBackupInstanceName = "e2e-scheduled-backup"
-	scheduledBackupPodName      = scheduledBackupInstanceName + "-0"
+	scheduledBackupPodName      = scheduledBackupInstanceName + "-0-0"
 	scheduledBackupCronJob      = scheduledBackupInstanceName + "-backup-hour"
 	scheduledBackupDatabaseName = "scheduled.fdb"
 	// scheduledBackupDir mirrors scheduledBackupDir(backupFrequencyHour)

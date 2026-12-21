@@ -36,13 +36,13 @@ import (
 
 const (
 	s3InstanceName     = "e2e-s3-backup"
-	s3PodName          = s3InstanceName + "-0"
+	s3PodName          = s3InstanceName + "-0-0"
 	s3DatabaseName     = "s3.fdb"
 	s3UserKey          = "s3User"
 	s3UserSecret       = s3InstanceName + "-user-s3user"
 	s3SysdbaSecret     = s3InstanceName + "-user-sysdba"
 	s3CredentialSecret = s3InstanceName + "-s3-credentials"
-	s3PrimaryPVC       = s3InstanceName + "-primary"
+	s3PrimaryPVC       = s3InstanceName + "-0-data"
 	s3BackupPVC        = s3InstanceName + "-backup"
 	s3CronJob          = s3InstanceName + "-backup-hour"
 	s3Bucket           = "kubebird-e2e"
@@ -216,7 +216,7 @@ func s3Login(user, password, sql string) (string, error) {
 // s3LoginTo connects to instance's s3DatabaseName database through its own
 // server as user, returning isql's output.
 func s3LoginTo(instance, user, password, sql string) (string, error) {
-	cmd := exec.Command("kubectl", "exec", "-i", instance+"-0", "-n", namespace, "-c", firebirdContainer,
+	cmd := exec.Command("kubectl", "exec", "-i", instance+"-0-0", "-n", namespace, "-c", firebirdContainer,
 		"--", "isql", "-q", "-user", user, "-password", password, "localhost:/var/lib/firebird/data/"+s3DatabaseName)
 	cmd.Stdin = strings.NewReader("SET BAIL ON;\nSET LIST ON;\n" + sql + "\nQUIT;\n")
 	return utils.Run(cmd)
@@ -423,7 +423,7 @@ spec:
 
 const (
 	s3StreamingInstanceName = "e2e-s3-streaming"
-	s3StreamingPodName      = s3StreamingInstanceName + "-0"
+	s3StreamingPodName      = s3StreamingInstanceName + "-0-0"
 	s3StreamingCronJob      = s3StreamingInstanceName + "-backup-hour"
 	s3StreamingCredentials  = s3StreamingInstanceName + "-s3-credentials"
 
@@ -519,7 +519,7 @@ spec:
 			cmd := exec.Command("kubectl", "delete", "instance", s3StreamingInstanceName, "-n", namespace,
 				"--ignore-not-found", "--timeout=3m")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "pvc", s3StreamingInstanceName+"-primary", "-n", namespace,
+			cmd = exec.Command("kubectl", "delete", "pvc", s3StreamingInstanceName+"-0-data", "-n", namespace,
 				"--ignore-not-found")
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "secret", s3StreamingInstanceName+"-user-sysdba", userSecret,
@@ -653,7 +653,7 @@ spec:
 
 		It("should restore a database added after the first restore, restarting the pod once", func() {
 			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pvc", s3StreamingInstanceName+"-primary", "-n", namespace,
+				cmd := exec.Command("kubectl", "get", "pvc", s3StreamingInstanceName+"-0-data", "-n", namespace,
 					"-o", "name", "--ignore-not-found")
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())

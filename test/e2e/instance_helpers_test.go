@@ -148,10 +148,10 @@ func expectFirebirdVersionLabel(instanceName, podName, version string, extraObje
 
 		for _, obj := range append([]string{
 			"pod/" + podName,
-			"statefulset/" + instanceName,
+			"statefulset/" + instanceName + "-0",
 			"service/" + instanceName,
 			"configmap/" + instanceName + "-aliases",
-			"pvc/" + instanceName + "-primary",
+			"pvc/" + instanceName + "-0-data",
 			"pvc/" + instanceName + "-backup",
 			"secret/" + instanceName + "-user-sysdba",
 		}, extraObjects...) {

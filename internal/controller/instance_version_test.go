@@ -105,7 +105,7 @@ func TestMutateStatefulSetFirebirdVersionLabel(t *testing.T) {
 	c := versionTestClient(t, secret)
 	r := &InstanceReconciler{Client: c, Scheme: c.Scheme()}
 
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: instance.Name, Namespace: instance.Namespace}}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: primaryMemberName(instance), Namespace: instance.Namespace}}
 	if err := r.mutateStatefulSet(context.Background(), sts, instance); err != nil {
 		t.Fatal(err)
 	}

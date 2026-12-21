@@ -32,7 +32,7 @@ never committed and weren't kept; the findings below are what remains of them.
 | 2026-12-16 | Replica pods labelled with their version (8ed84d3); one primary restart per reseed (dd6d702); stale files removed on a full reseed (d5ac35b) |
 | 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0; shadows on every member, after their own Phase 0; fencing decided; five more open questions answered |
 | 2026-12-20 | Fencing's details decided (CoreDNS failures, the sidecar's identity and authentication, the old primary's return); its Phase 0 on Kind, which found a hanging replication volume stopping an async primary |
-| 2026-12-21 | That defect fixed: every access of the archive script to the replication volume bounded by `timeout`, e2e-tested on Kind against 4.0.3 and 5.0.4 |
+| 2026-12-21 | That defect fixed: every access of the archive script to the replication volume bounded by `timeout`, e2e-tested on Kind against 4.0.3 and 5.0.4; failover's step 1 started: explicit member PVCs, member names for new instances, a legacy instance moved by seeding then promoting; member names built |
 
 ## Starting point (2026-11-30)
 
@@ -945,6 +945,22 @@ the new primary, on fresh PVCs. So no legacy name survives once an instance has 
 failover only ever deals with new-named members. Enabling replicas on a legacy instance costs a seed
 (a primary hold, section 4) and a switchover. The shadow, which only the primary has today, goes to
 every member (see [Shadows on every member](#shadows-on-every-member-decided-2026-12-19)).
+
+Three details were decided on 2026-12-21, starting step 1. **Each member's PVCs are explicit**,
+`<name>-<n>-data` and `<name>-<n>-shadow`, created by the operator and never owner-referenced, like
+`<name>-primary` today, and deleted explicitly when a member is removed or the `Instance` deleted;
+rejected, `volumeClaimTemplates` as `<name>-replica` has them, which tie a promoted member's PVC to
+its StatefulSet's lifecycle and would need a retention-policy change before an old primary's PVC
+could be kept for manual recovery. **A new standalone `Instance` gets member names at once** (the
+`<name>-0` StatefulSet, pod `<name>-0-0`), as decided above, rather than 0.5.0's names until
+replicas are enabled, which would make every instance pay the move. **Enabling replicas on a legacy
+instance seeds, then promotes**: the new-named member is seeded as a read-only replica, then
+promoted online (`gfix -replica none`) and the role moved to it, exercising the promotion that
+failover will use; rejected, copying onto it during the seed's hold and starting it as the primary
+directly (no replica mode, but a path of its own that failover never uses). That makes the core of a
+switchover part of step 1. Built on 2026-12-21: the member names, `status.names` and
+`status.primaryMember` (see [reconcile-flow.md](reconcile-flow.md), section 2a); replicas are still
+the `<name>-replica` StatefulSet until the next part of step 1.
 
 **Trigger** (decided 2026-12-19). The operator promotes when the primary fails, with no request
 from the user; `spec.replication.promote: <pod>`, planned for a manual promotion, isn't part of it.

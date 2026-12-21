@@ -104,7 +104,7 @@ func statefulSetFirebirdVersion(sts *appsv1.StatefulSet) string {
 // status.upgrade.toVersion until the upgrade finishes.
 func (r *InstanceReconciler) reconcileMajorUpgrade(ctx context.Context, instance *kubebirdv1.Instance) (bool, error) {
 	sts := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, sts); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: primaryMemberName(instance), Namespace: instance.Namespace}, sts); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}

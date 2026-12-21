@@ -32,7 +32,7 @@ import (
 
 const (
 	usersInstanceName  = "e2e-users"
-	usersPodName       = usersInstanceName + "-0"
+	usersPodName       = usersInstanceName + "-0-0"
 	usersSysdbaSecret  = usersInstanceName + "-user-sysdba"
 	usersOwnerKey      = "exampleUser"
 	usersOwnerSecret   = usersInstanceName + "-user-exampleuser"
@@ -41,7 +41,7 @@ const (
 	usersOwnedDatabase = "owned.fdb"
 	usersPlainDatabase = "plain.fdb"
 	usersBackupPVC     = usersInstanceName + "-backup"
-	usersPrimaryPVC    = usersInstanceName + "-primary"
+	usersPrimaryPVC    = usersInstanceName + "-0-data"
 )
 
 // usersLogin connects to database through the instance's own server (a

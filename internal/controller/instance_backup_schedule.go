@@ -211,15 +211,6 @@ var backupFrequencies = []backupFrequency{
 	},
 }
 
-// firebirdPodName returns the name of the single Pod the instance's
-// StatefulSet manages, e.g. "test-0" — the target of this file's own
-// exec call (preparing a frequency's backup directory), the same
-// convention reconcileDatabases uses to exec isql into
-// it.
-func firebirdPodName(instance *kubebirdv1.Instance) string {
-	return instance.Name + "-0"
-}
-
 // scheduledBackupCronJobName returns the name of the CronJob that runs a
 // single spec.backup.retention frequency's scheduled backups, e.g.
 // "test-backup-hour".

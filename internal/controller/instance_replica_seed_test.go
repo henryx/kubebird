@@ -312,7 +312,7 @@ func TestMajorUpgradeForgetsReplicaSeed(t *testing.T) {
 	}
 	// The StatefulSet runs the new version already, so nothing is released.
 	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: instance.Name, Namespace: instance.Namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: primaryMemberName(instance), Namespace: instance.Namespace},
 		Spec: appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: containerName, Image: testImage + ":" + testFirebird5Version}},
 		}}},

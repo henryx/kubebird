@@ -1691,6 +1691,19 @@ spec:
                   warning when one is set and there is no error, otherwise a
                   description of what phase it's in (e.g. why it isn't Ready yet).
                 type: string
+              names:
+                description: |-
+                  names is how the Instance's Firebird StatefulSets and their PVCs are
+                  named, decided once, on the first reconcile, and never changed:
+                  "Members", one StatefulSet per member named "<name>-<n>" with its
+                  own "<name>-<n>-data" (and "<name>-<n>-shadow") PVC, or "Legacy",
+                  for an Instance created by Kubebird 0.5.0 (told by its
+                  "<name>-primary" PVC): the "<name>" StatefulSet on "<name>-primary"
+                  (and "<name>-shadow").
+                enum:
+                - Legacy
+                - Members
+                type: string
               phase:
                 description: |-
                   phase is a high-level summary of the Instance's lifecycle state:
@@ -1702,6 +1715,12 @@ spec:
                   replication.seed), which serves nothing until its server is ready
                   again, or "Deleting" while owned resources are being garbage
                   collected.
+                type: string
+              primaryMember:
+                description: |-
+                  primaryMember is the name of the StatefulSet holding the primary
+                  role, whose pod every primary-side step (provisioning, users,
+                  backups, upgrades, replication) targets.
                 type: string
               replicas:
                 description: |-

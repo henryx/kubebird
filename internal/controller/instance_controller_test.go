@@ -151,14 +151,14 @@ var _ = Describe("Instance Controller", func() {
 
 			By("creating a PVC named <instance>-primary for the primary data")
 			pvc := &corev1.PersistentVolumeClaim{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName + "-primary", Namespace: resourceNamespace}, pvc)).To(Succeed())
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName + "-0-data", Namespace: resourceNamespace}, pvc)).To(Succeed())
 			Expect(pvc.Spec.Resources.Requests[corev1.ResourceStorage]).To(Equal(apiresource.MustParse("3Gi")))
 			Expect(pvc.Labels).To(HaveKeyWithValue("kubebird.github.io/instance", resourceName))
 			Expect(pvc.OwnerReferences).To(BeEmpty(), "the PVC must not be owned by the Instance, so it isn't garbage-collected along with it")
 
 			By("creating the StatefulSet running Firebird")
 			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, typeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(typeNamespacedName), sts)).To(Succeed())
 			Expect(sts.Spec.Template.Spec.Containers).To(HaveLen(1))
 			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal(testImage + ":" + testVersion))
 			Expect(sts.Labels).To(HaveKeyWithValue("kubebird.github.io/instance", resourceName))
@@ -184,7 +184,7 @@ var _ = Describe("Instance Controller", func() {
 			}
 			Expect(primaryVolume).NotTo(BeNil())
 			Expect(primaryVolume.PersistentVolumeClaim).NotTo(BeNil())
-			Expect(primaryVolume.PersistentVolumeClaim.ClaimName).To(Equal(resourceName + "-primary"))
+			Expect(primaryVolume.PersistentVolumeClaim.ClaimName).To(Equal(resourceName + "-0-data"))
 
 			By("marking the instance as not yet Available")
 			updated := &kubebirdv1.Instance{}
@@ -215,7 +215,7 @@ var _ = Describe("Instance Controller", func() {
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, typeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(typeNamespacedName), sts)).To(Succeed())
 			hashBefore := sts.Spec.Template.Annotations["kubebird.github.io/sysdba-password-hash"]
 			Expect(hashBefore).NotTo(BeEmpty())
 
@@ -228,7 +228,7 @@ var _ = Describe("Instance Controller", func() {
 			By("reconciling again")
 			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(k8sClient.Get(ctx, typeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(typeNamespacedName), sts)).To(Succeed())
 
 			By("changing the pod template's password-hash annotation, so the StatefulSet controller restarts the pod")
 			Expect(sts.Spec.Template.Annotations["kubebird.github.io/sysdba-password-hash"]).
@@ -381,7 +381,7 @@ var _ = Describe("Instance Controller", func() {
 
 		It("blocks deletion until the Firebird pod stops, then releases the primary PVC but keeps the backup PVC", func() {
 			By("the primary and backup PVCs existing after the first reconcile")
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: backupResourceName + "-primary", Namespace: resourceNamespace},
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: backupResourceName + "-0-data", Namespace: resourceNamespace},
 				&corev1.PersistentVolumeClaim{})).To(Succeed())
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: backupResourceName + "-backup", Namespace: resourceNamespace},
 				&corev1.PersistentVolumeClaim{})).To(Succeed())
@@ -399,7 +399,7 @@ var _ = Describe("Instance Controller", func() {
 
 			By("removing the StatefulSet, simulating it already being cleaned up, so deletion proceeds without a real pod to exec into")
 			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, backupTypeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(backupTypeNamespacedName), sts)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, sts)).To(Succeed())
 
 			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: backupTypeNamespacedName})
@@ -408,7 +408,7 @@ var _ = Describe("Instance Controller", func() {
 
 			By("requesting deletion of the primary PVC, after backing it up since a local backup volume was configured")
 			primaryPVC := &corev1.PersistentVolumeClaim{}
-			err = k8sClient.Get(ctx, types.NamespacedName{Name: backupResourceName + "-primary", Namespace: resourceNamespace}, primaryPVC)
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: backupResourceName + "-0-data", Namespace: resourceNamespace}, primaryPVC)
 			if err == nil {
 				// The StorageObjectInUseProtection admission plugin adds a
 				// finalizer that only the (unrunning, in envtest)
@@ -455,7 +455,7 @@ var _ = Describe("Instance Controller", func() {
 
 			By("removing the StatefulSet, simulating it already being cleaned up, so deletion proceeds without a real pod to exec into")
 			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, backupTypeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(backupTypeNamespacedName), sts)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, sts)).To(Succeed())
 
 			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: backupTypeNamespacedName})
@@ -483,7 +483,7 @@ var _ = Describe("Instance Controller", func() {
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: backupTypeNamespacedName})
 			Expect(err).To(HaveOccurred())
 			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, backupTypeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(backupTypeNamespacedName), sts)).To(Succeed())
 			Expect(*sts.Spec.Replicas).To(Equal(int32(0)))
 
 			By("faking the StatefulSet still reporting its old pod, since nothing else updates status.replicas in envtest")
@@ -583,7 +583,7 @@ var _ = Describe("Instance Controller", func() {
 
 		It("releases the primary PVC in a single reconcile, without stopping the pod to back anything up first", func() {
 			By("the primary and backup PVCs existing after the first reconcile")
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: noBackupOnDeleteResourceName + "-primary", Namespace: resourceNamespace},
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: noBackupOnDeleteResourceName + "-0-data", Namespace: resourceNamespace},
 				&corev1.PersistentVolumeClaim{})).To(Succeed())
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: noBackupOnDeleteResourceName + "-backup", Namespace: resourceNamespace},
 				&corev1.PersistentVolumeClaim{})).To(Succeed())
@@ -605,7 +605,7 @@ var _ = Describe("Instance Controller", func() {
 
 			By("never scaling the StatefulSet down to back anything up")
 			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, noBackupOnDeleteNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(noBackupOnDeleteNamespacedName), sts)).To(Succeed())
 			Expect(*sts.Spec.Replicas).To(Equal(int32(1)))
 
 			By("never creating a database backup Pod")
@@ -614,7 +614,7 @@ var _ = Describe("Instance Controller", func() {
 
 			By("requesting deletion of the primary PVC despite backupOnDelete being false")
 			primaryPVC := &corev1.PersistentVolumeClaim{}
-			err = k8sClient.Get(ctx, types.NamespacedName{Name: noBackupOnDeleteResourceName + "-primary", Namespace: resourceNamespace}, primaryPVC)
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: noBackupOnDeleteResourceName + "-0-data", Namespace: resourceNamespace}, primaryPVC)
 			if err == nil {
 				// The StorageObjectInUseProtection admission plugin adds a
 				// finalizer that only the (unrunning, in envtest)
@@ -678,7 +678,7 @@ var _ = Describe("Instance Controller", func() {
 
 		It("releases the primary PVC in a single reconcile, without stopping the pod to back anything up first", func() {
 			By("the primary PVC existing after the first reconcile")
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: noBackupResourceName + "-primary", Namespace: resourceNamespace},
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: noBackupResourceName + "-0-data", Namespace: resourceNamespace},
 				&corev1.PersistentVolumeClaim{})).To(Succeed())
 
 			By("deleting the Instance before any database was ever provisioned")
@@ -693,7 +693,7 @@ var _ = Describe("Instance Controller", func() {
 
 			By("requesting deletion of the primary PVC even though backup was never enabled")
 			primaryPVC := &corev1.PersistentVolumeClaim{}
-			err = k8sClient.Get(ctx, types.NamespacedName{Name: noBackupResourceName + "-primary", Namespace: resourceNamespace}, primaryPVC)
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: noBackupResourceName + "-0-data", Namespace: resourceNamespace}, primaryPVC)
 			if err == nil {
 				// The StorageObjectInUseProtection admission plugin adds a
 				// finalizer that only the (unrunning, in envtest)
@@ -832,7 +832,7 @@ var _ = Describe("Instance Controller", func() {
 
 			By("faking the StatefulSet pod as ready and the database as already provisioned, since envtest never runs a real pod")
 			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, retentionTypeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(retentionTypeNamespacedName), sts)).To(Succeed())
 			sts.Status.Replicas = 1
 			sts.Status.ReadyReplicas = 1
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
@@ -856,7 +856,7 @@ var _ = Describe("Instance Controller", func() {
 			// fresh Instance of the same name. Likewise for the hourly
 			// backup CronJob an It may have created.
 			sts := &appsv1.StatefulSet{}
-			if err := k8sClient.Get(ctx, retentionTypeNamespacedName, sts); err == nil {
+			if err := k8sClient.Get(ctx, primaryMemberKey(retentionTypeNamespacedName), sts); err == nil {
 				Expect(k8sClient.Delete(ctx, sts)).To(Succeed())
 			}
 			cronJobName := types.NamespacedName{Name: retentionResourceName + "-backup-hour", Namespace: resourceNamespace}
@@ -1397,7 +1397,7 @@ var _ = Describe("Instance Controller", func() {
 
 		ctx := context.Background()
 		upgradeNamespacedName := types.NamespacedName{Name: upgradeResourceName, Namespace: resourceNamespace}
-		primaryPVCKey := types.NamespacedName{Name: upgradeResourceName + "-primary", Namespace: resourceNamespace}
+		primaryPVCKey := types.NamespacedName{Name: upgradeResourceName + "-0-data", Namespace: resourceNamespace}
 		var controllerReconciler *InstanceReconciler
 
 		reconcileOnce := func() (reconcile.Result, error) {
@@ -1411,7 +1411,7 @@ var _ = Describe("Instance Controller", func() {
 		}
 		statefulSetImage := func() string {
 			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, upgradeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(upgradeNamespacedName), sts)).To(Succeed())
 			return sts.Spec.Template.Spec.Containers[0].Image
 		}
 		getInstance := func() *kubebirdv1.Instance {
@@ -1461,14 +1461,14 @@ var _ = Describe("Instance Controller", func() {
 			// controller: remove what an It may have left behind, so the
 			// next It's Instance of the same name starts clean.
 			for _, obj := range []client.Object{
-				&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: upgradeResourceName, Namespace: resourceNamespace}},
-				&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: upgradeResourceName + "-0", Namespace: resourceNamespace}},
+				&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: upgradeResourceName + "-0", Namespace: resourceNamespace}},
+				&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: upgradeResourceName + "-0-0", Namespace: resourceNamespace}},
 				&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: upgradeResourceName + "-database-backup", Namespace: resourceNamespace}},
 				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: upgradeResourceName + "-user-sysdba", Namespace: resourceNamespace}},
 			} {
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, obj))).To(Succeed())
 			}
-			for _, name := range []string{upgradeResourceName + "-primary", upgradeResourceName + "-backup"} {
+			for _, name := range []string{upgradeResourceName + "-0-data", upgradeResourceName + "-backup"} {
 				pvc := &corev1.PersistentVolumeClaim{}
 				if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: resourceNamespace}, pvc); err == nil {
 					pvc.Finalizers = nil
@@ -1533,7 +1533,7 @@ var _ = Describe("Instance Controller", func() {
 			Expect(updated.Status.Error).To(BeEmpty())
 			Expect(updated.Status.Message).To(ContainSubstring("stopping the Firebird pod"))
 			sts := &appsv1.StatefulSet{}
-			Expect(k8sClient.Get(ctx, upgradeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(upgradeNamespacedName), sts)).To(Succeed())
 			Expect(*sts.Spec.Replicas).To(Equal(int32(0)))
 			Expect(statefulSetImage()).To(Equal(testImage+":"+upgradeFromVersion), "the old version must stay until it's backed up")
 
@@ -1570,7 +1570,7 @@ var _ = Describe("Instance Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(getInstance().Status.Upgrade.Stage).To(Equal(kubebirdv1.UpgradeStageRestoring))
 			Expect(statefulSetImage()).To(Equal(testImage + ":" + testFirebird5Version))
-			Expect(k8sClient.Get(ctx, upgradeNamespacedName, sts)).To(Succeed())
+			Expect(k8sClient.Get(ctx, primaryMemberKey(upgradeNamespacedName), sts)).To(Succeed())
 			Expect(*sts.Spec.Replicas).To(Equal(int32(1)))
 			Expect(sts.Spec.Template.Spec.InitContainers[0].Command[2]).To(ContainSubstring("security5.fdb"))
 			Expect(k8sClient.Get(ctx, primaryPVCKey, pvc)).To(Succeed())
@@ -1589,7 +1589,7 @@ var _ = Describe("Instance Controller", func() {
 			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      upgradeResourceName + "-0",
+					Name:      upgradeResourceName + "-0-0",
 					Namespace: resourceNamespace,
 					// Already detected, so reconcileFirebirdVersion
 					// needs no exec into this stand-in pod.
@@ -1610,3 +1610,9 @@ var _ = Describe("Instance Controller", func() {
 		})
 	})
 })
+
+// primaryMemberKey returns the key of the primary member's StatefulSet of
+// the Instance at key: a new Instance's member 0, "<name>-0".
+func primaryMemberKey(key types.NamespacedName) types.NamespacedName {
+	return types.NamespacedName{Name: key.Name + "-0", Namespace: key.Namespace}
+}

@@ -56,7 +56,7 @@ func instanceVersionUpgradeSpecs(versionUpgradeFromVersion, versionUpgradeToVers
 	toMajor, _, _ := strings.Cut(versionUpgradeToVersion, ".")
 	versionUpgradeInstanceName := fmt.Sprintf("e2e-version-upgrade-%s-%s", fromMajor, toMajor)
 	versionUpgradeSecretName := versionUpgradeInstanceName + "-user-sysdba"
-	versionUpgradePodName := versionUpgradeInstanceName + "-0"
+	versionUpgradePodName := versionUpgradeInstanceName + "-0-0"
 
 	manifest := func(version string) string {
 		return fmt.Sprintf(`

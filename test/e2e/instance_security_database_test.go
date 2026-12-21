@@ -38,9 +38,9 @@ const (
 	securityDBInstanceName = "e2e-security-db"
 	securityDBSecretName   = securityDBInstanceName + "-user-sysdba"
 	securityDBDatabaseName = "securitydb.fdb"
-	securityDBPrimaryPVC   = securityDBInstanceName + "-primary"
+	securityDBPrimaryPVC   = securityDBInstanceName + "-0-data"
 	securityDBBackupPVC    = securityDBInstanceName + "-backup"
-	securityDBPodName      = securityDBInstanceName + "-0"
+	securityDBPodName      = securityDBInstanceName + "-0-0"
 	securityDBAppDBPath    = "/var/lib/firebird/data/" + securityDBDatabaseName
 	securityDBMarkerUser   = "MARKERUSER"
 

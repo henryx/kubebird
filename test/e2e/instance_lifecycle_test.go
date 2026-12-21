@@ -34,9 +34,9 @@ const (
 	instanceName           = "e2e-instance"
 	instanceSecretName     = instanceName + "-user-sysdba"
 	instanceAliasesCMName  = instanceName + "-aliases"
-	instancePrimaryPVCName = instanceName + "-primary"
+	instancePrimaryPVCName = instanceName + "-0-data"
 	instanceBackupPVCName  = instanceName + "-backup"
-	instanceShadowPVCName  = instanceName + "-shadow"
+	instanceShadowPVCName  = instanceName + "-0-shadow"
 	instanceAliasName      = "enforced"
 )
 
@@ -145,7 +145,7 @@ spec:
 				g.Expect(output).To(ContainSubstring(instanceAliasName + " = /var/lib/firebird/data/shadowed.fdb"))
 			}).Should(Succeed())
 
-			By("creating PVCs named <instance>-primary, <instance>-backup and <instance>-shadow")
+			By("creating PVCs named <instance>-0-data, <instance>-backup and <instance>-0-shadow")
 			// Reconciled right after the ConfigMap and the Service, so not
 			// necessarily there yet.
 			Eventually(func(g Gomega) {
@@ -165,7 +165,7 @@ spec:
 
 			By("waiting for the StatefulSet's pod to become ready")
 			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "statefulset", instanceName, "-n", namespace,
+				cmd := exec.Command("kubectl", "get", "statefulset", instanceName+"-0", "-n", namespace,
 					"-o", "jsonpath={.status.readyReplicas}")
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -212,7 +212,7 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 
 			By("labelling the generated objects with the version the running server reports")
-			expectFirebirdVersionLabel(instanceName, instancePod(), firebirdVersion, "pvc/"+instanceName+"-shadow")
+			expectFirebirdVersionLabel(instanceName, instancePod(), firebirdVersion, "pvc/"+instanceName+"-0-shadow")
 		})
 
 		It("should provision a newly added database without disturbing existing ones", func() {
@@ -343,7 +343,7 @@ spec:
 			owned := [][2]string{
 				{"configmap", instanceAliasesCMName},
 				{"service", instanceName},
-				{"statefulset", instanceName},
+				{"statefulset", instanceName + "-0"},
 			}
 			for _, kindAndName := range owned {
 				kind, name := kindAndName[0], kindAndName[1]
@@ -465,7 +465,7 @@ spec:
 
 // instancePod returns the name of the e2e Instance's single StatefulSet pod.
 func instancePod() string {
-	return instanceName + "-0"
+	return instanceName + "-0-0"
 }
 
 // getInstanceCondition returns the status of one condition on the e2e Instance.

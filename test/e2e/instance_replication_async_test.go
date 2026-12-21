@@ -109,7 +109,7 @@ spec:
 			cmd := exec.Command("kubectl", "delete", "instance", asyncReplicationInstanceName,
 				"-n", namespace, "--ignore-not-found", "--timeout=2m")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "pvc", asyncReplicationInstanceName+"-primary", replicationPVC,
+			cmd = exec.Command("kubectl", "delete", "pvc", asyncReplicationInstanceName+"-0-data", replicationPVC,
 				repl.replicaPVC(0), repl.replicaPVC(1), "-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "secret", repl.sysdbaSecret(), "-n", namespace, "--ignore-not-found")

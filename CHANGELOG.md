@@ -105,6 +105,14 @@
 
 ### Changed
 
+- A new `Instance` runs its Firebird server as its first member: the `<name>-0` StatefulSet (pod
+  `<name>-0-0`) on the `<name>-0-data` PVC (and `<name>-0-shadow`), instead of the `<name>`
+  StatefulSet (pod `<name>-0`) on `<name>-primary` (and `<name>-shadow`), so that, with read-only
+  replicas, the primary role can later move between members. An `Instance` created by 0.5.0 keeps
+  its names, and nothing about it is moved or restarted by the upgrade. `status.names` (`Members` or
+  `Legacy`, decided once) and `status.primaryMember` (the StatefulSet holding the primary role)
+  record which. Scripts that address the pod or the PVCs by name need the new names for new
+  instances.
 - The manager now watches the Firebird pods of every `Instance`, with or without replicas, and the
   replica pods, reconciling an `Instance` as soon as one of its pods changes (e.g. the primary
   becoming ready, or a replica reaching its seed init container) instead of waiting for its

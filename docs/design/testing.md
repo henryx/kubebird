@@ -82,6 +82,7 @@ They run in this order:
 | Spec function | File |
 | --- | --- |
 | `instanceLifecycleSpecs()` | `instance_lifecycle_test.go` |
+| `instanceLegacyNamesSpecs()` | `instance_legacy_names_test.go` |
 | `instanceBackupOrphanSpecs()` | `instance_backup_orphan_test.go` |
 | `instanceTableRestoreSpecs()` | `instance_table_restore_test.go` |
 | `instanceVersionUpgradeSpecs("3.0.14", "4.0.3")`, `("4.0.3", "5.0.4")` | `instance_version_upgrade_test.go` |
@@ -169,6 +170,16 @@ file) must be restored from those `.fbk` backups, and the security database from
 the pod. Since the surviving Secret is reused as is rather than regenerated, the password read
 afterwards must equal the one captured just before deletion, and SYSDBA must authenticate with it
 against the restored database.
+
+## Legacy names
+
+`instanceLegacyNamesSpecs` stands in for an `Instance` created by Kubebird 0.5.0: it creates the
+`<name>-primary` PVC (0.5.0 creates it on the first reconcile) before applying an `Instance` with a
+shadowed database. The `Instance` must become `Ready` with both databases, `status.names` must be
+`Legacy` with `status.primaryMember` the `Instance`'s own name, and the `<name>` StatefulSet's pod
+`<name>-0` must mount `<name>-primary` and `<name>-shadow`, with no member `<name>-0` StatefulSet or
+`<name>-0-data`/`<name>-0-shadow` PVC. Deleting it must release both PVCs. Every other spec runs a
+new `Instance`, on member names (`<name>-0`, pod `<name>-0-0`, `<name>-0-data`).
 
 ## Delete and recreate
 

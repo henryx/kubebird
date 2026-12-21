@@ -12,9 +12,10 @@ and read-only replicas (11, [replication.md](replication.md)).
 
 The reconciler lives in `internal/controller/instance_controller.go`, with the resources it builds in
 `instance_resources.go` and database provisioning and backups in `instance_provision.go`; later
-features each have their own file, named in their section. `Reconcile` hands a deleted `Instance` to
-`reconcileDeletion` (sections 7 and 8) and every other one to `reconcileInstance`, which runs these
-steps in order:
+features each have their own file, named in their section. `Reconcile` first records how the
+`Instance`'s StatefulSets and PVCs are named (`reconcileNames`, section 2a), then hands a deleted
+`Instance` to `reconcileDeletion` (sections 7 and 8) and every other one to `reconcileInstance`, which
+runs these steps in order:
 
 | Order | Call | Section |
 | --- | --- | --- |
@@ -108,8 +109,10 @@ override. The image's entrypoint applies `FIREBIRD_ROOT_PASSWORD` by connecting 
 (`isql -user SYSDBA security.db`), so it follows the relocation too. The file is rebuilt from
 `spec.databases` on every reconcile, so removing a database also removes its alias.
 
-The PVCs are named `<name>-primary`, `<name>-backup` and `<name>-shadow`, and `reconcilePVC`, called
-by `reconcilePVCs`, creates each one if it's missing. The primary PVC is sized by
+The PVCs are the primary's data and shadow PVCs, named after its member (section 2a:
+`<name>-0-data` and `<name>-0-shadow`, or `<name>-primary` and `<name>-shadow` for an `Instance`
+created by 0.5.0), and `<name>-backup`; `reconcilePVC`, called by `reconcilePVCs`, creates each one if
+it's missing. The primary PVC is sized by
 `spec.storage.primary`. The backup PVC is sized by `spec.backup.destinations[].local.storage` and only
 exists with a local backup volume. The shadow PVC is sized by `spec.storage.shadow`, which is optional
 and only created and mounted when set. Once created, a PVC's size and class are effectively immutable,
@@ -123,6 +126,38 @@ claim name rather than through `spec.volumeClaimTemplates`. The primary PVC is m
 a `backup` volume is mounted at `/var/lib/firebird/backup`: the backup PVC with a local backup volume,
 an `emptyDir` with S3 only. The delete-time backup (section 8) writes into it, and so do scheduled
 backups, through the live server (see [scheduled-backups.md](scheduled-backups.md)).
+
+### 2a. Member names
+
+Each member of an `Instance`, primary or replica, is meant to be a single-pod StatefulSet named by
+position, so that a promotion moves the primary role rather than data (`replication-research.md`,
+section 6, "Promotion: design"; decided 2026-12-19). The primary is the first: a new `Instance` runs
+the `<name>-0` StatefulSet, pod `<name>-0-0`, on `<name>-0-data` (and `<name>-0-shadow`). An `Instance`
+created by Kubebird 0.5.0 keeps 0.5.0's names, the `<name>` StatefulSet, pod `<name>-0`, on
+`<name>-primary` (and `<name>-shadow`), while it stays standalone: StatefulSet names are immutable,
+and renaming a PVC means copying its data. (Replicas, today, are still the pods of one
+`<name>-replica` StatefulSet; section 11.)
+
+`reconcileNames` (`instance_members.go`) decides which, once, before anything else, deletion
+included: `Legacy` when the `<name>-primary` PVC 0.5.0 created exists, else `Members`, recorded in
+`status.names`, with the StatefulSet holding the primary role in `status.primaryMember`. Recording it
+means the choice never flips, e.g. when a legacy instance's major upgrade deletes and recreates
+`<name>-primary`; deciding it before `reconcileDeletion` means a legacy instance whose first reconcile
+under this operator is its deletion still backs up and releases its own PVCs. Every name comes from
+the helpers there (`primaryMemberName`, `firebirdPodName`, `primaryPVCName`, `shadowPVCName`,
+`memberName`), so no caller hardcodes either form; a member is legacy when its name is the `Instance`'s
+own. A member's StatefulSet selects its own pod alone, through a `kubebird.github.io/member` label in
+its selector and pod template, so several members' StatefulSets never select each other's pods; a
+legacy StatefulSet keeps the selector it was created with, since selectors are immutable.
+
+The `<name>` Service keeps its name whatever the layout, selecting on the role label (section 2).
+
+Covered by `TestMemberNames`, `TestReconcileNames` (both layouts, and the choice surviving the legacy
+PVC coming or going), `TestMutateStatefulSetMemberSelector` and `TestReconcileLegacyFirstSeenDeleting`,
+each seen failing against the behaviour broken on purpose, and by the e2e spec
+`instanceLegacyNamesSpecs`, which creates the `<name>-primary` PVC before applying the `Instance`, the
+way an operator upgrade finds one, and checks it runs and provisions under the legacy names, recorded
+as `Legacy`, with no member StatefulSet or PVC, and releases both PVCs once deleted.
 
 ### The Firebird container's security context
 

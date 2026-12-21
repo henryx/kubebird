@@ -284,6 +284,13 @@ var _ = Describe("Manager", Ordered, func() {
 		// cleanup on deletion.
 		instanceLifecycleSpecs()
 
+		// instanceLegacyNamesSpecs (test/e2e/instance_legacy_names_test.go)
+		// exercises an Instance created by Kubebird 0.5.0 keeping its names
+		// (the "<name>" StatefulSet on "<name>-primary" and "<name>-shadow")
+		// while standalone, recorded as Legacy, and releasing them on
+		// deletion.
+		instanceLegacyNamesSpecs()
+
 		// instanceBackupOrphanSpecs (test/e2e/instance_backup_orphan_test.go) exercises
 		// deleting and recreating an Instance under the same name with a
 		// changed spec.databases: a database dropped from the new

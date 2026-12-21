@@ -33,7 +33,7 @@ import (
 
 const (
 	concurrentBackupInstanceName = "e2e-concurrent-backup"
-	concurrentBackupPodName      = concurrentBackupInstanceName + "-0"
+	concurrentBackupPodName      = concurrentBackupInstanceName + "-0-0"
 	concurrentBackupSecretName   = concurrentBackupInstanceName + "-user-sysdba"
 	concurrentBackupDatabaseName = "concurrent.fdb"
 	concurrentBackupDBPath       = "/var/lib/firebird/data/" + concurrentBackupDatabaseName

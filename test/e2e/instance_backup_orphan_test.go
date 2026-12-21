@@ -160,7 +160,7 @@ spec:
 				g.Expect(message).To(Equal(warning))
 			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
-			podName := orphanInstanceName + "-0"
+			podName := orphanInstanceName + "-0-0"
 
 			By("restoring b.fdb from its backup rather than creating it empty")
 			cmd = exec.Command("kubectl", "exec", podName, "-n", namespace, "-c", firebirdContainer,

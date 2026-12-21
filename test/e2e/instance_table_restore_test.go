@@ -35,7 +35,7 @@ const (
 	tableRestoreSecretName   = tableRestoreInstanceName + "-user-sysdba"
 	tableRestoreDatabaseName = "tablerestore.fdb"
 	tableRestoreDBPath       = "/var/lib/firebird/data/" + tableRestoreDatabaseName
-	tableRestorePodName      = tableRestoreInstanceName + "-0"
+	tableRestorePodName      = tableRestoreInstanceName + "-0-0"
 )
 
 // instanceTableRestoreSpecs exercises that user data survives repeated

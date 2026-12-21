@@ -260,7 +260,7 @@ func replicationTestReconciler(t *testing.T, instance *kubebirdv1.Instance, objs
 
 func replicationTestStatefulSet(t *testing.T, r *InstanceReconciler, instance *kubebirdv1.Instance) *appsv1.StatefulSet {
 	t.Helper()
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: instance.Name, Namespace: instance.Namespace}}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: primaryMemberName(instance), Namespace: instance.Namespace}}
 	if err := r.mutateStatefulSet(context.Background(), sts, instance); err != nil {
 		t.Fatal(err)
 	}

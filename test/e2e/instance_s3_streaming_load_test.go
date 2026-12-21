@@ -36,7 +36,7 @@ import (
 
 const (
 	s3LoadInstanceName  = "e2e-s3-load"
-	s3LoadPodName       = s3LoadInstanceName + "-0"
+	s3LoadPodName       = s3LoadInstanceName + "-0-0"
 	s3LoadSysdbaSecret  = s3LoadInstanceName + "-user-sysdba"
 	s3LoadCredentials   = s3LoadInstanceName + "-s3-credentials"
 	s3LoadDatabaseName  = "load.fdb"
@@ -208,7 +208,7 @@ spec:
 			cmd := exec.Command("kubectl", "delete", "instance", s3LoadInstanceName, "-n", namespace,
 				"--ignore-not-found", "--timeout=3m")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "pvc", s3LoadInstanceName+"-primary", "-n", namespace, "--ignore-not-found")
+			cmd = exec.Command("kubectl", "delete", "pvc", s3LoadInstanceName+"-0-data", "-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "secret", s3LoadSysdbaSecret,
 				s3LoadCredentials, "-n", namespace, "--ignore-not-found")

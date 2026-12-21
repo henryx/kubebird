@@ -106,6 +106,12 @@ const (
 	roleLabelKey = "kubebird.github.io/role"
 	rolePrimary  = "primary"
 	roleReplica  = "replica"
+
+	// memberLabelKey names the member a pod belongs to, in its
+	// StatefulSet's selector, so each member's StatefulSet selects its own
+	// pod alone. A legacy instance's "<name>" StatefulSet, created before
+	// it, has none, and its selector is immutable.
+	memberLabelKey = "kubebird.github.io/member"
 )
 
 func labelsForInstance(name string) map[string]string {
@@ -158,18 +164,6 @@ func sysdbaSecretRefName(instance *kubebirdv1.Instance) string {
 // database aliases for the instance.
 func aliasesConfigMapName(instance *kubebirdv1.Instance) string {
 	return instance.Name + "-aliases"
-}
-
-// primaryPVCName returns the name of the PVC backing the instance's
-// primary data.
-func primaryPVCName(instance *kubebirdv1.Instance) string {
-	return instance.Name + "-" + primaryVolumeName
-}
-
-// shadowPVCName returns the name of the PVC backing the instance's
-// shadow databases.
-func shadowPVCName(instance *kubebirdv1.Instance) string {
-	return instance.Name + "-" + shadowVolumeName
 }
 
 // backupPVCName returns the name of the PVC staging backups for the
@@ -487,6 +481,9 @@ func (r *InstanceReconciler) mutateService(svc *corev1.Service, instance *kubebi
 // replication and a replica seed's hold.
 func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, instance *kubebirdv1.Instance) error {
 	labels := firebirdPodSelector(instance.Name)
+	if !legacyMember(instance, sts.Name) {
+		labels[memberLabelKey] = sts.Name
+	}
 	replicas := int32(1)
 
 	if sts.CreationTimestamp.IsZero() {

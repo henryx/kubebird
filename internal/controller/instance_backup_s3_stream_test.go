@@ -102,7 +102,7 @@ func TestMutateStatefulSetS3Streaming(t *testing.T) {
 	}
 	r := s3TestReconciler(t, sysdba)
 
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: instance.Name, Namespace: instance.Namespace}}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: primaryMemberName(instance), Namespace: instance.Namespace}}
 	if err := r.mutateStatefulSet(context.Background(), sts, instance); err != nil {
 		t.Fatal(err)
 	}

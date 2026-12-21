@@ -32,7 +32,7 @@ import (
 
 const (
 	inPlaceUpgradeInstanceName = "e2e-inplace-upgrade"
-	inPlaceUpgradePodName      = inPlaceUpgradeInstanceName + "-0"
+	inPlaceUpgradePodName      = inPlaceUpgradeInstanceName + "-0-0"
 	inPlaceUpgradeSecretName   = inPlaceUpgradeInstanceName + "-user-sysdba"
 	inPlaceUpgradeDatabaseName = "inplace.fdb"
 	inPlaceUpgradeDBPath       = "/var/lib/firebird/data/" + inPlaceUpgradeDatabaseName

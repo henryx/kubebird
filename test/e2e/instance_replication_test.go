@@ -32,7 +32,7 @@ import (
 
 const (
 	replicationInstanceName = "e2e-replication"
-	replicationPrimaryPVC   = replicationInstanceName + "-primary"
+	replicationPrimaryPVC   = replicationInstanceName + "-0-data"
 	replicationBackupPVC    = replicationInstanceName + "-backup"
 	// replicationUpgradeVersion is the version a 4.x Instance is upgraded to.
 	replicationUpgradeVersion = "5.0.4"
@@ -341,7 +341,7 @@ gbak -create -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "$1"`, 
 
 		It("should reseed a replica that missed the primary's changes", func() {
 			By("waiting for the primary to finish rolling out, since dropping a database changed its replication.conf")
-			cmd := exec.Command("kubectl", "rollout", "status", "statefulset", replicationInstanceName,
+			cmd := exec.Command("kubectl", "rollout", "status", "statefulset", replicationInstanceName+"-0",
 				"-n", namespace, "--timeout=5m")
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())

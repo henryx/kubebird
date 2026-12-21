@@ -157,6 +157,9 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, fmt.Errorf("failed to get Instance: %w", err)
 	}
 
+	if err := r.reconcileNames(ctx, instance); err != nil {
+		return ctrl.Result{}, err
+	}
 	if !instance.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.reconcileDeletion(ctx, instance)
 	}
@@ -238,7 +241,7 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 		return err
 	}
 
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: instance.Name, Namespace: instance.Namespace}}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: primaryMemberName(instance), Namespace: instance.Namespace}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sts, func() error {
 		return r.mutateStatefulSet(ctx, sts, instance)
 	}); err != nil {
@@ -432,7 +435,7 @@ func (r *InstanceReconciler) setDeletionMessage(ctx context.Context, instance *k
 // upgrading from (see reconcileMajorUpgrade), which also calls this.
 func (r *InstanceReconciler) backupDatabases(ctx context.Context, instance *kubebirdv1.Instance, version string) error {
 	sts := &appsv1.StatefulSet{}
-	err := r.Get(ctx, types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, sts)
+	err := r.Get(ctx, types.NamespacedName{Name: primaryMemberName(instance), Namespace: instance.Namespace}, sts)
 	switch {
 	case apierrors.IsNotFound(err):
 		logf.FromContext(ctx).Info("Skipping final backup: StatefulSet no longer exists", "name", instance.Name)

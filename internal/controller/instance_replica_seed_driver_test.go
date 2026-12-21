@@ -41,7 +41,7 @@ import (
 )
 
 const (
-	seedTestPrimaryPod = "test-0"
+	seedTestPrimaryPod = "test-0-0"
 	seedTestDatabaseB  = "b.fdb"
 )
 
