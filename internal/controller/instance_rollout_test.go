@@ -166,7 +166,11 @@ func TestOrderedVersionChange(t *testing.T) {
 		wantPrimary: testLatestVersion, wantR: testLatestVersion,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := primaryFirebirdVersion(tc.instance, tc.primary, tc.replica); got != tc.wantPrimary {
+			var replicas []*appsv1.StatefulSet
+			if tc.replica != nil {
+				replicas = []*appsv1.StatefulSet{tc.replica}
+			}
+			if got := primaryFirebirdVersion(tc.instance, tc.primary, replicas); got != tc.wantPrimary {
 				t.Errorf("primary version = %s, want %s", got, tc.wantPrimary)
 			}
 			if tc.replica == nil {
@@ -194,14 +198,14 @@ func TestMutateStatefulSetsOrderVersionChange(t *testing.T) {
 	instance := asyncTestInstance(2)
 	instance.Spec.Version = rolloutNew
 	instance.Status.Replication.SeedID = "seed"
-	replica := rolloutTestStatefulSet(instance, rolloutOld, 2, 2, true)
-	replica.Name, replica.Namespace = replicaServiceName(instance), instance.Namespace
+	replica := rolloutTestStatefulSet(instance, rolloutOld, 1, 1, true)
+	replica.Name, replica.Namespace = testReplicaMember, instance.Namespace
 	r := replicationTestReconciler(t, instance, replica)
 
 	// The primary, every container (replica-seed's included) on the old
 	// version, waits for the replicas.
 	primary := rolloutTestStatefulSet(instance, rolloutOld, 1, 1, true)
-	primary.Name, primary.Namespace = instance.Name, instance.Namespace
+	primary.Name, primary.Namespace = primaryMemberName(instance), instance.Namespace
 	if err := r.mutateStatefulSet(ctx, primary, instance); err != nil {
 		t.Fatal(err)
 	}
@@ -233,12 +237,12 @@ func TestMutateStatefulSetsOrderVersionChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	stored.Status.ObservedGeneration = stored.Generation
-	stored.Status.UpdatedReplicas = 2
+	stored.Status.UpdatedReplicas = 1
 	if err := r.Status().Update(ctx, stored); err != nil {
 		t.Fatal(err)
 	}
 	primary = rolloutTestStatefulSet(instance, rolloutOld, 1, 1, true)
-	primary.Name, primary.Namespace = instance.Name, instance.Namespace
+	primary.Name, primary.Namespace = primaryMemberName(instance), instance.Namespace
 	if err := r.mutateStatefulSet(ctx, primary, instance); err != nil {
 		t.Fatal(err)
 	}

@@ -1742,6 +1742,39 @@ spec:
                     format: int64
                     minimum: 0
                     type: integer
+                  promotion:
+                    description: |-
+                      promotion is the move of the primary role to a replica member in
+                      progress, if any. Today only enabling replicas on an Instance with
+                      Kubebird 0.5.0's names starts one: the first replica member, seeded
+                      while the old primary is held, becomes the primary, and the old one
+                      is removed, so the Instance moves onto member names.
+                    properties:
+                      databases:
+                        description: |-
+                          databases are the database files the promoted member holds, the
+                          security database included, each taken out of replica mode before
+                          its server starts as the primary.
+                        items:
+                          type: string
+                        type: array
+                      from:
+                        description: from is the member losing the primary role.
+                        type: string
+                      member:
+                        description: member is the replica member becoming the primary.
+                        type: string
+                      stage:
+                        description: stage is the step the promotion is at.
+                        enum:
+                        - Fencing
+                        - Promoting
+                        type: string
+                    required:
+                    - from
+                    - member
+                    - stage
+                    type: object
                   publishedDatabases:
                     description: |-
                       publishedDatabases lists the databases (the security database

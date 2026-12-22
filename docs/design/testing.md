@@ -90,6 +90,7 @@ They run in this order:
 | `instanceSecurityDatabaseSpecs()` | `instance_security_database_test.go` |
 | `instanceUserSpecs()` | `instance_users_test.go` |
 | `instanceReplicationSpecs()` | `instance_replication_test.go` |
+| `instanceLegacyMigrationSpecs()` | `instance_legacy_migration_test.go` |
 | `instanceAsyncReplicationSpecs()` | `instance_replication_async_test.go` |
 | `instanceScheduledBackupSpecs()` | `instance_scheduled_backup_test.go` |
 | `instanceScheduledBackupConcurrencySpecs()` | `instance_scheduled_backup_concurrency_test.go` |
@@ -181,6 +182,17 @@ shadowed database. The `Instance` must become `Ready` with both databases, `stat
 `<name>-0-data`/`<name>-0-shadow` PVC. Deleting it must release both PVCs. Every other spec runs a
 new `Instance`, on member names (`<name>-0`, pod `<name>-0-0`, `<name>-0-data`).
 
+`instanceLegacyMigrationSpecs` enables replicas on such an `Instance`, on `replicationFirebirdVersion`,
+with a shadowed database. Standalone, it must be `Ready` and `Legacy`, and a `MARKER` row is written
+on its `<name>-0` pod. Applied with `replicas: 2`, `status.names` must become `Members` with
+`<name>-0` the primary, both replicas must stream every database (`<name>-1` and `<name>-2`, seeded
+from the new primary), the phase must be `Ready` with no promotion left, the `<name>` StatefulSet
+and `<name>-primary`/`<name>-shadow` must be gone, and the new primary's pod must mount
+`<name>-0-data`. On it, the database must be out of replica mode, hold the row, carry its own shadow,
+take a new row and a new user (its security database promoted too), both reaching each replica, where
+the user must log in and the shadowed database have its own shadow. Deleting it must release every
+member's PVCs.
+
 ## Delete and recreate
 
 Three spec groups delete and recreate an `Instance` under the same name to check what the backup
@@ -249,9 +261,12 @@ removed from `spec.authentication` must no longer log in, while its Secret is ke
 the async spec (`replication_helpers_test.go`, methods of `replicationInstance`, the `Instance`'s
 name). After every seed it waits for the primary to answer before writing (`waitForPrimaryServing`).
 
-An `Instance` with `replicas: 1` and a regular user must get both its database and its security
-database published, then the replica seeded: `Streaming`, ready, holding both databases, and named
-for both in the primary's `replication.conf`. The replica's pod must not set
+An `Instance` with `replicas: 1`, a regular user and a `shadow: true` database (with
+`storage.shadow`) must get both its database and its security database published, then the replica
+seeded: `Streaming`, ready, holding both databases, and named for both in the primary's
+`replication.conf`. The replica must carry its own shadow of the database (`expectReplicaShadow`):
+listed in `RDB$FILES` through the replica's server, a non-empty file at the shadow path in its pod,
+on its own `<member>-shadow` PVC; the second replica too, once scaled to 2. The replica's pod must not set
 `FIREBIRD_ROOT_PASSWORD`, must be labelled `firebird-replica`, must have `RemoteAccess = true` in its
 `databases.conf` and a bound PVC, and the headless Service must exist with a ready endpoint behind
 `<name>-ro`. A table and a row created on the primary must be readable through `<name>-ro`, an insert
@@ -336,8 +351,9 @@ On a 4.x `Instance` only (the manifest has a local backup volume for it), the sp
 `5.0.4`. A replica must serve reads while the primary is stopped for the upgrade, and afterwards both
 replicas must be `Streaming` on `5.0.4` with every row and a new one. Finally `kubectl scale
 --replicas=0` must delete the `<name>-replication` Secret and `status.replication`, restart the
-primary's pod without the replication mount or its `replica-seed` init container, and delete the
-replica StatefulSet, its Services, ConfigMap and PVCs.
+primary's pod without the replication mount or its `replica-seed` init container, and delete both
+replica members' StatefulSets and PVCs (data and shadow), the `<name>-members` and `<name>-ro` Services and the
+ConfigMap.
 
 ## Async replication
 
@@ -376,8 +392,9 @@ primary's (`compareVersions` on `podVersion`), each replica pod's version label 
 (`podVersionLabel`), and afterwards both replicas must be streaming with the same `seedID` and every
 row. Scaling to 1 must delete the scaled-away replica's archive directory; the spec commits a row on
 every poll while waiting, since the archive command, which does the deleting, only runs when a
-segment is archived, and the kubelet refreshes the mounted replica list on its own schedule. Scaling
-to 0 must delete the replication PVC, the Secret, the replica StatefulSet and its PVC.
+segment is archived, and the kubelet refreshes the mounted replica list on its own schedule; the
+member scaled away must be deleted with its PVC. Scaling to 0 must delete the replication PVC, the
+Secret, the remaining replica member's StatefulSet and its PVC.
 
 The operator deliberately doesn't report failed archive commands, so when an async spec fails, it
 dumps everything a segment passes through (`dumpAsyncReplicationState`): the `Instance`'s status, the

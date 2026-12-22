@@ -59,11 +59,6 @@ const (
 	replicationVolumeName          = "replication"
 	replicationConfigAnnotationKey = "kubebird.github.io/replication-config-hash"
 
-	// replicaStatefulSetSuffix names the replicas' StatefulSet and its
-	// headless Service, "<name>-replica", whose pods are reached as
-	// "<name>-replica-<n>.<name>-replica.<namespace>.svc".
-	replicaStatefulSetSuffix = "-replica"
-
 	// replicationMinMajorVersion is the first Firebird major version with
 	// replication.
 	replicationMinMajorVersion = 4
@@ -101,15 +96,10 @@ func replicationSecretName(instance *kubebirdv1.Instance) string {
 	return instance.Name + "-replication"
 }
 
-// replicaServiceName returns the name of the replicas' StatefulSet and
-// headless Service.
-func replicaServiceName(instance *kubebirdv1.Instance) string {
-	return instance.Name + replicaStatefulSetSuffix
-}
-
-// replicaHost returns the host/port the primary reaches a replica pod on.
+// replicaHost returns the host/port the primary reaches a replica pod on,
+// through the members' headless Service.
 func replicaHost(instance *kubebirdv1.Instance, podName string) string {
-	return fmt.Sprintf("%s.%s.%s.svc/%d", podName, replicaServiceName(instance), instance.Namespace, firebirdPort)
+	return fmt.Sprintf("%s.%s.%s.svc/%d", podName, membersServiceName(instance), instance.Namespace, firebirdPort)
 }
 
 // replicatedDatabases returns the file names of the databases the primary

@@ -33,11 +33,20 @@
   holds, and restarting the pod whenever it changes. A SYSDBA password containing any of `@#"{}` (or
   leading/trailing spaces), which `replication.conf` can't hold, is refused. Scaling back to 0 removes the Secret and restarts the pod without it; the databases stay
   published, which is harmless. The manager's Role can now update and delete Secrets.
-- The replica pods: with `replicas` greater than 0, a `<name>-replica` StatefulSet runs that many
-  read-only Firebird servers, each with its own data PVC (sized by `replication.storage`, else
-  `storage.primary`, and deleted along with its replica), `spec.affinity`, a headless `<name>-replica`
+- Enabling `replicas` on an `Instance` created by Kubebird 0.5.0 moves it onto member names: the
+  first replica member, `<name>-0`, is seeded with the old primary held, which never serves again,
+  then promoted (its databases taken out of replica mode before it restarts as the primary); the
+  `<name>` StatefulSet is removed, `<name>-primary` and `<name>-shadow` are deleted once `<name>-0`
+  serves, and the replicas are seeded from it. Progress is in `status.replication.promotion`.
+- The replica pods: with `replicas` greater than 0, each replica is a member of the `Instance`, a
+  single-pod StatefulSet numbered after the primary's (`<name>-1`, pod `<name>-1-0`, ...), with its
+  own `<name>-<n>-data` PVC (sized by `replication.storage`, else `storage.primary`, and deleted
+  along with its replica and with the `Instance`), its own `<name>-<n>-shadow` PVC with
+  `storage.shadow`, holding a shadow of every `shadow: true` database that the seed creates on the
+  replica (a stale shadow file left by an earlier seed is removed first, since Firebird would take
+  it for the new copy's shadow), `spec.affinity`, a headless `<name>-members`
   Service the primary reaches them through, and a `<name>-ro` Service for clients
-  (`replication.service`). They don't set `FIREBIRD_ROOT_PASSWORD`, since SYSDBA's password will reach
+  (`replication.service`). A change to the replicas' pod template restarts them one at a time. They don't set `FIREBIRD_ROOT_PASSWORD`, since SYSDBA's password will reach
   them through the replicated security database. Each becomes ready, and joins `<name>-ro`, once
   seeded; `status.replication.replicas` lists every replica with its state (`Pending`, `Seeding`,
   `Streaming` or `Failed`), the databases it holds and a message. Scaling back to 0 deletes them and
@@ -108,7 +117,9 @@
 - A new `Instance` runs its Firebird server as its first member: the `<name>-0` StatefulSet (pod
   `<name>-0-0`) on the `<name>-0-data` PVC (and `<name>-0-shadow`), instead of the `<name>`
   StatefulSet (pod `<name>-0`) on `<name>-primary` (and `<name>-shadow`), so that, with read-only
-  replicas, the primary role can later move between members. An `Instance` created by 0.5.0 keeps
+  replicas, the primary role can later move between members: a member's StatefulSet selects its pod
+  by the instance and member labels alone, and is governed by the headless `<name>-members` Service,
+  whatever its role. An `Instance` created by 0.5.0 keeps
   its names, and nothing about it is moved or restarted by the upgrade. `status.names` (`Members` or
   `Legacy`, decided once) and `status.primaryMember` (the StatefulSet holding the primary role)
   record which. Scripts that address the pod or the PVCs by name need the new names for new

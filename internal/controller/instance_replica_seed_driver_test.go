@@ -226,7 +226,7 @@ func TestReplicaSeedFlow(t *testing.T) {
 	seedID := status.SeedID
 	if seedID == "" || status.Seed == nil || len(status.Seed.Replicas) != 1 ||
 		!slices.Equal(status.Seed.Replicas[0].Databases, []string{testSecurityDatabase4, seedTestDatabase}) {
-		t.Fatalf("seed = %q, %+v; want test-replica-0 with every database", seedID, status.Seed)
+		t.Fatalf("seed = %q, %+v; want test-1-0 with every database", seedID, status.Seed)
 	}
 	if status.Replicas[0].State != kubebirdv1.ReplicaStateSeeding {
 		t.Fatalf("replica state = %s, want Seeding", status.Replicas[0].State)
@@ -409,9 +409,14 @@ func TestCopySeedResumes(t *testing.T) {
 	writeFile(t, filepath.Join(seedDir, replicaSeedManifestName), "stale\n")
 
 	plan := seedCopy{namespace: resourceNamespace, primaryPod: seedTestPrimaryPod, seedID: seedTestID,
-		targets: []kubebirdv1.ReplicaSeedTarget{{Name: testReplica0, Databases: []string{testSecurityDatabase4, seedTestDatabase}}}}
+		targets:  []kubebirdv1.ReplicaSeedTarget{{Name: testReplica0, Databases: []string{testSecurityDatabase4, seedTestDatabase}}},
+		shadowed: []string{seedTestDatabase, seedTestDatabaseB}}
 	if err := env.r.copySeed(ctx, plan, map[string]*seedProgress{}); err != nil {
 		t.Fatal(err)
+	}
+	// Only the shadowed databases this target is copied.
+	if got := readFile(t, filepath.Join(seedDir, replicaSeedShadowsName)); got != seedTestDatabase {
+		t.Errorf("shadows = %q, want %s alone", got, seedTestDatabase)
 	}
 	if cats := env.commands(binCat + " "); len(cats) != 1 || !strings.HasSuffix(cats[0], testSecurityDatabase4) {
 		t.Errorf("relayed %v, want only the security database (a.fdb's copy is verified)", cats)
@@ -457,6 +462,7 @@ func TestCopySeedResumes(t *testing.T) {
 // TestStartReplicaSeedWaits checks no seed starts before the primary and
 // the replica pods are up, and the databases published.
 func TestStartReplicaSeedWaits(t *testing.T) {
+	const waitingToStart = "Waiting for the replica pod to start"
 	ctx := context.Background()
 	pending := kubebirdv1.ReplicaStatus{Name: testReplica0, State: kubebirdv1.ReplicaStatePending}
 
@@ -464,6 +470,7 @@ func TestStartReplicaSeedWaits(t *testing.T) {
 		mutate  func(*kubebirdv1.Instance)
 		sts     *appsv1.StatefulSet
 		pod     *corev1.Pod
+		member  *appsv1.StatefulSet // the replica's
 		message string
 	}{
 		"primary rolling out": {sts: rolledOutStatefulSet(false), pod: seedTestPod(testReplica0, seedPodHeld, false, "")},
@@ -484,8 +491,25 @@ func TestStartReplicaSeedWaits(t *testing.T) {
 			sts:    rolledOutStatefulSet(true), pod: seedTestPod(testReplica0, seedPodHeld, false, ""),
 		},
 		"replica pod not up": {sts: rolledOutStatefulSet(true), pod: seedTestPod(testReplica0, seedPodStarting, false, ""),
-			message: "Waiting for the replica pod to start"},
-		"replica pod missing": {sts: rolledOutStatefulSet(true), message: "Waiting for the replica pod to start"},
+			message: waitingToStart},
+		"replica pod missing": {sts: rolledOutStatefulSet(true), message: waitingToStart},
+		// Held on its member's old template (OnDelete), e.g. another
+		// release's: restarted by rollOutdatedReplicas first.
+		"replica pod outdated": {
+			sts:     rolledOutStatefulSet(true),
+			pod:     rolloutTestReplicaPod(testReplica0, rolloutCurrentRevision, false),
+			member:  rolloutTestStatefulSet(&kubebirdv1.Instance{}, rolloutOld, 1, 0, false),
+			message: waitingToStart,
+		},
+		"replica StatefulSet not caught up": {
+			sts: rolledOutStatefulSet(true),
+			pod: rolloutTestReplicaPod(testReplica0, rolloutUpdateRevision, false),
+			member: func() *appsv1.StatefulSet {
+				sts := rolloutTestStatefulSet(&kubebirdv1.Instance{}, rolloutOld, 1, 1, true)
+				sts.Status.ObservedGeneration = 1
+				return sts
+			}(),
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			instance := seedTestInstance([]string{seedTestDatabase}, pending)
@@ -495,6 +519,10 @@ func TestStartReplicaSeedWaits(t *testing.T) {
 			var objs []client.Object
 			if tc.pod != nil {
 				objs = append(objs, tc.pod)
+			}
+			if tc.member != nil {
+				tc.member.Name, tc.member.Namespace = podMember(instance, testReplica0), instance.Namespace
+				objs = append(objs, tc.member)
 			}
 			env := newSeedTestEnv(t, instance, []string{testReplica0}, objs...)
 			if err := env.r.reconcileReplicaSeed(ctx, instance, tc.sts); err != nil {
@@ -559,7 +587,7 @@ func TestFinishReplicaSeedAfterWindow(t *testing.T) {
 	status := instance.Status.Replication
 	if status.Seed != nil || status.Replicas[0].State != kubebirdv1.ReplicaStateStreaming ||
 		status.Replicas[1].State != kubebirdv1.ReplicaStateFailed || instance.Status.Replicas != 1 {
-		t.Fatalf("seed %+v, replicas %+v, status.replicas %d; want test-replica-0 streaming, -1 failed",
+		t.Fatalf("seed %+v, replicas %+v, status.replicas %d; want test-1-0 streaming, -1 failed",
 			status.Seed, status.Replicas, instance.Status.Replicas)
 	}
 	if !env.podExists(t, testReplica1) {
@@ -594,7 +622,7 @@ func TestFinishReleasedSeedKeepsFailedTarget(t *testing.T) {
 	if status.Seed != nil || status.Replicas[0].State != kubebirdv1.ReplicaStateStreaming ||
 		status.Replicas[1].State != kubebirdv1.ReplicaStateFailed || status.Replicas[1].Message != reason ||
 		instance.Status.Replicas != 1 {
-		t.Fatalf("seed %+v, replicas %+v, status.replicas %d; want test-replica-0 streaming, -1 still failed",
+		t.Fatalf("seed %+v, replicas %+v, status.replicas %d; want test-1-0 streaming, -1 still failed",
 			status.Seed, status.Replicas, instance.Status.Replicas)
 	}
 }
@@ -630,7 +658,7 @@ func TestReplicaSeedDropsScaledDownTargets(t *testing.T) {
 	env := newSeedTestEnv(t, instance, []string{testReplica0})
 	wantWaiting(t, env.r.reconcileReplicaSeed(ctx, instance, rolledOutStatefulSet(false)), "dropping a target")
 	if targets := instance.Status.Replication.Seed.Replicas; len(targets) != 1 || targets[0].Name != testReplica0 {
-		t.Errorf("targets = %+v, want test-replica-0 only", targets)
+		t.Errorf("targets = %+v, want test-1-0 only", targets)
 	}
 }
 
@@ -692,7 +720,7 @@ func TestMutateStatefulSetWithoutReplicaSeed(t *testing.T) {
 func TestReplicaStatefulSetSeedInitContainer(t *testing.T) {
 	instance := replicaTestInstance(1)
 	r := replicationTestReconciler(t, instance)
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: testReplicaSTS, Namespace: instance.Namespace}}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: testReplicaMember, Namespace: instance.Namespace}}
 	if err := r.mutateReplicaStatefulSet(sts, instance, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -853,8 +881,9 @@ func TestFindInstanceForPod(t *testing.T) {
 		pod  *corev1.Pod
 		want bool
 	}{
-		"firebird":    {pod: pod(firebirdPodSelector(testScheduleInstanceName)), want: true},
-		"replica":     {pod: pod(replicaPodSelector(testScheduleInstanceName)), want: true},
+		"firebird": {pod: pod(firebirdPodSelector(testScheduleInstanceName)), want: true},
+		"replica": {pod: pod(memberPodLabels(&kubebirdv1.Instance{ObjectMeta: metav1.ObjectMeta{Name: testScheduleInstanceName}},
+			testScheduleInstanceName+"-1", roleReplica)), want: true},
 		"backup job":  {pod: pod(labelsForInstance(testScheduleInstanceName))},
 		"unlabelled":  {pod: pod(nil)},
 		"other owner": {pod: pod(map[string]string{firebirdComponentLabelKey: firebirdComponentValue})},

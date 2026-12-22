@@ -57,9 +57,15 @@ func (r replicationInstance) sysdbaSecret() string { return string(r) + "-user-s
 // replication.conf.
 func (r replicationInstance) replicationSecret() string { return string(r) + "-replication" }
 
-// replicaSTS returns the name of the replicas' StatefulSet, which is also
-// their headless Service's.
-func (r replicationInstance) replicaSTS() string { return string(r) + "-replica" }
+// replicaMember returns the name of the n-th replica's member StatefulSet:
+// the primary is member 0, the replicas follow.
+func (r replicationInstance) replicaMember(n int) string { return fmt.Sprintf("%s-%d", r, n+1) }
+
+// membersService returns the name of the members' headless Service.
+func (r replicationInstance) membersService() string { return string(r) + "-members" }
+
+// replicaAliases returns the name of the replicas' databases.conf ConfigMap.
+func (r replicationInstance) replicaAliases() string { return string(r) + "-replica-aliases" }
 
 // roService returns the name of the replicas' read-only Service.
 func (r replicationInstance) roService() string { return string(r) + "-ro" }
@@ -70,19 +76,18 @@ func (r replicationInstance) roHost() string {
 }
 
 // replicaPVC returns the data PVC of the n-th replica.
-func (r replicationInstance) replicaPVC(n int) string {
-	return fmt.Sprintf("data-%s-%d", r.replicaSTS(), n)
-}
+func (r replicationInstance) replicaPVC(n int) string { return r.replicaMember(n) + "-data" }
+
+// replicaShadowPVC returns the shadow PVC of the n-th replica.
+func (r replicationInstance) replicaShadowPVC(n int) string { return r.replicaMember(n) + "-shadow" }
 
 // replicaPodName returns the n-th replica's pod name.
-func (r replicationInstance) replicaPodName(n int) string {
-	return fmt.Sprintf("%s-%d", r.replicaSTS(), n)
-}
+func (r replicationInstance) replicaPodName(n int) string { return r.replicaMember(n) + "-0" }
 
 // replicaHost returns the host/port the n-th replica is reached on,
-// through the headless Service.
+// through the members' headless Service.
 func (r replicationInstance) replicaHost(n int) string {
-	return fmt.Sprintf("%s.%s.%s.svc/3050", r.replicaPodName(n), r.replicaSTS(), namespace)
+	return fmt.Sprintf("%s.%s.%s.svc/3050", r.replicaPodName(n), r.membersService(), namespace)
 }
 
 // jsonPath returns a JSONPath of the Instance.
@@ -453,3 +458,26 @@ func timeline(events []readerEvent) string {
 // readerTime formats t like the controller's own log, in UTC to the
 // millisecond.
 func readerTime(t time.Time) string { return t.UTC().Format("15:04:05.000") }
+
+// expectReplicaShadow checks the n-th replica carries a shadow of its own of
+// database, which has shadow: true: listed in RDB$FILES, read through the
+// replica's server, and its file on the replica's own shadow PVC, mounted
+// at the primary's shadow path.
+func (r replicationInstance) expectReplicaShadow(n int, database string) {
+	By(fmt.Sprintf("giving replica %s a shadow of its own of %s", r.replicaPodName(n), database))
+	shadowPath := "/var/lib/firebird/shadow/" + database
+	Eventually(func(g Gomega) {
+		output := r.sql(g, r.replicaHost(n), database,
+			"SELECT TRIM(RDB$FILE_NAME) AS SHADOW_FILE FROM RDB$FILES WHERE RDB$SHADOW_NUMBER = 1;")
+		g.Expect(output).To(ContainSubstring(shadowPath))
+		cmd := exec.Command("kubectl", "exec", r.replicaPodName(n), "-n", namespace, "-c", firebirdContainer,
+			"--", "test", "-s", shadowPath)
+		_, err := utils.Run(cmd)
+		g.Expect(err).NotTo(HaveOccurred(), "the replica's shadow file is missing or empty")
+		cmd = exec.Command("kubectl", "get", "pod", r.replicaPodName(n), "-n", namespace,
+			"-o", "jsonpath={.spec.volumes[?(@.name=='shadow')].persistentVolumeClaim.claimName}")
+		output, err = utils.Run(cmd)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(output).To(Equal(r.replicaShadowPVC(n)))
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+}

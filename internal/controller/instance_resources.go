@@ -202,7 +202,8 @@ func backupOnDelete(instance *kubebirdv1.Instance) bool {
 // reconcilePVCs ensures the PVCs backing instance.Spec.Storage exist,
 // creating any that are missing.
 func (r *InstanceReconciler) reconcilePVCs(ctx context.Context, instance *kubebirdv1.Instance) error {
-	if err := r.reconcilePVC(ctx, instance, primaryPVCName(instance), instance.Spec.Storage.Primary); err != nil {
+	primary := primaryMemberName(instance)
+	if err := r.reconcileMemberPVC(ctx, instance, primary, primaryPVCName(instance), instance.Spec.Storage.Primary); err != nil {
 		return fmt.Errorf("failed to reconcile primary PVC: %w", err)
 	}
 	if vol := backupVolumeSpec(instance); vol != nil {
@@ -211,11 +212,23 @@ func (r *InstanceReconciler) reconcilePVCs(ctx context.Context, instance *kubebi
 		}
 	}
 	if instance.Spec.Storage.Shadow != nil {
-		if err := r.reconcilePVC(ctx, instance, shadowPVCName(instance), *instance.Spec.Storage.Shadow); err != nil {
+		if err := r.reconcileMemberPVC(ctx, instance, primary, shadowPVCName(instance), *instance.Spec.Storage.Shadow); err != nil {
 			return fmt.Errorf("failed to reconcile shadow PVC: %w", err)
 		}
 	}
 	return r.reconcileReplicationPVC(ctx, instance)
+}
+
+// reconcileMemberPVC is reconcilePVC for one of member's PVCs, labelled
+// with the member (memberLabelKey) so removeStaleMembers finds it, except a
+// legacy member's, whose PVCs predate the label.
+func (r *InstanceReconciler) reconcileMemberPVC(ctx context.Context, instance *kubebirdv1.Instance, member, name string,
+	vol kubebirdv1.StorageVolumeSpec) error {
+	labels := labelsForInstance(instance.Name)
+	if !legacyMember(instance, member) {
+		labels[memberLabelKey] = member
+	}
+	return r.createPVCIfMissing(ctx, instance, name, vol, corev1.ReadWriteOnce, labels)
 }
 
 // reconcilePVC ensures a single PVC exists, creating it from vol when it
@@ -235,6 +248,13 @@ func (r *InstanceReconciler) reconcilePVC(ctx context.Context, instance *kubebir
 // PVC requests: ReadWriteMany for the async mode's replication PVC.
 func (r *InstanceReconciler) reconcilePVCWithAccessMode(ctx context.Context, instance *kubebirdv1.Instance, name string,
 	vol kubebirdv1.StorageVolumeSpec, accessMode corev1.PersistentVolumeAccessMode) error {
+	return r.createPVCIfMissing(ctx, instance, name, vol, accessMode, labelsForInstance(instance.Name))
+}
+
+// createPVCIfMissing is reconcilePVCWithAccessMode with the labels a new
+// PVC gets (plus the version label).
+func (r *InstanceReconciler) createPVCIfMissing(ctx context.Context, instance *kubebirdv1.Instance, name string,
+	vol kubebirdv1.StorageVolumeSpec, accessMode corev1.PersistentVolumeAccessMode, labels map[string]string) error {
 	nsName := types.NamespacedName{Name: name, Namespace: instance.Namespace}
 	existing := &corev1.PersistentVolumeClaim{}
 	if err := r.Get(ctx, nsName, existing); err == nil {
@@ -250,7 +270,7 @@ func (r *InstanceReconciler) reconcilePVCWithAccessMode(ctx context.Context, ins
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: instance.Namespace,
-			Labels:    withFirebirdVersionLabel(instance, labelsForInstance(instance.Name)),
+			Labels:    withFirebirdVersionLabel(instance, labels),
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{accessMode},
@@ -480,14 +500,18 @@ func (r *InstanceReconciler) mutateService(svc *corev1.Service, instance *kubebi
 // then each feature adds its own part: the S3 restore, replication, async
 // replication and a replica seed's hold.
 func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.StatefulSet, instance *kubebirdv1.Instance) error {
-	labels := firebirdPodSelector(instance.Name)
-	if !legacyMember(instance, sts.Name) {
-		labels[memberLabelKey] = sts.Name
-	}
+	labels := memberSelector(instance, sts.Name)
 	replicas := int32(1)
 
 	if sts.CreationTimestamp.IsZero() {
 		sts.Spec.Selector = &metav1.LabelSelector{MatchLabels: labels}
+		// Immutable: a member's is role-neutral (see membersServiceName),
+		// a legacy instance's "<name>" StatefulSet keeps the "<name>"
+		// Service.
+		sts.Spec.ServiceName = instance.Name
+		if !legacyMember(instance, sts.Name) {
+			sts.Spec.ServiceName = membersServiceName(instance)
+		}
 	}
 
 	password, err := r.sysdbaPassword(ctx, instance)
@@ -502,9 +526,14 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 
 	sts.Labels = withFirebirdVersionLabel(instance, labels)
 	sts.Spec.Replicas = &replicas
-	sts.Spec.ServiceName = instance.Name
+	if sts.Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {
+		// A replica member promoted to primary has OnDelete (see
+		// mutateReplicaStatefulSet); the primary's pod restarts on its
+		// template changing.
+		sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType}
+	}
 	template := &sts.Spec.Template
-	template.Labels = withRole(labels, rolePrimary)
+	template.Labels = memberPodLabels(instance, sts.Name, rolePrimary)
 	// Forces a rolling recreate of the pod whenever the SYSDBA Secret's
 	// password changes: FIREBIRD_ROOT_PASSWORD (see firebirdContainer) is
 	// only resolved and applied by the image's entrypoint at container
@@ -588,6 +617,19 @@ func securityDatabaseInitContainer(instance *kubebirdv1.Instance, image string) 
 		mounts = append(mounts, corev1.VolumeMount{Name: backupVolumeName, MountPath: backupDataMountPath})
 	}
 	script := securityDatabaseInitScript(instance)
+	if !legacyMember(instance, primaryMemberName(instance)) {
+		// First: a member promoted to primary takes its databases out of
+		// replica mode before anything opens them (see
+		// startLegacyPromotion). Never on a legacy instance's "<name>"
+		// StatefulSet, whose template an operator upgrade mustn't change.
+		script = promoteDatabasesScript() + script
+		if instance.Spec.Storage.Shadow != nil {
+			// gfix -replica none attaches the database: one whose
+			// shadow file isn't there drops its shadow (confirmed
+			// against 4.0.3 and 5.0.4).
+			mounts = append(mounts, corev1.VolumeMount{Name: shadowVolumeName, MountPath: shadowDataMountPath})
+		}
+	}
 	if replicationEnabled(instance) {
 		script += securityDatabasePublishScript(instance) + replicationLogInitScript()
 		if asyncReplication(instance) {

@@ -118,7 +118,7 @@ func TestServiceManagerCommandKeepsPasswordSecret(t *testing.T) {
 const (
 	relayContainer      = "replica-seed"
 	relaySourcePod      = "test-0"
-	relayDestinationPod = "test-replica-0"
+	relayDestinationPod = "test-1-0"
 	relaySourceKey      = relaySourcePod + "/" + relayContainer
 	relayDestinationKey = relayDestinationPod + "/" + relayContainer
 	testCat             = "cat"
@@ -362,7 +362,7 @@ func TestExecRelay(t *testing.T) {
 			},
 		})
 		_, err := r.execRelay(ctx(t), src, dst, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "relay destination test-replica-0/replica-seed failed") ||
+		if err == nil || !strings.Contains(err.Error(), "relay destination test-1-0/replica-seed failed") ||
 			!strings.Contains(err.Error(), "No space left on device") {
 			t.Fatalf("execRelay = %v, want the destination's failure", err)
 		}

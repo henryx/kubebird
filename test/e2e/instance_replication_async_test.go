@@ -408,6 +408,15 @@ spec:
 				repl.expectStreaming(g, 1, securityDatabase, replicationDatabase)
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 
+			By("deleting the member scaled away, with its PVC")
+			Eventually(func(g Gomega) {
+				for _, object := range []string{"statefulset/" + repl.replicaMember(1), "pvc/" + repl.replicaPVC(1)} {
+					cmd := exec.Command("kubectl", "get", object, "-n", namespace)
+					_, err := utils.Run(cmd)
+					g.Expect(err).To(HaveOccurred(), "%s should be gone", object)
+				}
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
 			// The archive command reads the replica list from the mounted
 			// replication Secret, which the kubelet refreshes on its own
 			// schedule, and runs only when a segment is archived: commit
@@ -436,7 +445,7 @@ spec:
 			Eventually(func(g Gomega) {
 				for _, object := range []string{
 					"pvc/" + replicationPVC, "secret/" + repl.replicationSecret(),
-					"statefulset/" + repl.replicaSTS(), "pvc/" + repl.replicaPVC(0),
+					"statefulset/" + repl.replicaMember(0), "pvc/" + repl.replicaPVC(0),
 				} {
 					cmd := exec.Command("kubectl", "get", object, "-n", namespace)
 					_, err := utils.Run(cmd)

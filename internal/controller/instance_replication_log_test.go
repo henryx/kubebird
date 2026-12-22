@@ -66,14 +66,14 @@ func testReplicaLogHost(instance *kubebirdv1.Instance, name string) string {
 }
 
 func TestParseReplicationLog(t *testing.T) {
-	text := fmt.Sprintf(replicationLogDNSError, "test-replica-0.test-replica.default.svc") +
+	text := fmt.Sprintf(replicationLogDNSError, "test-1-0.test-members.default.svc") +
 		replicationLogWarning +
 		"\nhost (primary) Sat Dec  5 17:12:53 2026\n\tDatabase: /var/lib/firebird/data/b.fdb\n\tERROR: Something else went wrong\n" +
 		"\nhost (primary) Sat Dec  5 17:12:53 2026\n\tDatabase: /elsewhere/c.fdb\n\tERROR: Unable to complete network request to host \"x\".\n"
 	got := parseReplicationLog(text)
 	want := []replicationLogError{
-		{database: "test.fdb", host: "test-replica-0.test-replica.default.svc",
-			message: `Unable to complete network request to host "test-replica-0.test-replica.default.svc". ` +
+		{database: "test.fdb", host: "test-1-0.test-members.default.svc",
+			message: `Unable to complete network request to host "test-1-0.test-members.default.svc". ` +
 				"Failed to locate host machine. The specified name was not found in the hosts file or Domain Name Services."},
 		{database: streamingTestDatabaseB, message: "Something else went wrong"},
 		{host: "x", message: `Unable to complete network request to host "x".`},
@@ -145,7 +145,7 @@ func TestApplyReplicationLogErrors(t *testing.T) {
 
 	// Another host (a replica scaled away) and a Pending replica: nothing.
 	if applyReplicationLogErrors(instance, []replicationLogError{
-		{database: seedTestDatabase, host: "test-replica-7.test-replica.default.svc"},
+		{database: seedTestDatabase, host: "test-replica-7.test-members.default.svc"},
 		{database: seedTestDatabase, host: testReplicaLogHost(instance, testReplica2)},
 	}) {
 		t.Fatal("an unknown host or a Pending replica changed status")
@@ -418,7 +418,7 @@ func TestMissedChangesRestartPrimaryOnce(t *testing.T) {
 
 func TestDetachUnreachableReplicas(t *testing.T) {
 	ctx := context.Background()
-	const replica2, replica3 = "test-replica-2", "test-replica-3"
+	const replica2, replica3 = "test-3-0", "test-replica-3"
 	long := metav1.NewTime(time.Now().Add(-2 * replicaRejoinTimeout))
 	recent := metav1.Now()
 	failed := func(name string, at metav1.Time) kubebirdv1.ReplicaStatus {

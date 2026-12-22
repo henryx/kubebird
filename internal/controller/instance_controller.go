@@ -193,13 +193,14 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 // (reconcileScheduledBackups) — Kubernetes' own CronJob controller drives
 // each one's actual schedule from there, not Reconcile itself.
 func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *kubebirdv1.Instance) error {
-	if err := r.reconcileSysdbaSecret(ctx, instance); err != nil {
+	if err := r.reconcileSecrets(ctx, instance); err != nil {
 		return err
 	}
-	if err := r.reconcileRegularUserSecrets(ctx, instance); err != nil {
-		return err
-	}
-	if err := r.reconcileS3Secrets(ctx, instance); err != nil {
+
+	// A promotion takes over until the primary role has moved: nothing
+	// else may run against the old primary, held or gone, or the member
+	// being promoted.
+	if handled, err := r.reconcilePromotion(ctx, instance); handled || err != nil {
 		return err
 	}
 
@@ -269,10 +270,7 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 	}
 
 	if sts.Status.ReadyReplicas > 0 {
-		if err := r.reconcileScheduledBackups(ctx, instance); err != nil {
-			return err
-		}
-		if err := r.reconcileFirebirdVersion(ctx, instance); err != nil {
+		if err := r.reconcileOnceServing(ctx, instance, sts); err != nil {
 			return err
 		}
 	}
@@ -302,6 +300,32 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 		return err
 	}
 	return nil
+}
+
+// reconcileSecrets ensures SYSDBA's, the regular users' and the S3
+// destinations' Secrets.
+func (r *InstanceReconciler) reconcileSecrets(ctx context.Context, instance *kubebirdv1.Instance) error {
+	if err := r.reconcileSysdbaSecret(ctx, instance); err != nil {
+		return err
+	}
+	if err := r.reconcileRegularUserSecrets(ctx, instance); err != nil {
+		return err
+	}
+	return r.reconcileS3Secrets(ctx, instance)
+}
+
+// reconcileOnceServing runs the steps that need the primary's pod ready:
+// releasing the storage a move onto member names left (once the pod runs
+// its current template, the promoted member's), the scheduled backup
+// CronJobs, and the version label.
+func (r *InstanceReconciler) reconcileOnceServing(ctx context.Context, instance *kubebirdv1.Instance, sts *appsv1.StatefulSet) error {
+	if err := r.releaseLegacyStorage(ctx, instance, podTemplateRolledOut(sts)); err != nil {
+		return err
+	}
+	if err := r.reconcileScheduledBackups(ctx, instance); err != nil {
+		return err
+	}
+	return r.reconcileFirebirdVersion(ctx, instance)
 }
 
 // reconcileDeletion logs an Instance's deletion, reports status.phase as
@@ -351,6 +375,16 @@ func (r *InstanceReconciler) reconcileDeletion(ctx context.Context, instance *ku
 	}
 
 	if err := r.releasePrimaryAndShadowStorage(ctx, instance); err != nil {
+		return err
+	}
+	// Left by a move onto member names whose new primary never became
+	// ready.
+	if err := r.releaseLegacyStorage(ctx, instance, true); err != nil {
+		return err
+	}
+	// The replica members' PVCs, never owner-referenced, hold copies of
+	// the primary's databases only.
+	if err := r.removeStaleMembers(ctx, instance, nil); err != nil {
 		return err
 	}
 	if err := r.releaseReplicationStorage(ctx, instance); err != nil {

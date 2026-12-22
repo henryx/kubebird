@@ -774,6 +774,43 @@ type ReplicationStatus struct {
 	// a time, so no change is written while their versions differ.
 	// +optional
 	Rollout *ReplicaRollout `json:"rollout,omitempty"`
+
+	// promotion is the move of the primary role to a replica member in
+	// progress, if any. Today only enabling replicas on an Instance with
+	// Kubebird 0.5.0's names starts one: the first replica member, seeded
+	// while the old primary is held, becomes the primary, and the old one
+	// is removed, so the Instance moves onto member names.
+	// +optional
+	Promotion *Promotion `json:"promotion,omitempty"`
+}
+
+// PromotionStage is the step a promotion is at.
+// +kubebuilder:validation:Enum=Fencing;Promoting
+type PromotionStage string
+
+const (
+	// PromotionStageFencing removes the old primary's StatefulSet and
+	// waits for its pod to be gone, so it never serves again.
+	PromotionStageFencing PromotionStage = "Fencing"
+	// PromotionStagePromoting tells the promoted member which databases
+	// to take out of replica mode as it next starts, then moves the
+	// primary role to it.
+	PromotionStagePromoting PromotionStage = "Promoting"
+)
+
+// Promotion is a promotion of a replica member to primary in progress.
+type Promotion struct {
+	// member is the replica member becoming the primary.
+	Member string `json:"member"`
+	// from is the member losing the primary role.
+	From string `json:"from"`
+	// stage is the step the promotion is at.
+	Stage PromotionStage `json:"stage"`
+	// databases are the database files the promoted member holds, the
+	// security database included, each taken out of replica mode before
+	// its server starts as the primary.
+	// +optional
+	Databases []string `json:"databases,omitempty"`
 }
 
 // ReplicaRolloutStage is the step a rollout with sync replicas is at.

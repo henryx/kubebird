@@ -39,13 +39,23 @@ const (
 	seedTestID       = "0f4c2a"
 	seedTestSecurity = "security5.fdb"
 	seedTestDatabase = "a.fdb"
+
+	// seedTestDataDir and seedTestShadowDir are where seedScriptCommand
+	// moves the data and shadow paths, under its directory.
+	seedTestDataDir   = "data"
+	seedTestShadowDir = "shadow"
 )
 
 // seedScriptCommand returns the command running script under sh, with the
-// data path moved into dir, a fast poll, and stub gfix and chown on PATH
-// logging their arguments to dir/gfix.log and dir/chown.log. The gfix stub
-// fails -kill (as a copy whose shadow file is missing does), and also
-// -replica when STUB_FAIL_READ_ONLY is set.
+// data and shadow paths moved into dir, a fast poll, and stub gfix and
+// chown on PATH logging their arguments to dir/gfix.log and dir/chown.log,
+// and both with isql's to dir/calls.log. The gfix stub fails -kill (as a
+// copy whose shadow file is missing does), and also -replica when
+// STUB_FAIL_READ_ONLY is set. The isql stub appends its stdin to
+// dir/isql.stdin and creates the shadow file of the database it's given
+// (in dir/shadow) unless one is there already, which Firebird would take
+// for the shadow (confirmed against 4.0.3), failing instead when
+// STUB_FAIL_ISQL is set.
 func seedScriptCommand(t *testing.T, dir, script string, env ...string) *exec.Cmd {
 	t.Helper()
 	bin := filepath.Join(dir, "bin")
@@ -54,12 +64,20 @@ func seedScriptCommand(t *testing.T, dir, script string, env ...string) *exec.Cm
 	}
 	stubs := map[string]string{
 		binGfix: `echo "$@" >> "$STUB_DIR/gfix.log"
+echo "gfix $*" >> "$STUB_DIR/calls.log"
 case "$*" in
 *-kill*) exit 1 ;;
 *-replica*) [ -z "$STUB_FAIL_READ_ONLY" ] || { echo "gfix: I/O error" >&2; exit 1; } ;;
 esac
 `,
 		"chown": `echo "$@" >> "$STUB_DIR/chown.log"
+`,
+		binIsql: `echo "isql $*" >> "$STUB_DIR/calls.log"
+cat >> "$STUB_DIR/isql.stdin"
+[ -z "$STUB_FAIL_ISQL" ] || { echo "isql: failed" >&2; exit 1; }
+for last; do :; done
+# Like Firebird, an existing file at the shadow's path is taken for it.
+[ -e "$STUB_DIR/shadow/${last##*/}" ] || : > "$STUB_DIR/shadow/${last##*/}"
 `,
 	}
 	for name, body := range stubs {
@@ -68,11 +86,14 @@ esac
 		}
 	}
 	script = strings.NewReplacer(
-		primaryDataMountPath, filepath.Join(dir, "data"),
+		primaryDataMountPath, filepath.Join(dir, seedTestDataDir),
+		shadowDataMountPath, filepath.Join(dir, seedTestShadowDir),
 		fmt.Sprintf("sleep %d", replicaSeedPollSeconds), "sleep 0.05",
 	).Replace(script)
-	if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, sub := range []string{seedTestDataDir, seedTestShadowDir} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "STUB_DIR="+dir)
@@ -135,7 +156,7 @@ func exists(name string) bool {
 
 func TestPrimaryReplicaSeedScript(t *testing.T) {
 	dir := t.TempDir()
-	data := filepath.Join(dir, "data")
+	data := filepath.Join(dir, seedTestDataDir)
 	script := primaryReplicaSeedScript(seedTestID)
 
 	// Waits for its own marker, removing other seeds' markers first.
@@ -176,7 +197,7 @@ func TestPrimaryReplicaSeedScript(t *testing.T) {
 
 func TestReplicaSeedScript(t *testing.T) {
 	dir := t.TempDir()
-	data := filepath.Join(dir, "data")
+	data := filepath.Join(dir, seedTestDataDir)
 	seed := filepath.Join(data, replicaSeedDirName)
 	marker := filepath.Join(data, replicaSeededMarkerName)
 
@@ -227,9 +248,91 @@ func TestReplicaSeedScript(t *testing.T) {
 	}
 }
 
+// TestReplicaSeedScriptShadows checks a replica gives the databases
+// .shadows lists a shadow of its own: a fresh copy's stale shadow file
+// removed before it's installed, then, between gfix -kill and gfix
+// -replica read_only, an embedded CREATE SHADOW only when RDB$FILES has
+// none (the path quoted for both CREATE SHADOW and EXECUTE STATEMENT), the
+// file chowned; nothing for a database not listed; and a failed CREATE
+// SHADOW stopping the script before the database becomes a replica.
+func TestReplicaSeedScriptShadows(t *testing.T) {
+	const quoted = "o'k.fdb"
+	dir := t.TempDir()
+	data := filepath.Join(dir, seedTestDataDir)
+	shadow := filepath.Join(dir, seedTestShadowDir)
+	seed := filepath.Join(data, replicaSeedDirName)
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(shadow, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{seedTestDatabase, quoted, "b.fdb"} {
+		writeFile(t, filepath.Join(seed, name), "primary "+name)
+	}
+	writeFile(t, filepath.Join(shadow, seedTestDatabase), "stale shadow")
+	writeFile(t, filepath.Join(seed, replicaSeedShadowsName), seedTestDatabase+"\n"+quoted)
+	writeFile(t, filepath.Join(seed, replicaSeedManifestName), seedTestDatabase+"\n"+quoted+"\nb.fdb\n")
+
+	output, err := seedScriptCommand(t, dir, replicaSeedScript(false)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("seed script failed: %v: %s", err, output)
+	}
+	if got := readFile(t, filepath.Join(shadow, seedTestDatabase)); got != "" {
+		t.Errorf("shadow of %s = %q, want the one created, not the stale file", seedTestDatabase, got)
+	}
+	var want string
+	for _, name := range []string{seedTestDatabase, quoted} {
+		p := filepath.Join(data, name)
+		want += "gfix -user SYSDBA -kill " + p + "\nisql -q -user SYSDBA " + p + "\ngfix -user SYSDBA -replica read_only " + p + "\n"
+	}
+	p := filepath.Join(data, "b.fdb")
+	want += "gfix -user SYSDBA -kill " + p + "\ngfix -user SYSDBA -replica read_only " + p + "\n"
+	if got := readFile(t, filepath.Join(dir, "calls.log")); got != want {
+		t.Errorf("calls:\n%s\nwant\n%s", got, want)
+	}
+	stdin := readFile(t, filepath.Join(dir, "isql.stdin"))
+	for _, want := range []string{
+		"SET BAIL ON;",
+		"IF (NOT EXISTS(SELECT 1 FROM RDB$FILES WHERE RDB$SHADOW_NUMBER = 1)) THEN",
+		"EXECUTE STATEMENT 'CREATE SHADOW 1 ''" + filepath.Join(shadow, seedTestDatabase) + "''';",
+		"EXECUTE STATEMENT 'CREATE SHADOW 1 ''" + filepath.Join(shadow, "o''''k.fdb") + "''';",
+	} {
+		if !strings.Contains(stdin, want) {
+			t.Errorf("isql's input lacks %q:\n%s", want, stdin)
+		}
+	}
+	chowned := fileOwner + " " + filepath.Join(shadow, seedTestDatabase) + "\n"
+	if got := readFile(t, filepath.Join(dir, "chown.log")); !strings.Contains(got, chowned) {
+		t.Errorf("chown calls:\n%s\nwant the shadow file's too", got)
+	}
+
+	// A failed CREATE SHADOW stops the script before gfix -replica, and
+	// the next start creates it.
+	dir = t.TempDir()
+	seed = filepath.Join(dir, seedTestDataDir, replicaSeedDirName)
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(seed, seedTestDatabase), "primary a")
+	writeFile(t, filepath.Join(seed, replicaSeedShadowsName), seedTestDatabase)
+	writeFile(t, filepath.Join(seed, replicaSeedManifestName), seedTestDatabase+"\n")
+	output, err = seedScriptCommand(t, dir, replicaSeedScript(false), "STUB_FAIL_ISQL=1").CombinedOutput()
+	if err == nil || strings.Contains(readFile(t, filepath.Join(dir, "gfix.log")), "-replica") {
+		t.Fatalf("seed script = %v, gfix %q after a failed CREATE SHADOW; want a failure before -replica: %s",
+			err, readFile(t, filepath.Join(dir, "gfix.log")), output)
+	}
+	if output, err = seedScriptCommand(t, dir, replicaSeedScript(false)).CombinedOutput(); err != nil {
+		t.Fatalf("resumed seed script failed: %v: %s", err, output)
+	}
+	if !exists(filepath.Join(dir, seedTestShadowDir, seedTestDatabase)) || !exists(filepath.Join(dir, seedTestDataDir, replicaSeededMarkerName)) {
+		t.Error("the resumed seed didn't create the shadow or write the seeded marker")
+	}
+}
+
 func TestReplicaSeedScriptResumes(t *testing.T) {
 	dir := t.TempDir()
-	data := filepath.Join(dir, "data")
+	data := filepath.Join(dir, seedTestDataDir)
 	seed := filepath.Join(data, replicaSeedDirName)
 	if err := os.MkdirAll(seed, 0o755); err != nil {
 		t.Fatal(err)
@@ -274,7 +377,7 @@ func TestReplicaSeedScriptRefusesBadManifests(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			seed := filepath.Join(dir, "data", replicaSeedDirName)
+			seed := filepath.Join(dir, seedTestDataDir, replicaSeedDirName)
 			if err := os.MkdirAll(seed, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -283,7 +386,7 @@ func TestReplicaSeedScriptRefusesBadManifests(t *testing.T) {
 			if err == nil {
 				t.Fatalf("manifest %q accepted: %s", manifest, output)
 			}
-			if exists(filepath.Join(dir, "data", replicaSeededMarkerName)) {
+			if exists(filepath.Join(dir, seedTestDataDir, replicaSeededMarkerName)) {
 				t.Error("seeded marker written")
 			}
 		})

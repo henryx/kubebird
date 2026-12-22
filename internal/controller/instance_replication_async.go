@@ -178,12 +178,12 @@ var (
 	replicationReplicasPath      = path.Join(replicationAsyncDir, replicationReplicasKey)
 )
 
-// replicaPodNames returns the names of the replica pods spec.replicas
-// asks for, one per line, for replicationReplicasKey.
+// replicaPodNames returns the names of the replica members' pods
+// (replicaMemberPods), one per line, for replicationReplicasKey.
 func replicaPodNames(instance *kubebirdv1.Instance) string {
 	var b strings.Builder
-	for n := range instance.Spec.Replicas {
-		b.WriteString(replicaPodName(instance, n) + "\n")
+	for _, name := range replicaMemberPods(instance) {
+		b.WriteString(name + "\n")
 	}
 	return b.String()
 }

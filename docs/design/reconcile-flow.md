@@ -135,20 +135,32 @@ section 6, "Promotion: design"; decided 2026-12-19). The primary is the first: a
 the `<name>-0` StatefulSet, pod `<name>-0-0`, on `<name>-0-data` (and `<name>-0-shadow`). An `Instance`
 created by Kubebird 0.5.0 keeps 0.5.0's names, the `<name>` StatefulSet, pod `<name>-0`, on
 `<name>-primary` (and `<name>-shadow`), while it stays standalone: StatefulSet names are immutable,
-and renaming a PVC means copying its data. (Replicas, today, are still the pods of one
-`<name>-replica` StatefulSet; section 11.)
+and renaming a PVC means copying its data. The replicas are members too, `<name>-1`, `<name>-2`, ...
+(section 11, in [replication.md](replication.md)).
 
 `reconcileNames` (`instance_members.go`) decides which, once, before anything else, deletion
 included: `Legacy` when the `<name>-primary` PVC 0.5.0 created exists, else `Members`, recorded in
 `status.names`, with the StatefulSet holding the primary role in `status.primaryMember`. Recording it
 means the choice never flips, e.g. when a legacy instance's major upgrade deletes and recreates
 `<name>-primary`; deciding it before `reconcileDeletion` means a legacy instance whose first reconcile
-under this operator is its deletion still backs up and releases its own PVCs. Every name comes from
+under this operator is its deletion still backs up and releases its own PVCs. The one deliberate
+flip is enabling replicas on a legacy instance, which moves it onto member names, `<name>-0` promoted
+to primary and `<name>-primary`/`<name>-shadow` released (built on 2026-12-22, see "Moving a legacy
+Instance onto member names" in [replication.md](replication.md)). Every name comes from
 the helpers there (`primaryMemberName`, `firebirdPodName`, `primaryPVCName`, `shadowPVCName`,
 `memberName`), so no caller hardcodes either form; a member is legacy when its name is the `Instance`'s
 own. A member's StatefulSet selects its own pod alone, through a `kubebird.github.io/member` label in
 its selector and pod template, so several members' StatefulSets never select each other's pods; a
-legacy StatefulSet keeps the selector it was created with, since selectors are immutable.
+legacy StatefulSet keeps the selector it was created with, since selectors are immutable. The selector
+is the instance and member labels only (`memberSelector`), and the `serviceName` the headless
+`<name>-members` Service, set only on creation: both are immutable, and a promotion moves the role
+between members, so neither may depend on it (2026-12-22; the first `<name>-0` StatefulSets, made by
+the unreleased `:dev` image of 2026-12-21, keep the component label in their selector and `<name>` as
+their `serviceName`). The role's labels, `app.kubernetes.io/component` and `kubebird.github.io/role`,
+are in the pod template only (`memberPodLabels`), with `kubebird.github.io/server: firebird`, which
+the `<name>-members` Service selects on, but not in a legacy StatefulSet's, which stays as 0.5.0 made
+it. Member PVCs carry the member label too (`reconcileMemberPVC`), so replica members' PVCs can be
+found and deleted (`removeStaleMembers`).
 
 The `<name>` Service keeps its name whatever the layout, selecting on the role label (section 2).
 
@@ -597,8 +609,8 @@ brand-new one.
 
 `spec.affinity` is a standard `corev1.Affinity`, a full passthrough rather than a simplified
 anti-affinity field (a user decision). `mutateStatefulSet` copies it as is into the StatefulSet's pod
-template (a `DeepCopy`; nil clears it), so changing it restarts the pod, and the replica StatefulSet
-takes it too. Kubebird adds no terms of its own.
+template (a `DeepCopy`; nil clears it), so changing it restarts the pod, and each replica member's
+StatefulSet takes it too (its pods restarted one at a time, see [replication.md](replication.md)). Kubebird adds no terms of its own.
 
 It isn't applied to the scheduled backup Jobs, which keep their required pod affinity to the Firebird
 pod's node, or to the delete-time backup Pod. That has a consequence for anti-affinity: the scheduler

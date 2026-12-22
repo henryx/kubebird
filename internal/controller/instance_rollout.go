@@ -24,9 +24,6 @@ import (
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
@@ -120,19 +117,25 @@ func primaryRunsVersion(primary *appsv1.StatefulSet, version string) bool {
 }
 
 // replicasRunVersion reports whether every replica pod has been recreated
-// on version. The last one may still be starting: an async replica catches
-// up once it's back.
-func replicasRunVersion(replica *appsv1.StatefulSet, version string) bool {
-	return statefulSetFirebirdVersion(replica) == version &&
-		replica.Status.ObservedGeneration == replica.Generation &&
-		replica.Spec.Replicas != nil && replica.Status.UpdatedReplicas == *replica.Spec.Replicas
+// on version (replicas, one StatefulSet per replica member). The last one
+// may still be starting: an async replica catches up once it's back.
+func replicasRunVersion(replicas []*appsv1.StatefulSet, version string) bool {
+	for _, replica := range replicas {
+		if statefulSetFirebirdVersion(replica) != version ||
+			replica.Status.ObservedGeneration != replica.Generation ||
+			replica.Spec.Replicas == nil || replica.Status.UpdatedReplicas != *replica.Spec.Replicas {
+			return false
+		}
+	}
+	return true
 }
 
 // primaryFirebirdVersion returns the version the primary's StatefulSet
 // (primary, as currently stored) runs next: spec.version, unless it's an
-// upgrade the replicas haven't all been recreated on yet (replica, nil
-// when there's no replica StatefulSet), or a seed is running.
-func primaryFirebirdVersion(instance *kubebirdv1.Instance, primary, replica *appsv1.StatefulSet) string {
+// upgrade the replicas (one StatefulSet per replica member, none when
+// there's no replica member yet) haven't all been recreated on yet, or a
+// seed is running.
+func primaryFirebirdVersion(instance *kubebirdv1.Instance, primary *appsv1.StatefulSet, replicas []*appsv1.StatefulSet) string {
 	running := statefulSetFirebirdVersion(primary)
 	if rollout := replicaRollout(instance); rollout != nil {
 		return rollout.Version
@@ -148,13 +151,13 @@ func primaryFirebirdVersion(instance *kubebirdv1.Instance, primary, replica *app
 		return running
 	case cmp < 0:
 		return instance.Spec.Version
-	case replica == nil || replicasRunVersion(replica, instance.Spec.Version):
+	case replicasRunVersion(replicas, instance.Spec.Version):
 		return instance.Spec.Version
 	}
 	return running
 }
 
-// replicaFirebirdVersion returns the version the replicas' StatefulSet
+// replicaFirebirdVersion returns the version a replica member's StatefulSet
 // (replica, as currently stored) runs next: spec.version, unless it's a
 // downgrade the primary's pod (primary) doesn't run yet, or a seed is
 // running.
@@ -183,23 +186,19 @@ func replicaFirebirdVersion(instance *kubebirdv1.Instance, primary, replica *app
 	return running
 }
 
-// primaryFirebirdVersionFor is primaryFirebirdVersion reading the replicas'
-// StatefulSet from the cache, only when there are async replicas to order
-// the change with.
+// primaryFirebirdVersionFor is primaryFirebirdVersion reading the replica
+// members' StatefulSets from the cache, only when there are async replicas
+// to order the change with.
 func (r *InstanceReconciler) primaryFirebirdVersionFor(ctx context.Context, instance *kubebirdv1.Instance,
 	primary *appsv1.StatefulSet) (string, error) {
-	var replica *appsv1.StatefulSet
+	var replicas []*appsv1.StatefulSet
 	if _, ok := orderedVersionChange(instance, statefulSetFirebirdVersion(primary)); ok {
-		replica = &appsv1.StatefulSet{}
-		err := r.Get(ctx, client.ObjectKey{Name: replicaServiceName(instance), Namespace: instance.Namespace}, replica)
-		switch {
-		case apierrors.IsNotFound(err):
-			replica = nil
-		case err != nil:
-			return "", fmt.Errorf("failed to get replica StatefulSet: %w", err)
+		var err error
+		if replicas, err = r.replicaMemberStatefulSets(ctx, instance); err != nil {
+			return "", err
 		}
 	}
-	version := primaryFirebirdVersion(instance, primary, replica)
+	version := primaryFirebirdVersion(instance, primary, replicas)
 	if version != instance.Spec.Version {
 		logf.FromContext(ctx).Info("Keeping the primary StatefulSet on another Firebird version until the replicas can follow",
 			"version", version, "specVersion", instance.Spec.Version)
@@ -223,7 +222,7 @@ func (r *InstanceReconciler) primaryFirebirdVersionFor(ctx context.Context, inst
 //  1. Holding: the primary's template takes the new release and the new
 //     hold, the replicas' keeps the old one until the primary is held.
 //  2. Restarting: the replicas' template takes the new release, and
-//     restartReplicasForRollout restarts their pods.
+//     restartOutdatedReplicas restarts their pods.
 //  3. Releasing: the done marker is written; the rollout ends once the
 //     primary is ready.
 //
@@ -268,22 +267,24 @@ func replicaRollout(instance *kubebirdv1.Instance) *kubebirdv1.ReplicaRollout {
 // StatefulSet must move to another release of spec.version's major version
 // while a replica streams, or drives the one in progress (see the stages
 // above). A rollout to another version than spec.version (changed
-// meanwhile) starts over under a new hold. primary and replica are the two
-// StatefulSets.
+// meanwhile) starts over under a new hold. primary is the primary's
+// StatefulSet, replicas the replica members'.
 func (r *InstanceReconciler) reconcileVersionRollout(ctx context.Context, instance *kubebirdv1.Instance,
-	primary, replica *appsv1.StatefulSet) error {
+	primary *appsv1.StatefulSet, replicas []*appsv1.StatefulSet) error {
 	if asyncReplication(instance) || instance.Status.Replication == nil || instance.Status.Upgrade != nil {
 		return nil
 	}
 	status := instance.Status.Replication
 	rollout := status.Rollout
 	if rollout != nil && rollout.Version == instance.Spec.Version {
-		return r.driveVersionRollout(ctx, instance, replica)
+		return r.driveVersionRollout(ctx, instance, replicas)
 	}
 	if rollout == nil {
-		if replicaSeedInProgress(instance) ||
-			(!versionHoldNeeded(instance, statefulSetFirebirdVersion(primary)) &&
-				!versionHoldNeeded(instance, statefulSetFirebirdVersion(replica))) {
+		holdNeeded := versionHoldNeeded(instance, statefulSetFirebirdVersion(primary))
+		for _, replica := range replicas {
+			holdNeeded = holdNeeded || versionHoldNeeded(instance, statefulSetFirebirdVersion(replica))
+		}
+		if replicaSeedInProgress(instance) || !holdNeeded {
 			return nil
 		}
 	}
@@ -303,7 +304,8 @@ func (r *InstanceReconciler) reconcileVersionRollout(ctx context.Context, instan
 }
 
 // driveVersionRollout moves the rollout in progress on by one step.
-func (r *InstanceReconciler) driveVersionRollout(ctx context.Context, instance *kubebirdv1.Instance, replica *appsv1.StatefulSet) error {
+func (r *InstanceReconciler) driveVersionRollout(ctx context.Context, instance *kubebirdv1.Instance,
+	replicas []*appsv1.StatefulSet) error {
 	status := instance.Status.Replication
 	rollout := status.Rollout
 	pod, err := r.getPod(ctx, instance, firebirdPodName(instance))
@@ -326,7 +328,7 @@ func (r *InstanceReconciler) driveVersionRollout(ctx context.Context, instance *
 		return waiting("Restarting the replicas on Firebird %s", rollout.Version)
 
 	case kubebirdv1.ReplicaRolloutStageRestarting:
-		if msg, err := r.restartReplicasForRollout(ctx, instance, replica); err != nil || msg != "" {
+		if msg, err := r.restartOutdatedReplicas(ctx, instance, replicas, rollout.Version); err != nil || msg != "" {
 			if err != nil {
 				return err
 			}
@@ -358,50 +360,4 @@ func (r *InstanceReconciler) driveVersionRollout(ctx context.Context, instance *
 	}
 	logf.FromContext(ctx).Info("Rolled the primary and the replicas onto a Firebird version", "version", rollout.Version)
 	return nil
-}
-
-// restartReplicasForRollout restarts the replica pods not yet on the
-// replicas' StatefulSet's update revision, one at a time, highest ordinal
-// first, each once every streaming replica is ready again, returning what
-// it waits for ("" once every pod runs the update revision and every
-// streaming replica is ready). The StatefulSet controller's own rolling
-// update would stall behind an updated pod that's never ready, e.g. a
-// Failed replica, fenced out of "<name>-ro": only streaming replicas are
-// waited for. A deleted pod comes back on the update revision (the
-// partition is 0), even when the controller deletes it too.
-func (r *InstanceReconciler) restartReplicasForRollout(ctx context.Context, instance *kubebirdv1.Instance,
-	replica *appsv1.StatefulSet) (string, error) {
-	version := instance.Status.Replication.Rollout.Version
-	if replica == nil || statefulSetFirebirdVersion(replica) != version ||
-		replica.Status.ObservedGeneration != replica.Generation || replica.Status.UpdateRevision == "" {
-		return fmt.Sprintf("Waiting for the replica StatefulSet to take Firebird %s", version), nil
-	}
-	streaming := map[string]bool{}
-	for _, status := range instance.Status.Replication.Replicas {
-		streaming[status.Name] = status.State == kubebirdv1.ReplicaStateStreaming
-	}
-	var outdated *corev1.Pod
-	for n := range instance.Spec.Replicas {
-		name := replicaPodName(instance, n)
-		pod, err := r.getPod(ctx, instance, name)
-		if err != nil {
-			return "", err
-		}
-		switch {
-		case pod == nil || pod.DeletionTimestamp != nil:
-			return fmt.Sprintf("Waiting for replica %s to restart on Firebird %s", name, version), nil
-		case pod.Labels[appsv1.ControllerRevisionHashLabelKey] != replica.Status.UpdateRevision:
-			outdated = pod // the highest ordinal wins
-		case streaming[name] && !podReady(pod):
-			return fmt.Sprintf("Waiting for replica %s to serve on Firebird %s", name, version), nil
-		}
-	}
-	if outdated == nil {
-		return "", nil
-	}
-	if err := r.Delete(ctx, outdated, client.Preconditions{UID: &outdated.UID}); client.IgnoreNotFound(err) != nil {
-		return "", fmt.Errorf("failed to restart replica %s on Firebird %s: %w", outdated.Name, version, err)
-	}
-	logf.FromContext(ctx).Info("Restarted replica pod on a Firebird version", "pod", outdated.Name, "version", version)
-	return fmt.Sprintf("Restarting replica %s on Firebird %s", outdated.Name, version), nil
 }

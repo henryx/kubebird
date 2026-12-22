@@ -33,7 +33,7 @@ func TestRoleLabels(t *testing.T) {
 	r := replicationTestReconciler(t, instance)
 
 	primary := replicationTestStatefulSet(t, r, instance)
-	replica := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: testReplicaSTS, Namespace: instance.Namespace}}
+	replica := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: testReplicaMember, Namespace: instance.Namespace}}
 	if err := r.mutateReplicaStatefulSet(replica, instance, primary); err != nil {
 		t.Fatal(err)
 	}

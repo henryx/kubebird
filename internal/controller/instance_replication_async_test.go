@@ -45,7 +45,7 @@ const (
 )
 
 // asyncTestInstance returns an Instance with replicas in async mode,
-// test-replica-0 streaming every database.
+// test-1-0 streaming every database.
 func asyncTestInstance(replicas int32) *kubebirdv1.Instance {
 	instance := withReplicaStates(replicationTestInstance(replicas, streamingTestDatabaseA), map[string]kubebirdv1.ReplicaState{
 		testReplica0: kubebirdv1.ReplicaStateStreaming,

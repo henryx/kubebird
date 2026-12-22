@@ -79,28 +79,34 @@ order, each described in the sections below:
 
 | Step | What it does |
 | --- | --- |
-| `<name>-replica-aliases`, `<name>-replica`, `<name>-ro` | the replicas' `databases.conf` and both Services |
-| `fenceBeforeMajorChange` | fences `Failed` replicas before their StatefulSet moves to another major version, discarding the data of those whose pod isn't ready (see [version-upgrades.md](version-upgrades.md)) |
-| `mutateReplicaStatefulSet` | the replica pods |
-| `syncReplicaStatuses` | one `status.replication.replicas` entry per pod |
+| `<name>-replica-aliases`, `<name>-members`, `<name>-ro` | the replicas' `databases.conf` and both Services |
+| `syncReplicaStatuses` | one `status.replication.replicas` entry per replica member (`replicaMembers`) |
+| `removeStaleMembers` | the StatefulSets and PVCs of replica members scaled away |
+| `fenceBeforeMajorChange` | fences `Failed` replicas before their member's StatefulSet moves to another major version, discarding the data of those whose pod isn't ready (see [version-upgrades.md](version-upgrades.md)) |
+| `reconcileReplicaMembers` | each replica member's data PVC and StatefulSet (`mutateReplicaStatefulSet`) |
 | `reconcileReplicationLog`, `reconcileReplicaLogs` | missed changes, from the primary's log and (async) the replicas' own |
 | `fenceFailedReplicas`, `detachUnreachableReplicas` | take `Failed` replicas out of `<name>-ro`, and out of `replication.conf` after a while |
 | `dropReplicaDatabases` | databases dropped on the primary |
 | `labelReplicaVersions`, `reconcileVersionRollout` | version label and rollouts (see [reconcile-flow.md](reconcile-flow.md), step 6a, and [version-upgrades.md](version-upgrades.md)) |
+| `rollOutdatedReplicas` | restarts, one at a time, the replica pods left on an older pod template |
 | `reconcileReplicaSeed` | start or drive a seed |
 
 With `spec.replicas` at 0, `reconcileReplicas` instead stops any copy in progress and deletes the
 replica side (`deleteReplicaResources`).
+
+A promotion in progress (`status.replication.promotion`, see "Moving a legacy Instance onto member
+names" below) takes over `reconcileInstance` right after the Secrets, before anything else touches
+the old primary or the member being promoted.
 
 ### The primary: replication.conf
 
 `internal/controller/instance_replication.go`. The primary's replication is configured by
 `/opt/firebird/replication.conf`, which `replicationConfig` renders. In sync mode it has one
 `database = <path> { ... }` block per replicated database some replica holds, with one
-`sync_replica = SYSDBA:<password>@<pod>.<name>-replica.<namespace>.svc/3050:<path>` line per replica
+`sync_replica = SYSDBA:<password>@<pod>.<name>-members.<namespace>.svc/3050:<path>` line per replica
 receiving it. The databases are those `replicatedDatabases` returns: the relocated security database's
 file name, then every entry of `status.databases`, all in the primary's data directory; the replicas
-keep the same paths. Each replica is reached through the headless `<name>-replica` Service
+keep the same paths. Each replica is reached through the headless `<name>-members` Service
 (`replicaHost`; [replication-research.md](replication-research.md), section 3).
 
 Which replicas a database is sent to comes from `replicaTargets`. A `Streaming` replica receives the
@@ -151,23 +157,54 @@ and the init step go away, restarting the pod once. The databases stay published
 
 ### The replica pods
 
-`internal/controller/instance_replica.go`. While `spec.replicas` is greater than 0,
-`reconcileReplicas` (after `reconcilePublications`) keeps a `<name>-replica` StatefulSet
-(`mutateReplicaStatefulSet`) of that many read-only Firebird servers. Its pod management is
-`Parallel`, so a replica waits for its own seed rather than for the replicas before it. Each pod has
-its own PVC from a `data` volumeClaimTemplate, mounted at the primary's data path so every database
-keeps its path, sized by `replication.storage` or else `storage.primary`, with a
-`persistentVolumeClaimRetentionPolicy` of `Delete` on both deletion and scale-down, since a replica's
-data is only a copy of the primary's. The selector, the pod management policy and the claim
-templates are immutable, so they're only set when the StatefulSet is created: a later change to
-`replication.storage`, like one to `storage.primary`, doesn't resize anything. The pods are labelled
-`app.kubernetes.io/component: firebird-replica` (`replicaPodSelector`), so `firebirdPodSelector`
-(which the scheduled backups' pod affinity uses) never matches them, and `kubebird.github.io/role:
-replica` in their pod template (not the selector), which `<name>-ro` selects on
-(`replicaServiceSelector`) while the primary's `<name>` Service selects on `role: primary`; and
-nothing else in the controller lists pods or StatefulSets by `labelsForInstance` alone, so the
-replicas don't leak into existing flows. `spec.affinity` is copied into their pod template as into the
-primary's.
+`internal/controller/instance_replica.go`. While `spec.replicas` is greater than 0, each replica is a
+*member* of the `Instance` (see [reconcile-flow.md](reconcile-flow.md), section 2a), a single-pod
+StatefulSet of a read-only Firebird server, `<name>-<n>` (pod `<name>-<n>-0`), on its own
+`<name>-<n>-data` PVC, mounted at the primary's data path so every database keeps its path, sized by
+`replication.storage` or else `storage.primary`. One StatefulSet per member rather than one of
+`replicas` pods is failover's layout ([replication-research.md](replication-research.md), section 6,
+"Promotion: design"): roles follow pods, so a promotion only changes two members' templates. Built on
+2026-12-22, it replaced a `<name>-replica` StatefulSet with a `data` volumeClaimTemplate, never
+released.
+
+Which members are replicas is `replicaMembers`, recorded in `status.replication.replicas` (by pod
+name): the recorded ones, in order, the first `spec.replicas` of them, then new ones for the rest, each
+the lowest ordinal neither the primary nor another replica uses. So a new `Instance` gets `<name>-1`,
+`<name>-2`, ..., after its primary `<name>-0`; scaling down removes the replicas added last; and a
+replica's name never changes while it's one. The replication Secret, written earlier in the reconcile
+than `syncReplicaStatuses` records them, gets the same answer from the same status. A member's data
+PVC is explicit, created by the operator and never owner-referenced, like the primary's (decided
+2026-12-21): `removeStaleMembers` deletes the StatefulSet and PVCs of every member that is neither the
+primary nor a replica member, found by the `kubebird.github.io/member` label both carry (a StatefulSet
+only when the `Instance` controls it), and `reconcileDeletion` the same with no replica kept, since a
+replica's data is only a copy of the primary's. A member added back while its old PVC is still being
+deleted waits for it to go (`reconcileReplicaMembers`), since a pod can't start on a PVC being
+deleted.
+
+The selector and the `serviceName` are immutable, so they're only set when the StatefulSet is
+created, and neither depends on the role, which a promotion moves: the selector is the instance and
+member labels (`memberSelector`), the same for the primary's member, and `serviceName` is the headless
+`<name>-members` Service, which selects every member's pod through `kubebird.github.io/server:
+firebird`, a label of every member's pod template but a legacy `<name>` StatefulSet's (whose template
+is left as 0.5.0 made it). A later change to `replication.storage`, like one to `storage.primary`,
+doesn't resize anything. The pod template carries the role's labels (`memberPodLabels`):
+`app.kubernetes.io/component: firebird-replica`, so `firebirdPodSelector` (which the scheduled
+backups' pod affinity uses) never matches a replica, and `kubebird.github.io/role: replica`, which
+`<name>-ro` selects on (`replicaServiceSelector`) while the primary's `<name>` Service selects on
+`role: primary`; and nothing else in the controller lists pods or StatefulSets by `labelsForInstance`
+alone, so the replicas don't leak into existing flows. `spec.affinity` is copied into their pod
+template as into the primary's.
+
+A replica member's update strategy is `OnDelete`. A change to the replicas' pod template (e.g.
+`spec.affinity`, or an operator upgrade's scripts) reaches every member's StatefulSet at once, which,
+with the default rolling update, would restart every replica at once, where one StatefulSet of all
+the replicas restarted them one at a time. Instead `rollOutdatedReplicas` (after the rollout step)
+restarts the replica pods not on their StatefulSet's update revision itself, one at a time, the last
+member first, each once every streaming replica is ready again (`restartOutdatedReplicas`, which the
+rollout with sync replicas uses too). It doesn't run while a seed or a rollout does, which restart
+their replicas themselves, and never waits, so a replica that stays down doesn't hold up a seed of the
+others. As before, a sync replica restarted while the primary takes writes misses changes and is
+seeded again.
 
 The replica pods don't set `FIREBIRD_ROOT_PASSWORD`: the image's entrypoint exits 1 when it tries to
 change SYSDBA's password in a read-only replica security database (confirmed), and SYSDBA's password
@@ -180,19 +217,20 @@ probes are a user decision: a TCP liveness probe on port 3050, and a readiness p
 `replicaSeededMarker` (`/var/lib/firebird/data/.kubebird-replica-seeded`, written by seeding), so
 `<name>-ro` only routes to seeded replicas.
 
-Next to the StatefulSet, `reconcileReplicas` keeps three objects. The `<name>-replica-aliases`
+Next to the members, `reconcileReplicas` keeps three objects. The `<name>-replica-aliases`
 ConfigMap holds the replicas' `databases.conf` (`aliasesConfig(instance, true)`): the primary's
 aliases, but with the `security.db` alias at `RemoteAccess = true`, since `sync_replica` connects to
-a replica's security database remotely (confirmed: refused otherwise). The headless `<name>-replica`
-Service gives each replica pod the DNS name `replicaHost` renders, with `PublishNotReadyAddresses`,
+a replica's security database remotely (confirmed: refused otherwise). The headless `<name>-members`
+Service gives each member's pod the DNS name `replicaHost` renders, with `PublishNotReadyAddresses`,
 since a replica is reached while it's being seeded, before its readiness probe passes. And `<name>-ro`
 (`replication.service`) load-balances clients across the ready replicas.
 
-`syncReplicaStatuses` then keeps one `status.replication.replicas` entry per pod: a new pod's entry
-starts `Pending`, an existing entry keeps its state, and entries beyond the count are dropped.
-`status.replicas` follows the number of `Streaming` ones. At `spec.replicas: 0`,
-`deleteReplicaResources` deletes the StatefulSet, both Services and the ConfigMap (each looked up in
-the cache first), the StatefulSet taking its PVCs along, and sets `status.replicas` back to 0.
+`syncReplicaStatuses` keeps one `status.replication.replicas` entry per replica member's pod: a new
+member's entry starts `Pending`, an existing entry keeps its state, and entries beyond the count are
+dropped. `status.replicas` follows the number of `Streaming` ones. At `spec.replicas: 0`,
+`deleteReplicaResources` deletes every replica member's StatefulSet and PVCs (`removeStaleMembers`),
+both Services and the ConfigMap (each looked up in the cache first), and sets `status.replicas` back
+to 0.
 
 ### Seeding a replica
 
@@ -223,13 +261,39 @@ the primary. On a replica, `replicaSeedScript` goes straight on when `replicaSee
 (the operator removes it to seed the replica again). Otherwise it waits for the manifest,
 `.kubebird-seed/complete`, one file name per line, which the operator only writes once every copied
 `<file>.partial` matched the primary's checksum and was renamed. It refuses a name with a path or a
-leading dot, then, for each file: moves it into place, `chown firebird:firebird`, runs `gfix -kill`
-with its failure ignored (a copy whose shadow file is missing fails its first attach, which drops the
-shadow; confirmed against 4.0.3 and 5.0.4, and why replicas carry no shadow), and
-`gfix -replica read_only`. Finally it writes the seeded marker, holding the seed's ID copied from
+leading dot, then, for each file: removes the member's stale shadow file of that name when a fresh
+copy is there to install, moves the copy into place, `chown firebird:firebird`, runs `gfix -kill`
+with its failure ignored (the primary's shadow file isn't copied, and a copy whose shadow file is
+missing fails its first attach, which drops the shadow; confirmed against 4.0.3 and 5.0.4), gives the
+database a shadow of its own if `.kubebird-seed/.shadows` lists it (`replicaShadowFunction`, below),
+and `gfix -replica read_only`. Finally it writes the seeded marker, holding the seed's ID copied from
 `.kubebird-seed/.seed-id` (`replicaSeedIDName`) before the seed directory is removed, so the operator
 can tell a replica this seed installed from one seeded earlier. Every step can run again, so a
 container stopped midway resumes where it was.
+
+**Each member's own shadow** (built on 2026-12-22, as decided in
+[replication-research.md](replication-research.md), section 6, "Shadows on every member"). With
+`storage.shadow` set, each replica member gets its own `<name>-<n>-shadow` PVC, sized by it, mounted
+at the primary's shadow path in `replica-seed` and `firebird`, and released like the data PVC. The
+operator writes the databases with `shadow: true` among a target's (`replicaShadowedDatabases`) into
+`.kubebird-seed/.shadows` (`replicaSeedShadowsName`) with the seed's ID, as data rather than in the
+script, so a database's `shadow` setting never changes the replicas' pod template. For each,
+`replicaShadowFunction` pipes an embedded `CREATE SHADOW 1 '<path>'` into `isql`, inside an `EXECUTE
+BLOCK` that runs it only when `RDB$FILES` has no shadow 1, so a rerun doesn't fail with "Shadow 1
+already exists", then chowns the new file to `firebird`, since the embedded engine creates it as root.
+It must run before `gfix -replica read_only`, after which `CREATE SHADOW` is refused. Creating the
+shadow on the replica, rather than copying the primary's file, keeps the transfer and the primary's
+hold as they were.
+
+The stale file is removed before the copy is moved into place because the copy still names the
+shadow in `RDB$FILES` until `gfix -kill`, and its first attach takes any file at that path for its
+shadow: confirmed against 4.0.3 (2026-12-22), where a seed over a shadow file left by an earlier copy
+kept it, the replica then running on a shadow 500 rows behind (an activated copy of it held 500 rows
+of 1001). Removed first, a container stopped in between finds the copy not yet installed and starts
+again. The same Docker run, on 4.0.3 and 5.0.4, with the rendered script: the replica's server opens
+the database with its shadow in `RDB$FILES` (`MON$REPLICA_MODE` 1), the script runs again on an
+installed copy without error, and after `gfix -replica none` and an insert, an activated copy of the
+replica's shadow holds every row (1001), the new one included.
 
 `reconcileReplicaSeed` drives a seed, reading every step back from the pods so an operator restart
 resumes where it was. `startReplicaSeed` waits until the primary's ready pod runs its current template
@@ -546,7 +610,7 @@ separate connections: with several replicas, a run's databases can come from dif
 log doesn't name the pod. In sync mode that changes nothing; in async mode the replicas may lag by
 different amounts, which only matters as much as the databases of a run being taken in turn, each its
 own snapshot, already does. Pinning the backups to one replica (e.g. the highest-numbered one,
-through the headless `<name>-replica` Service) was considered on 2026-12-19 and left out.
+through the headless Service) was considered on 2026-12-19 and left out.
 
 A replica has no backup volume, so the server can't write the backup itself the way
 `-action_backup`'s `-bkp_file` has the primary do. `writeReplicaBackup` streams it instead: `gbak
@@ -590,12 +654,19 @@ without replicas, a seeding replica not changing the hash, a streaming one chang
 `reconcileReplicationSecret` (owner reference, deleted at 0), `reconcilePublications` without exec
 (the security database only recorded once rolled out, status cleared at 0), `forgetPublications`, and
 runs `securityDatabasePublishScript` under `sh` with a stub `isql` (embedded, no password, a failure
-stopping the script). `instance_replica_test.go` covers the replica StatefulSet (no
-`FIREBIRD_ROOT_PASSWORD`, probes, the claim template from `storage.primary` or `replication.storage`,
-immutable fields kept on update, affinity), the aliases (`RemoteAccess` true only for replicas), both
-Services, `reconcileReplicas` (statuses kept across scaling, everything deleted at 0; spec changes must
-be stored with `Update`, since the fake `Status().Update` reads the stored spec back), and runs
-`replicaSecurityDatabaseInitScript` under `sh`.
+stopping the script). `instance_replica_test.go` covers a replica member's StatefulSet (no
+`FIREBIRD_ROOT_PASSWORD`, probes, a role-neutral selector, `OnDelete`, the member's data PVC from
+`storage.primary` or `replication.storage`, labelled with its member and not owned, immutable fields
+kept on update, affinity), the aliases (`RemoteAccess` true only for replicas), both Services,
+`reconcileReplicas` (statuses kept across scaling, the member scaled away deleted with its PVC,
+everything deleted at 0 but the primary's PVC; spec changes must be stored with `Update`, since the
+fake `Status().Update` reads the stored spec back), `rollOutdatedReplicas` (one at a time, the last
+member first, waiting for a streaming one to be back and ready, nothing during a seed),
+`TestReconcileReplicaMembersWaitsForDeletedPVC`, and runs `replicaSecurityDatabaseInitScript` under
+`sh`. `instance_members_test.go` covers `replicaMembers` (order kept, the last dropped, the lowest free
+ordinal, never the primary's), `removeStaleMembers` (never the primary's, another Instance's, a
+StatefulSet the Instance doesn't control, or the backup PVC) and `TestDeletionReleasesReplicaMembers`;
+each was seen failing against the behaviour broken on purpose.
 
 `instance_replica_seed_test.go` runs both seed scripts under `sh` with stub `gfix` and `chown` and the
 data path moved into a temporary directory: waiting, stale markers, resuming after a failed `gfix`,
@@ -648,6 +719,63 @@ rules, and `Context("When validating spec.backup.source", ...)` the `source` def
 its refusal with `mode.type: physical`. The e2e specs `instanceReplicationSpecs` (sync) and `instanceAsyncReplicationSpecs` (async)
 run every flow above on Kind, including deleting a replica's pod under writes; what each checks is in
 [testing.md](testing.md).
+
+### Moving a legacy Instance onto member names
+
+`internal/controller/instance_promotion.go`. An `Instance` created by Kubebird 0.5.0
+(`status.names: Legacy`, see [reconcile-flow.md](reconcile-flow.md), section 2a) keeps 0.5.0's names
+only while standalone: enabling replicas moves it onto member names, seeding a replica member and
+then promoting it, as decided on 2026-12-21 ([replication-research.md](replication-research.md),
+section 6). Built on 2026-12-22.
+
+1. **One member, seeded.** While `legacyMigration` (replicas enabled, names still `Legacy`),
+   `replicaMembers` asks for a single replica member whatever `spec.replicas` says. The legacy
+   primary has no ordinal, so it's `<name>-0`. It's seeded like any replica, with the primary held.
+2. **The primary stays held.** Once the member holds its copy and is ready, `driveReplicaSeed` calls
+   `startLegacyPromotion` instead of writing the primary's done marker: the primary, stopped since
+   the copy started, holds nothing the copy lacks, so no change can be lost, in sync or async mode,
+   and nothing needs fencing. It records `status.replication.promotion` (`member`, `from`, the
+   databases copied, stage `Fencing`) and clears the seed. The downtime is the seed's hold, which
+   enabling replicas costs anyway, plus the promoted member's restart.
+3. **`Fencing`.** `reconcilePromotion` deletes the legacy `<name>` StatefulSet (only one the
+   `Instance` controls) and waits for its pod to be gone.
+4. **`Promoting`.** Through the member's running replica server's pod, it writes the databases to
+   promote to `.kubebird-promote` on its data volume (`promoteListScript`), then, in one status
+   update, makes the member `status.primaryMember`, sets `status.names` to `Members`, drops the
+   member's replica entry and `status.replication.seedID` (else the new primary's template would hold
+   it for a done marker its volume never had), and clears the promotion.
+5. **Restart as the primary.** The next reconcile renders the member's StatefulSet as the primary's
+   (`mutateStatefulSet`, which also switches it from the replicas' `OnDelete` to `RollingUpdate`), so
+   its pod restarts with the primary's template. `promoteDatabasesScript`, first in its
+   `security-database-init` init container (on every member's template, never a legacy
+   StatefulSet's, whose template an operator upgrade mustn't change), runs an embedded
+   `gfix -replica none` on each listed database, then removes the replica's seeded marker and the
+   list. Every step can run again: `gfix -replica none` on a database out of replica mode succeeds.
+   The init container mounts the member's shadow volume (with `storage.shadow`), which it otherwise
+   doesn't need: `gfix -replica none` attaches the database, and one whose shadow file it can't see
+   drops its shadow, gfix failing but leaving the database out of replica mode, so the next start
+   succeeds with no shadow (found by e2e, then confirmed against 4.0.3 and 5.0.4 on 2026-12-22).
+6. **Release.** Once the new primary is ready on its current template, `releaseLegacyStorage` deletes
+   `<name>-primary` and `<name>-shadow` (only with names `Members`, and only PVCs labelled with this
+   `Instance`); deleting the `Instance` does too, should its new primary never become ready. The
+   other replicas are then seeded from the new primary as new members, `<name>-1` on, a second hold
+   of the primary. Seeding them with `<name>-0` in the first seed would save it in sync mode, where
+   replicas follow a promoted primary (Phase 0 of 2026-12-19), but not in async mode, where their
+   apply state would need resetting; one path for both modes was kept.
+
+**Offline, not online** (Phase 0, 2026-12-22, against 4.0.3 and 5.0.4, in Docker containers laid out
+like a replica pod). The plan was `gfix -replica none` through the running replica's server. Over
+`localhost`, it fails with "lock time-out on wait transaction, object ... is in use" while any other
+attachment to the database is open, such as a client reading through `<name>-ro`, and it always fails
+for the security database, which the server keeps attached. With the server stopped, an embedded
+`gfix -replica none` succeeds on both, twice in a row; ownership is kept; the server then starts as a
+primary (the security database without `RemoteAccess`), takes inserts and `CREATE USER`, the new user
+logs in, and `RDB$DEFAULT` stays published. Since the role's labels live in the pod template, the
+member restarts to take the role anyway, so doing it offline costs nothing.
+
+Not handled: the member's pod scheduled on a node other than the backup PVC's, with node-bound
+storage. The new primary mounts the backup volume, which the legacy primary had, so a
+`ReadWriteOnce` backup PVC on node-local storage keeps it `Pending`. Failover has the same problem.
 
 ### Not done yet
 

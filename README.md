@@ -268,7 +268,7 @@ With this CR, Kubebird can:
 - Create each regular user in the security database once the Firebird pod is ready, through the server's Services API (`fbsvcmgr`), so it works on an `Instance` with no databases too. Changing a regular user's secret applies the new password on the running server, without restarting the pod (unlike SYSDBA's, see below); a password changed by other means is only put back the next time the secret changes. Removing a user from `authentication` deletes it from the security database; Kubebird only ever deletes users it created itself (recorded in `status.users`), never ones created by other means.
 - Create each database as its `owner`: `sysdba` (the default) or a regular user declared in `authentication`, spelled exactly as its key. The database is created, and restored from its backup after a delete/recreate or an upgrade, as that user, so it's owned by it and the user has full rights on it. Firebird can't change a database's owner afterwards, so `owner` can't be set, changed or removed on a database already declared; to change it, remove the database and add it again (which drops it), or delete and recreate the `Instance` with the new owner, which restores it from its backup as the new owner.
 - Label every object it creates (PVCs, Service, StatefulSet, the aliases ConfigMap, the user secrets, the scheduled backup CronJobs with their Jobs' pods, and the delete-time backup Pod) with `kubebird.github.io/instance: <name>`, so `kubectl get all,pvc,secrets,configmaps,cronjobs -l kubebird.github.io/instance=<name>` finds everything for one `Instance`. The `Service` only ever routes traffic to the `StatefulSet`'s own pod, never to a short-lived backup helper Pod/Job (scheduled or deletion-time) that happens to share that label, since its selector also requires a second `app.kubernetes.io/component: firebird` label that only the real pod carries.
-- Label the Firebird server pod, the `StatefulSet`, the `Service`, the aliases ConfigMap, the PVCs, the user secrets, the scheduled backup CronJobs and the delete-time backup Pod with `kubebird.github.io/firebird-version: <version>`, the version the running server itself reports (e.g. `3.0.14`), also recorded in `status.firebirdVersion`. It's detected once per server pod, through the Services API (`fbsvcmgr -info_server_version`), so an `Instance` with no databases gets it too, and detected again whenever the pod is recreated (e.g. after changing `spec.version`). The PVCs and the user secrets (including ones you supply via `secretRef`) are created before the server runs and survive deleting the `Instance`, so Kubebird patches just this label onto them once the version is known and keeps it up to date: after recreating an `Instance` with a new `spec.version`, the retained backup PVC and secrets keep the old version's label until the new server's version is detected, then switch to it. That's the only change Kubebird ever makes to an existing PVC or secret. With `replicas`, each replica pod is labelled with the version its own server reports too, once it serves reads (it's seeded, and detected again when the pod is recreated), and the replicas' `StatefulSet`, Services and aliases ConfigMap with `status.firebirdVersion`.
+- Label the Firebird server pod, the `StatefulSet`, the `Service`, the aliases ConfigMap, the PVCs, the user secrets, the scheduled backup CronJobs and the delete-time backup Pod with `kubebird.github.io/firebird-version: <version>`, the version the running server itself reports (e.g. `3.0.14`), also recorded in `status.firebirdVersion`. It's detected once per server pod, through the Services API (`fbsvcmgr -info_server_version`), so an `Instance` with no databases gets it too, and detected again whenever the pod is recreated (e.g. after changing `spec.version`). The PVCs and the user secrets (including ones you supply via `secretRef`) are created before the server runs and survive deleting the `Instance`, so Kubebird patches just this label onto them once the version is known and keeps it up to date: after recreating an `Instance` with a new `spec.version`, the retained backup PVC and secrets keep the old version's label until the new server's version is detected, then switch to it. That's the only change Kubebird ever makes to an existing PVC or secret. With `replicas`, each replica pod is labelled with the version its own server reports too, once it serves reads (it's seeded, and detected again when the pod is recreated), and the replicas' `StatefulSet`s, Services and aliases ConfigMap with `status.firebirdVersion`.
 - Report the most recent error, if any, in `status.error` — surfaced without needing to check the operator's own logs, via the `MESSAGE` column below. It's cleared automatically once the `Instance` reconciles successfully again.
 - Warn, in `status.warning`, when a database that's provisioned or restored (i.e. `spec.databases` has a pending entry) leaves behind an orphaned backup: a `.fbk` file in the backup volume's `base/` subdirectory whose database is no longer in `spec.databases` — typically because the `Instance` was recreated with a different database list, or a database was dropped after its backup was taken. The security database's own backup (`securityN.fbk`) is never reported this way, even though it sits in that same directory. Cleared automatically once no orphaned backup remains.
 - Optionally back up to an S3-compatible bucket (AWS S3, MinIO, Silo, Ceph, R2, ...) as plain
@@ -335,6 +335,12 @@ primary role can later move from one to another. An `Instance` created by Kubebi
 names 0.5.0 gave it, the `<name>` StatefulSet (pod `<name>-0`) on `<name>-primary` and
 `<name>-shadow`, with nothing moved or restarted by the operator upgrade. `status.names` says which
 (`Members` or `Legacy`), and `status.primaryMember` names the StatefulSet holding the primary role.
+Enabling `replicas` on such an `Instance` moves it onto member names: `<name>-0` is seeded from the
+`<name>` primary, which stays stopped from then on, and promoted to primary; then the `<name>`
+StatefulSet is removed, `<name>-primary` and `<name>-shadow` are deleted once `<name>-0` serves, and
+the replicas are seeded from it as `<name>-1`, `<name>-2`, ... Clients see two outages: from the
+start of the first copy to `<name>-0` serving, then the replicas' seed, which holds `<name>-0` like
+any seed.
 
 Kubebird also reacts to updates on an existing `Instance`:
 - Changing `spec.service.type`, `spec.service.port`, or `spec.version` reconciles the
@@ -370,12 +376,18 @@ With `replicas` greater than 0, Kubebird:
   `/opt/firebird/replication.conf` from the `<name>-replication` Secret (a Secret, since it holds the
   SYSDBA password the primary uses to reach the replicas). The pod restarts once, and again
   whenever that file changes, since Firebird only reads it when a database is opened.
-- Runs `replicas` read-only Firebird servers in a `<name>-replica` StatefulSet (pods
-  `<name>-replica-0`, `-1`, ...), each with its own data PVC `data-<name>-replica-<n>` (sized by
-  `replication.storage`, else like `storage.primary`), deleted along with its replica. Their pods
-  get `spec.affinity` too, don't set `FIREBIRD_ROOT_PASSWORD` (SYSDBA's password reaches them through
-  the replicated security database), and only become ready once seeded (see below).
-- Creates a headless `<name>-replica` Service, through which the primary reaches each replica, and
+- Runs each replica as a member of its own, a single-pod StatefulSet numbered after the primary's
+  (`<name>-1`, pod `<name>-1-0`, then `<name>-2`, ...; scaling down removes the replica added last),
+  each with its own data PVC `<name>-<n>-data` (sized by `replication.storage`, else like
+  `storage.primary`) and, with `storage.shadow`, its own shadow PVC `<name>-<n>-shadow` (sized
+  like the primary's), both deleted along with its replica and with the `Instance`. A database with
+  `shadow: true` gets a shadow on every replica too, created as the replica is seeded rather than
+  copied from the primary, so a replica later promoted already has it. Their pods get
+  `spec.affinity` too, don't set `FIREBIRD_ROOT_PASSWORD` (SYSDBA's password reaches them through
+  the replicated security database), and only become ready once seeded (see below). A change to the
+  replicas' pod template (e.g. `spec.affinity`) restarts them one at a time, each once the streaming
+  replicas are ready again.
+- Creates a headless `<name>-members` Service, through which the primary reaches each replica, and
   a `<name>-ro` Service (`replication.service`, defaulting like `service`) load-balancing clients
   across the ready replicas.
 - Lists every replica pod in `status.replication.replicas` with its state (`Pending` until it's

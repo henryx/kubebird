@@ -56,14 +56,15 @@ replication, the StatefulSet runs a version, both versions have the same major v
 anything from the first `-`) and finds them different. Two functions then pick the version each
 StatefulSet's template runs next. `primaryFirebirdVersion` keeps the primary on the version it runs
 during an upgrade until every replica pod has been recreated on `spec.version`; `replicasRunVersion`
-checks that through the replica StatefulSet's template, its `observedGeneration` and its
+checks that through each replica member's StatefulSet's template, its `observedGeneration` and its
 `updatedReplicas`. The last replica may still be starting at that point, which is fine since it
 catches up once it's back. `mutateStatefulSet` gets this version through `primaryFirebirdVersionFor`,
-which reads the replica StatefulSet from the cache only when the change is an ordered one.
+which reads the replica members' StatefulSets from the cache only when the change is an ordered one.
 `replicaFirebirdVersion`, which `mutateReplicaStatefulSet` calls with the primary's StatefulSet as
 its `primary` argument, keeps the replicas on their version during a downgrade until the primary's
-ready pod runs the new one (`primaryRunsVersion`). The StatefulSet controller rolls the replicas one
-at a time. Neither StatefulSet moves while a seed runs (`replicaSeedInProgress`), so a seed's copy
+ready pod runs the new one (`primaryRunsVersion`). `rollOutdatedReplicas` restarts the replicas one
+at a time (their StatefulSets are `OnDelete`, see [replication.md](replication.md), "The replica
+pods"). Neither StatefulSet moves while a seed runs (`replicaSeedInProgress`), so a seed's copy
 is never interrupted by a rollout.
 
 Whatever version is chosen, every container of the primary's pod takes the same image,
@@ -100,16 +101,17 @@ stages, during which `readyPhase` reports the phase `Upgrading`:
 
 | Stage | What happens |
 | --- | --- |
-| `Holding` | The primary's template takes `rollout.version` (`primaryFirebirdVersion`). The replicas' template keeps its own version until the primary's pod is held for this rollout's ID, then the stage moves on. |
-| `Restarting` | The replicas' template takes `rollout.version`, and `restartReplicasForRollout` restarts the outdated replica pods itself. Once every pod runs the update revision and the primary is still held, the done marker is written. |
+| `Holding` | The primary's template takes `rollout.version` (`primaryFirebirdVersion`). Each replica member's template keeps its own version until the primary's pod is held for this rollout's ID, then the stage moves on. |
+| `Restarting` | The replicas' templates take `rollout.version`, and `restartOutdatedReplicas` restarts the outdated replica pods itself. Once every pod runs its StatefulSet's update revision and the primary is still held, the done marker is written. |
 | `Releasing` | The primary's server starts; the rollout is cleared once its pod is ready. |
 
-`restartReplicasForRollout` deletes the replica pods whose revision label differs from the
-StatefulSet's `status.updateRevision`, highest ordinal first, one at a time, waiting between them
-only for the `Streaming` replicas to be ready again. It doesn't leave this to the StatefulSet
-controller's rolling update, which stalls behind an updated pod that never becomes ready, such as a
-`Failed` replica fenced out of `<name>-ro`. A deleted pod comes back on the update revision, since
-the partition is 0, even when the controller deletes it too.
+`restartOutdatedReplicas` deletes the replica pods whose revision label differs from their member's
+StatefulSet's `status.updateRevision`, the last member first, one at a time, waiting between them
+only for the `Streaming` replicas to be ready again. A single StatefulSet's rolling update would
+stall behind an updated pod that never becomes ready, such as a `Failed` replica fenced out of
+`<name>-ro`; and the replica members' StatefulSets are `OnDelete` anyway, so a deleted pod comes back
+on the update revision, and nothing else restarts one. Outside a rollout, `rollOutdatedReplicas`
+uses the same function for any other change to the replicas' template.
 
 A rollout whose version is no longer `spec.version`, because it changed meanwhile, starts over under
 a new hold. No rollout starts while a seed runs, and no seed starts during a rollout
@@ -181,12 +183,14 @@ for the primary's `replica-seed` init container to find. In the same write,
 versions, clears `publishedDatabases` and sets `status.replicas` to 0, and the seed goroutine is
 stopped.
 
-Until `Restoring`, `reconcileInstance` stops at the upgrade, so the replica StatefulSet keeps the
-old image and the replicas keep serving reads of what the primary held when it stopped. From
-`Restoring` on, `reconcileReplicas` moves them to the new image and `fenceFailedReplicas` takes them
-out of `<name>-ro`. The fence also runs before the replica StatefulSet's update while it still runs
-another major version than `spec.version` (`fenceBeforeMajorChange`), so a pod the StatefulSet
-controller restarts in between doesn't come back on the new version with its seeded marker, and
+Until `Restoring`, `reconcileInstance` stops at the upgrade, so the replica members' StatefulSets keep
+the old image and the replicas keep serving reads of what the primary held when it stopped. From
+`Restoring` on, `reconcileReplicas` moves them to the new image, `rollOutdatedReplicas` restarts them
+on it, and `fenceFailedReplicas` takes them out of `<name>-ro`. A replica pod still on its member's
+old template is never a seed target (`replicaPodOutdated`): it would receive the new major's files on
+the old image. The fence also runs before each replica member's StatefulSet's update while it still
+runs another major version than `spec.version` (`fenceBeforeMajorChange`), so a pod restarted in
+between doesn't come back on the new version with its seeded marker, and
 serve its old copy (a 5.0.4 server serves a 4.0.3 read-only replica copy as it is). A replica whose
 pod isn't ready then, or is missing, can't be fenced, so its data PVC and its pod are deleted instead
 (`discardReplicaData`), PVC first: once it's being deleted no new pod can be scheduled with it, and

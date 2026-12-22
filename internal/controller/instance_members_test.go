@@ -18,10 +18,12 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -144,6 +146,24 @@ func TestMutateStatefulSetMemberSelector(t *testing.T) {
 		if got := sts.Spec.Selector.MatchLabels[memberLabelKey]; got != c.want {
 			t.Errorf("%s: selector's member label = %q, want %q", c.names, got, c.want)
 		}
+		// A member's selector and serviceName don't depend on the role,
+		// which a promotion moves (both are immutable).
+		if c.names == kubebirdv1.InstanceNamesMembers {
+			if _, ok := sts.Spec.Selector.MatchLabels[firebirdComponentLabelKey]; ok {
+				t.Errorf("selector %v carries the component label", sts.Spec.Selector.MatchLabels)
+			}
+			if sts.Spec.ServiceName != testScheduleInstanceName+"-members" ||
+				sts.Spec.Template.Labels[serverLabelKey] != serverLabelValue {
+				t.Errorf("serviceName %q, pod labels %v; want the members Service and the server label",
+					sts.Spec.ServiceName, sts.Spec.Template.Labels)
+			}
+		} else if sts.Spec.ServiceName != testScheduleInstanceName || sts.Spec.Template.Labels[serverLabelKey] != "" {
+			t.Errorf("legacy: serviceName %q, pod labels %v; want 0.5.0's, unchanged",
+				sts.Spec.ServiceName, sts.Spec.Template.Labels)
+		}
+		if got := sts.Spec.Template.Labels[firebirdComponentLabelKey]; got != firebirdComponentValue {
+			t.Errorf("%s: pod component = %q, want %q", c.names, got, firebirdComponentValue)
+		}
 		for k, v := range sts.Spec.Selector.MatchLabels {
 			if sts.Spec.Template.Labels[k] != v {
 				t.Errorf("%s: pod template labels %v don't match the selector %v",
@@ -172,5 +192,111 @@ func TestReconcileLegacyFirstSeenDeleting(t *testing.T) {
 	err := r.Get(ctx, client.ObjectKeyFromObject(legacyPrimaryPVC(instance)), &corev1.PersistentVolumeClaim{})
 	if err == nil {
 		t.Error("the legacy primary PVC was kept on deletion")
+	}
+}
+
+// TestReplicaMembers checks which members hold the replica role: recorded
+// ones kept in order, the last ones dropped on a scale down, new ones the
+// lowest ordinal free, never the primary's, and none without replicas.
+func TestReplicaMembers(t *testing.T) {
+	recorded := func(names ...string) *kubebirdv1.ReplicationStatus {
+		status := &kubebirdv1.ReplicationStatus{}
+		for _, name := range names {
+			status.Replicas = append(status.Replicas, kubebirdv1.ReplicaStatus{Name: name})
+		}
+		return status
+	}
+	for _, c := range []struct {
+		name     string
+		replicas int32
+		primary  string
+		names    kubebirdv1.InstanceNames
+		status   *kubebirdv1.ReplicationStatus
+		want     []string
+	}{
+		{"none", 0, "", "", recorded("test-1-0"), nil},
+		{"none recorded", 2, "", "", nil, []string{testReplicaMember, testReplicaMember2}},
+		{"kept in order", 2, "", "", recorded("test-3-0", "test-1-0"), []string{testReplicaMember3, testReplicaMember}},
+		{"scaled up: the lowest free", 3, "", "", recorded("test-3-0", "test-1-0"), []string{testReplicaMember3, testReplicaMember, testReplicaMember2}},
+		{"scaled down: the last dropped", 1, "", "", recorded("test-3-0", "test-1-0"), []string{testReplicaMember3}},
+		{"never the primary's", 2, testReplicaMember, "", recorded("test-1-0"), []string{testPrimaryMember, testReplicaMember2}},
+		{"legacy primary", 1, "", kubebirdv1.InstanceNamesLegacy, nil, []string{testPrimaryMember}},
+		{"not a member's pod", 1, "", "", recorded("test-replica-0", "other-1-0", "test-01-0"), []string{testReplicaMember}},
+		{"recorded twice", 2, "", "", recorded("test-2-0", "test-2-0"), []string{testReplicaMember2, testReplicaMember}},
+	} {
+		instance := replicationTestInstance(c.replicas)
+		instance.Status.PrimaryMember = c.primary
+		instance.Status.Names = c.names
+		instance.Status.Replication = c.status
+		if got := replicaMembers(instance); !slices.Equal(got, c.want) {
+			t.Errorf("%s: replicaMembers() = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestRemoveStaleMembers checks only the StatefulSets and PVCs of replica
+// members not kept go: never the primary's, never another Instance's, nor
+// a StatefulSet the Instance doesn't control, nor its backup PVC.
+func TestRemoveStaleMembers(t *testing.T) {
+	ctx := context.Background()
+	instance := replicaTestInstance(1)
+	memberObjects := func(instanceName, member string, owned bool) []client.Object {
+		labels := map[string]string{instanceLabelKey: instanceName, memberLabelKey: member}
+		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: member, Namespace: instance.Namespace, Labels: labels}}
+		if owned {
+			sts.OwnerReferences = []metav1.OwnerReference{
+				*metav1.NewControllerRef(instance, kubebirdv1.GroupVersion.WithKind("Instance"))}
+		}
+		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: member + "-data",
+			Namespace: instance.Namespace, Labels: labels}}
+		return []client.Object{sts, pvc}
+	}
+	objs := make([]client.Object, 0, 11)
+	objs = append(objs, memberObjects("test", testPrimaryMember, true)...)   // the primary
+	objs = append(objs, memberObjects("test", testReplicaMember, true)...)   // kept
+	objs = append(objs, memberObjects("test", testReplicaMember2, true)...)  // stale
+	objs = append(objs, memberObjects("test", testReplicaMember3, false)...) // stale, its StatefulSet not ours
+	objs = append(objs, memberObjects("other", "other-1", true)...)
+	objs = append(objs, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: backupPVCName(instance),
+		Namespace: instance.Namespace, Labels: labelsForInstance(instance.Name)}})
+	r := replicationTestReconciler(t, instance, objs...)
+
+	if err := r.removeStaleMembers(ctx, instance, []string{testReplicaMember}); err != nil {
+		t.Fatal(err)
+	}
+	exists := func(obj client.Object) bool {
+		err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+		if err != nil && !apierrors.IsNotFound(err) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	want := map[string]bool{testPrimaryMember: true, "test-0-data": true, testReplicaMember: true, "test-1-data": true,
+		testReplicaMember2: false, "test-2-data": false, testReplicaMember3: true, "test-3-data": false,
+		"other-1": true, "other-1-data": true, "test-backup": true}
+	for _, obj := range objs {
+		if got := exists(obj); got != want[obj.GetName()] {
+			t.Errorf("%T %s exists = %v, want %v", obj, obj.GetName(), got, want[obj.GetName()])
+		}
+	}
+}
+
+// TestDeletionReleasesReplicaMembers checks deleting an Instance deletes
+// its replica members' PVCs, never owner-referenced, along with the
+// primary's.
+func TestDeletionReleasesReplicaMembers(t *testing.T) {
+	instance := replicaTestInstance(1)
+	instance.Finalizers = []string{finalizerName}
+	instance.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
+	labels := map[string]string{instanceLabelKey: instance.Name, memberLabelKey: testReplicaMember}
+	replicaPVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: testReplicaMember + "-data",
+		Namespace: instance.Namespace, Labels: labels}}
+	r := replicationTestReconciler(t, instance, instance, replicaPVC)
+	ctx := context.Background()
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(instance)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(replicaPVC), &corev1.PersistentVolumeClaim{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the replica member's PVC was kept on deletion (err %v)", err)
 	}
 }

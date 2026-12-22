@@ -83,6 +83,14 @@ const (
 	// can never list it.
 	replicaSeedIDName = ".seed-id"
 
+	// replicaSeedShadowsName, in replicaSeedDirName, lists the databases
+	// the replica gives a shadow of its own (shadow: true, with
+	// spec.storage.shadow), one name per line, written by the operator
+	// with the seed's ID. Data rather than part of replicaSeedScript, so
+	// a database's shadow setting never changes the replicas' pod
+	// template.
+	replicaSeedShadowsName = ".shadows"
+
 	// replicaSeedPollSeconds is how often the init containers look for the
 	// marker or manifest they wait for.
 	replicaSeedPollSeconds = 2
@@ -136,8 +144,10 @@ echo "Replica seed %[3]s done, starting the server"
 // replicaSeedScript installs the databases the operator copied into a
 // replica, before its server starts: it waits for the manifest, then moves
 // every file it lists into place, chowns it, drops a shadow whose file
-// isn't there (gfix -kill fails doing so, hence the ignored status) and
-// marks it a read-only replica, and finally writes replicaSeededMarker,
+// isn't there (gfix -kill fails doing so, hence the ignored status), gives
+// the databases replicaSeedShadowsName lists a shadow of their own on the
+// replica's shadow volume (replicaShadowFunction), and marks each a
+// read-only replica, and finally writes replicaSeededMarker,
 // which the readiness probe waits for, holding the seed's ID (from
 // replicaSeedIDName), so the operator can tell a replica it seeded from one
 // seeded earlier. The marker is written before the seed directory goes,
@@ -146,6 +156,12 @@ echo "Replica seed %[3]s done, starting the server"
 // straight on; to seed it again, the operator removes the marker and
 // restarts it. Every step can run again, so a container stopped midway
 // resumes where it was on its next start.
+//
+// A fresh copy's stale shadow file, left by an earlier seed, is removed
+// before the copy is moved into place: the copy still names it in
+// RDB$FILES, and its first attach would take the old file for its shadow.
+// Removed first, so a container stopped in between never finds the copy
+// in place with the old file still there.
 //
 // In async mode (async), it also creates the source directory of every
 // database the replica's replication.conf lists before the server starts,
@@ -161,7 +177,8 @@ func replicaSeedScript(async bool) string {
 SEED=%[1]s
 MANIFEST=%[2]s
 DATA=%[3]s
-%[11]sif [ -f %[4]s ]; then
+SHADOW=%[15]s
+%[16]s%[11]sif [ -f %[4]s ]; then
 	%[14]secho "Replica already seeded"
 	exit 0
 fi
@@ -178,6 +195,7 @@ while IFS= read -r name; do
 	*/*|.*) echo "Refusing to install $name: not a database file name" >&2; exit 1 ;;
 	esac
 	if [ -f "$SEED/$name" ]; then
+		rm -f "$SHADOW/$name"
 		mv -f "$SEED/$name" "$DATA/$name"
 	elif [ ! -f "$DATA/$name" ]; then
 		echo "The seed has no copy of $name" >&2
@@ -185,6 +203,9 @@ while IFS= read -r name; do
 	fi
 	chown %[6]s "$DATA/$name"
 	%[7]s %[8]s %[9]s -kill "$DATA/$name" >/dev/null 2>&1 || true
+	if [ -f "$SEED/%[17]s" ] && grep -qxF -- "$name" "$SEED/%[17]s"; then
+		shadow "$name"
+	fi
 	%[7]s %[8]s %[9]s -replica read_only "$DATA/$name"
 %[13]s	echo "Installed $name"
 done < "$MANIFEST"
@@ -198,8 +219,36 @@ rm -rf "$SEED"
 %[14]secho "Replica seeded"
 `, shellQuote(replicaSeedDir), shellQuote(replicaSeedManifest), shellQuote(primaryDataMountPath),
 		shellQuote(replicaSeededMarker), replicaSeedPollSeconds, fileOwner, binGfix, flagUser, sysdbaUsername,
-		replicaSeedIDName, dirsFunction, reset, receive, dirs)
+		replicaSeedIDName, dirsFunction, reset, receive, dirs, shellQuote(shadowDataMountPath), replicaShadowFunction,
+		replicaSeedShadowsName)
 }
+
+// replicaShadowFunction defines the shell function replicaSeedScript runs
+// for a database ($1, in $DATA) that gets a shadow on the replica: an
+// embedded CREATE SHADOW 1 at the shadow's path on the primary, in the
+// replica's own shadow volume ($SHADOW), only when RDB$FILES has no
+// shadow 1, like restoredShadowScript, so a container stopped after it
+// runs it again without "Shadow 1 already exists"; then the file is
+// chowned like the database, since the embedded engine creates it as
+// root. It runs after gfix -kill dropped the primary's shadow, whose file
+// isn't copied, and before gfix -replica read_only, after which CREATE
+// SHADOW is refused ("attempted update during read-only transaction").
+// The replica's own shadow, rather than a copy of the primary's file,
+// halves the transfer and the primary's hold
+// (docs/design/replication-research.md, section 6, "Shadows on every
+// member"). The path is quoted twice, for CREATE SHADOW and for EXECUTE
+// STATEMENT.
+const replicaShadowFunction = `shadow() {
+	file=$SHADOW/$1
+	stmt=$(printf "CREATE SHADOW 1 '%s'" "$(printf '%s' "$file" | sed "s/'/''/g")" | sed "s/'/''/g")
+	printf 'SET BAIL ON;\nSET TERM ^ ;\nEXECUTE BLOCK AS\nBEGIN\n  IF (NOT EXISTS(SELECT 1 FROM RDB$FILES WHERE RDB$SHADOW_NUMBER = 1)) THEN\n    EXECUTE STATEMENT '"'"'%s'"'"';\nEND^\nSET TERM ; ^\nCOMMIT;\nQUIT;\n' "$stmt" |
+		` + binIsql + ` -q ` + flagUser + ` ` + sysdbaUsername + ` "$DATA/$1"
+	if [ -f "$file" ]; then
+		chown ` + fileOwner + ` "$file"
+	fi
+	echo "Created the shadow of $1"
+}
+`
 
 // forgetReplicaSeed clears status.replication.seedID and seed, for a fresh
 // primary PVC (the major upgrade's Restoring stage): it holds no done
@@ -315,13 +364,15 @@ fi
 mv -f "$1" "$3"
 `
 
-	// replicaSeedManifestScript writes the seed's ID ($2) and then, through
-	// a temporary file, the manifest listing the rest of the arguments, into
-	// the seed directory ($1).
+	// replicaSeedManifestScript writes the seed's ID ($2), the databases
+	// given a shadow on the replica ($3, one per line, possibly empty) and
+	// then, through a temporary file, the manifest listing the rest of the
+	// arguments, into the seed directory ($1).
 	replicaSeedManifestScript = `set -e
 DIR=$1
 printf '%s' "$2" > "$DIR/` + replicaSeedIDName + `"
-shift 2
+printf '%s' "$3" > "$DIR/` + replicaSeedShadowsName + `"
+shift 3
 printf '%s\n' "$@" > "$DIR/` + replicaSeedManifestName + `.tmp"
 mv -f "$DIR/` + replicaSeedManifestName + `.tmp" "$DIR/` + replicaSeedManifestName + `"
 `
@@ -498,7 +549,11 @@ func (r *InstanceReconciler) startReplicaSeed(ctx context.Context, instance *kub
 		if err != nil {
 			return err
 		}
-		if seedPodStateOf(pod) == seedPodStarting {
+		outdated, err := r.replicaPodOutdated(ctx, instance, pod)
+		if err != nil {
+			return err
+		}
+		if seedPodStateOf(pod) == seedPodStarting || outdated {
 			// A Failed replica keeps the reason it failed.
 			if replica.State == kubebirdv1.ReplicaStatePending {
 				changed = setReplicaMessage(replica, "Waiting for the replica pod to start before seeding it") || changed
@@ -539,6 +594,31 @@ func (r *InstanceReconciler) startReplicaSeed(ctx context.Context, instance *kub
 	}
 	logf.FromContext(ctx).Info("Started seeding replicas from the primary", "seedID", seedID, "replicas", names)
 	return waiting("Restarting the primary to seed replicas %s", strings.Join(names, ", "))
+}
+
+// replicaPodOutdated reports whether a replica's pod (nil when missing)
+// doesn't run its member's StatefulSet's update revision yet, or whether
+// that's still unknown (the StatefulSet's status not caught up). Such a
+// pod isn't seeded: with OnDelete (see mutateReplicaStatefulSet) it's
+// only replaced once rollOutdatedReplicas deletes it, which doesn't run
+// during a seed, and its old template may be another release's (a major
+// upgrade's Restoring stage). A member whose StatefulSet doesn't exist
+// has nothing to compare with.
+func (r *InstanceReconciler) replicaPodOutdated(ctx context.Context, instance *kubebirdv1.Instance, pod *corev1.Pod) (bool, error) {
+	if pod == nil {
+		return false, nil
+	}
+	sts := &appsv1.StatefulSet{}
+	err := r.Get(ctx, client.ObjectKey{Name: podMember(instance, pod.Name), Namespace: instance.Namespace}, sts)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("failed to get the StatefulSet of replica %s: %w", pod.Name, err)
+	case sts.Status.ObservedGeneration != sts.Generation || sts.Status.UpdateRevision == "":
+		return true, nil
+	}
+	return pod.Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision, nil
 }
 
 // replicaSeedInProgress reports whether replicas are being seeded, from the
@@ -645,6 +725,11 @@ func (r *InstanceReconciler) driveReplicaSeed(ctx context.Context, instance *kub
 	}
 
 	if ready == len(seed.Replicas) {
+		if legacyMigration(instance) {
+			// The primary stays held: the member just seeded takes its
+			// role (see startLegacyPromotion).
+			return r.startLegacyPromotion(ctx, instance)
+		}
 		if _, err := r.execScript(ctx, instance.Namespace, primary.Name, replicaSeedContainerName,
 			`touch "$1"`, replicaSeedDoneMarker(status.SeedID)); err != nil {
 			return fmt.Errorf("failed to end the replica seed's copy window: %w", err)
@@ -900,7 +985,7 @@ func (r *InstanceReconciler) startSeedRunIfNeeded(ctx context.Context, instance 
 	r.seeds.mu.Unlock()
 
 	plan := seedCopy{namespace: instance.Namespace, primaryPod: firebirdPodName(instance), seedID: seedID, targets: targets,
-		replicated: replicatedDatabases(instance)}
+		replicated: replicatedDatabases(instance), shadowed: replicaShadowedDatabases(instance)}
 	logger.Info("Copying databases to replicas", "seedID", seedID, "replicas", run.targets)
 	go func() {
 		defer close(run.done)
@@ -977,6 +1062,26 @@ type seedCopy struct {
 	// copied all of them gets a full seed, which also removes any other
 	// database file from it (see replicaSeedCleanScript).
 	replicated []string
+	// shadowed lists the databases each replica gives a shadow of its own
+	// (replicaShadowedDatabases).
+	shadowed []string
+}
+
+// replicaShadowedDatabases returns the databases every member carries a
+// shadow of (decided 2026-12-19, docs/design/replication-research.md,
+// section 6, "Shadows on every member"): those with shadow: true, when
+// spec.storage.shadow gives each member a shadow volume.
+func replicaShadowedDatabases(instance *kubebirdv1.Instance) []string {
+	if instance.Spec.Storage.Shadow == nil {
+		return nil
+	}
+	var names []string
+	for _, db := range instance.Spec.Databases {
+		if db.Shadow {
+			names = append(names, db.Name)
+		}
+	}
+	return names
 }
 
 // fullSeed reports whether target is copied every replicated database
@@ -1065,7 +1170,14 @@ func (r *InstanceReconciler) copySeedTo(ctx context.Context, plan seedCopy, targ
 			return fmt.Errorf("failed to verify the copy of %s: %w", name, err)
 		}
 	}
-	if _, err := replica(replicaSeedManifestScript, append([]string{replicaSeedDir, plan.seedID}, target.Databases...)...); err != nil {
+	var shadowed []string
+	for _, name := range target.Databases {
+		if slices.Contains(plan.shadowed, name) {
+			shadowed = append(shadowed, name)
+		}
+	}
+	args := append([]string{replicaSeedDir, plan.seedID, strings.Join(shadowed, "\n")}, target.Databases...)
+	if _, err := replica(replicaSeedManifestScript, args...); err != nil {
 		return fmt.Errorf("failed to write the seed manifest: %w", err)
 	}
 	p.mu.Lock()

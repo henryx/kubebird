@@ -33,6 +33,7 @@ import (
 const (
 	replicationInstanceName = "e2e-replication"
 	replicationPrimaryPVC   = replicationInstanceName + "-0-data"
+	replicationShadowPVC    = replicationInstanceName + "-0-shadow"
 	replicationBackupPVC    = replicationInstanceName + "-backup"
 	// replicationUpgradeVersion is the version a 4.x Instance is upgraded to.
 	replicationUpgradeVersion = "5.0.4"
@@ -71,8 +72,11 @@ spec:
   version: %s
   databases:
     - name: "%s"
+      shadow: true # every member carries its own
   storage:
     primary:
+      size: 1Gi
+    shadow:
       size: 1Gi
   authentication:
     %s: {}
@@ -94,8 +98,8 @@ spec:
 			cmd := exec.Command("kubectl", "delete", "instance", replicationInstanceName,
 				"-n", namespace, "--ignore-not-found", "--timeout=2m")
 			_, _ = utils.Run(cmd)
-			cmd = exec.Command("kubectl", "delete", "pvc", replicationPrimaryPVC, replicationBackupPVC,
-				repl.replicaPVC(0), repl.replicaPVC(1),
+			cmd = exec.Command("kubectl", "delete", "pvc", replicationPrimaryPVC, replicationShadowPVC, replicationBackupPVC,
+				repl.replicaPVC(0), repl.replicaPVC(1), repl.replicaShadowPVC(0), repl.replicaShadowPVC(1),
 				"-n", namespace, "--ignore-not-found")
 			_, _ = utils.Run(cmd)
 			cmd = exec.Command("kubectl", "delete", "secret", repl.sysdbaSecret(), replicationReaderSecret,
@@ -122,6 +126,8 @@ spec:
 				repl.expectStreaming(g, 1, securityDatabase, replicationDatabase)
 				g.Expect(repl.jsonPath(g, "{.status.phase}")).To(Equal("Ready"))
 			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+
+			repl.expectReplicaShadow(0, replicationDatabase)
 
 			By("listing the replica in the primary's replication.conf for both databases")
 			Eventually(func(g Gomega) {
@@ -159,7 +165,7 @@ spec:
 			output, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(Equal("Bound"))
-			cmd = exec.Command("kubectl", "get", "service", repl.replicaSTS(), "-n", namespace,
+			cmd = exec.Command("kubectl", "get", "service", repl.membersService(), "-n", namespace,
 				"-o", "jsonpath={.spec.clusterIP}")
 			output, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
@@ -232,6 +238,8 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(ContainSubstring("Backing up from a replica"))
 
+			// -kill: the database has a shadow, which a restore would
+			// otherwise recreate at its path, the primary's own shadow file.
 			By("restoring the backup as a read-only replica without -replica none, and writable with it")
 			password, err := getSecretField(repl.sysdbaSecret(), "password")
 			Expect(err).NotTo(HaveOccurred())
@@ -239,8 +247,8 @@ spec:
 				`set -e
 F=$(ls /var/lib/firebird/backup/year/repl-*.fbk)
 rm -f /tmp/as-replica.fdb /tmp/restored.fdb
-gbak -create "$F" /tmp/as-replica.fdb -user SYSDBA -password "$1"
-gbak -create -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "$1"`, "sh", password)
+gbak -create -kill "$F" /tmp/as-replica.fdb -user SYSDBA -password "$1"
+gbak -create -kill -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "$1"`, "sh", password)
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(func() {
@@ -283,6 +291,7 @@ gbak -create -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "$1"`, 
 			Eventually(func(g Gomega) {
 				repl.expectStreaming(g, 2, securityDatabase, replicationDatabase)
 			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+			repl.expectReplicaShadow(1, replicationDatabase)
 
 			By("reporting the replicas streaming only once the primary is ready")
 			cmd = exec.Command("kubectl", "get", "pod", repl.podName(), "-n", namespace,
@@ -392,7 +401,7 @@ gbak -create -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "$1"`, 
 					"--", "cat", replicationDataPath+".kubebird-replication.log")
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring(repl.replicaPodName(1) + "." + repl.replicaSTS()))
+				g.Expect(output).To(ContainSubstring(repl.replicaPodName(1) + "." + repl.membersService()))
 			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("seeding it again, holding every row")
@@ -572,12 +581,13 @@ gbak -create -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "$1"`, 
 				g.Expect(repl.jsonPath(g, "{.status.error}")).To(BeEmpty())
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
-			By("deleting the replicas' StatefulSet, Services, ConfigMap and PVCs")
+			By("deleting the replica members' StatefulSets and PVCs, the Services and the ConfigMap")
 			Eventually(func(g Gomega) {
 				for _, object := range []string{
-					"statefulset/" + repl.replicaSTS(), "service/" + repl.replicaSTS(),
-					"service/" + repl.roService(), "configmap/" + repl.replicaSTS() + "-aliases",
-					"pvc/" + repl.replicaPVC(0), "pvc/" + repl.replicaPVC(1),
+					"statefulset/" + repl.replicaMember(0), "statefulset/" + repl.replicaMember(1),
+					"service/" + repl.membersService(), "service/" + repl.roService(),
+					"configmap/" + repl.replicaAliases(), "pvc/" + repl.replicaPVC(0), "pvc/" + repl.replicaPVC(1),
+					"pvc/" + repl.replicaShadowPVC(0), "pvc/" + repl.replicaShadowPVC(1),
 				} {
 					cmd := exec.Command("kubectl", "get", object, "-n", namespace)
 					_, err := utils.Run(cmd)

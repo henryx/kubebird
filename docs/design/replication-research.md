@@ -33,6 +33,7 @@ never committed and weren't kept; the findings below are what remains of them.
 | 2026-12-19 | A 5.0.4 server confirmed to serve a 4.0.3 replica copy; the data of replicas not ready at a major change discarded; async segments staged outside the replica's source directory; scheduled backups from a replica, after their own Phase 0; role labels, in the pod templates; promotion designed, triggered by the primary failing, and its Phase 0; shadows on every member, after their own Phase 0; fencing decided; five more open questions answered |
 | 2026-12-20 | Fencing's details decided (CoreDNS failures, the sidecar's identity and authentication, the old primary's return); its Phase 0 on Kind, which found a hanging replication volume stopping an async primary |
 | 2026-12-21 | That defect fixed: every access of the archive script to the replication volume bounded by `timeout`, e2e-tested on Kind against 4.0.3 and 5.0.4; failover's step 1 started: explicit member PVCs, member names for new instances, a legacy instance moved by seeding then promoting; member names built |
+| 2026-12-22 | One StatefulSet per replica member built; each member's own shadow built, after finding that a seed over a stale shadow file keeps it; a legacy instance moved onto member names, promoting offline after finding that an online `gfix -replica none` needs no other attachment, and never works on the security database |
 
 ## Starting point (2026-11-30)
 
@@ -959,8 +960,16 @@ promoted online (`gfix -replica none`) and the role moved to it, exercising the 
 failover will use; rejected, copying onto it during the seed's hold and starting it as the primary
 directly (no replica mode, but a path of its own that failover never uses). That makes the core of a
 switchover part of step 1. Built on 2026-12-21: the member names, `status.names` and
-`status.primaryMember` (see [reconcile-flow.md](reconcile-flow.md), section 2a); replicas are still
-the `<name>-replica` StatefulSet until the next part of step 1.
+`status.primaryMember` (see [reconcile-flow.md](reconcile-flow.md), section 2a). Built on
+2026-12-22: one StatefulSet per replica member, `<name>-<n>` on `<name>-<n>-data`, replacing the
+`<name>-replica` StatefulSet, with a role-neutral selector and the `<name>-members` headless Service
+(see [replication.md](replication.md), "The replica pods"); each member's own shadow (see
+[Shadows on every member](#shadows-on-every-member-decided-2026-12-19)); and the move of a legacy
+instance (see [replication.md](replication.md), "Moving a legacy Instance onto member names"). The
+legacy primary stays held after the seed's copy, rather than serving until the promotion, so nothing
+is lost and nothing needs fencing; and the member is promoted offline, by an embedded `gfix -replica
+none` in its first start as the primary, since the online promotion confirmed below fails in two
+cases Phase 0 hadn't tried (see "Promotion works online" below).
 
 **Trigger** (decided 2026-12-19). The operator promotes when the primary fails, with no request
 from the user; `spec.replication.promote: <pod>`, planned for a manual promotion, isn't part of it.
@@ -1024,7 +1033,12 @@ steps run by hand. Both versions behaved the same, except where noted.
 
 - **Promotion works online.** `gfix -replica none` succeeds on a sync replica while the primary is
   attached to it, and on an async replica while its replication server is; `MON$REPLICA_MODE` goes
-  from 1 to 0 and the database takes writes at once. No shutdown is needed.
+  from 1 to 0 and the database takes writes at once. No shutdown is needed. **But not with other
+  attachments** (2026-12-22, 4.0.3 in Docker): with a client attached, as one reading through
+  `<name>-ro` is, it fails with "lock time-out on wait transaction, object ... is in use"; and the
+  security database always fails so, attached by the server itself. Offline, embedded, it succeeds
+  on both, on 4.0.3 and 5.0.4. Failover must take this into account: the role's labels are in the
+  pod template, so a promoted member restarts anyway, and can be promoted then.
 - **A promoted database is already published.** `RDB$DEFAULT` stays active with every table, carried
   over with the copy, so it needs no `ENABLE PUBLICATION`.
 - **Sync: the other replicas follow the promoted one without a reseed.** With a `replication.conf`
@@ -1097,6 +1111,16 @@ through the exec relay too, doubling the transfer and the primary's hold (sectio
 rerunnable the way `restoredShadowScript` is (`CREATE SHADOW` only when `RDB$FILES` has no
 shadow 1), since a container stopped after it would otherwise fail with "Shadow 1 already exists"
 on its next start. It belongs to step 1 of the failover work.
+
+**Built on 2026-12-22** (`replicaShadowFunction`, see [replication.md](replication.md), "Seeding").
+Building it found one more thing, confirmed against 4.0.3: **a seed over a stale shadow file keeps
+it.** A replica seeded again (a reseed, or a member's ordinal reused while its old shadow PVC
+survived) has the previous copy's shadow file at the path the new copy still names in `RDB$FILES`,
+and that copy's first attach takes the file for its shadow, with no error. The guarded `CREATE
+SHADOW` then finds shadow 1 and does nothing, so the replica runs on a shadow as old as the earlier
+copy: an activated copy of it held 500 rows of 1001. The seed script removes that file before moving
+a fresh copy into place; with it removed, the shadow was created anew and held every row on 4.0.3
+and 5.0.4.
 
 Not checked: a replica whose shadow PVC is lost after seeding (the server drops a shadow whose file
 is missing on first open, section 4's Phase 0, so it would run without one until reseeded), and

@@ -358,6 +358,15 @@ var _ = Describe("Manager", Ordered, func() {
 		// kubectl scale.
 		instanceReplicationSpecs()
 
+		// instanceLegacyMigrationSpecs
+		// (test/e2e/instance_legacy_migration_test.go) exercises
+		// enabling replicas on an Instance created by Kubebird 0.5.0:
+		// its first replica member seeded and promoted, the legacy
+		// StatefulSet and PVCs removed, the replicas seeded from the
+		// new primary, and the rows, a new row and a new user reaching
+		// them.
+		instanceLegacyMigrationSpecs()
+
 		// instanceAsyncReplicationSpecs
 		// (test/e2e/instance_replication_async_test.go) exercises
 		// async replication on Firebird 4.0+, its journal segments

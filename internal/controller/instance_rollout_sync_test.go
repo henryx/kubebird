@@ -79,7 +79,7 @@ func TestSyncVersionChange(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			primary := rolloutTestStatefulSet(tc.instance, rolloutOld, 1, 1, true)
-			replica := rolloutTestStatefulSet(tc.instance, rolloutOld, 2, 2, true)
+			replica := rolloutTestStatefulSet(tc.instance, rolloutOld, 1, 1, true)
 			if got := primaryFirebirdVersion(tc.instance, primary, nil); got != tc.wantPrimary {
 				t.Errorf("primary version = %s, want %s", got, tc.wantPrimary)
 			}
@@ -88,6 +88,24 @@ func TestSyncVersionChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rolloutTestReplicaSets returns one rolloutTestStatefulSet per replica
+// member of instance, on version, the first updated of them with their pod
+// updated.
+func rolloutTestReplicaSets(instance *kubebirdv1.Instance, version string, updated int, rolledOut bool) []*appsv1.StatefulSet {
+	members := replicaMembers(instance)
+	sets := make([]*appsv1.StatefulSet, 0, len(members))
+	for i, member := range members {
+		n := int32(0)
+		if i < updated {
+			n = 1
+		}
+		sts := rolloutTestStatefulSet(instance, version, 1, n, rolledOut)
+		sts.Name, sts.Namespace = member, instance.Namespace
+		sets = append(sets, sts)
+	}
+	return sets
 }
 
 // rolloutTestReplicaPod returns a serving replica pod on the given
@@ -112,7 +130,7 @@ func TestSyncVersionRolloutFlow(t *testing.T) {
 		rolloutTestReplicaPod(testReplica1, rolloutCurrentRevision, false))
 	r := env.r
 	primary := rolloutTestStatefulSet(instance, rolloutOld, 1, 1, true)
-	oldReplicas := rolloutTestStatefulSet(instance, rolloutOld, 2, 2, true)
+	oldReplicas := rolloutTestReplicaSets(instance, rolloutOld, 2, true)
 
 	// Start: a new hold, and the phase.
 	wantWaiting(t, r.reconcileVersionRollout(ctx, instance, primary, oldReplicas), "starting the rollout")
@@ -156,23 +174,23 @@ func TestSyncVersionRolloutFlow(t *testing.T) {
 	if !env.podExists(t, testReplica0) || !env.podExists(t, testReplica1) {
 		t.Fatal("a replica restarted before its StatefulSet took the new release")
 	}
-	replicas := rolloutTestStatefulSet(instance, rolloutNew, 2, 0, false)
+	replicas := rolloutTestReplicaSets(instance, rolloutNew, 0, false)
 
 	// The highest ordinal first.
 	wantWaiting(t, r.reconcileVersionRollout(ctx, instance, primary, replicas), "restarting replica 1")
 	if env.podExists(t, testReplica1) || !env.podExists(t, testReplica0) {
-		t.Fatal("want test-replica-1 restarted first, alone")
+		t.Fatal("want test-2-0 restarted first, alone")
 	}
 	wantWaiting(t, r.reconcileVersionRollout(ctx, instance, primary, replicas), "replica 1 missing")
 	if !env.podExists(t, testReplica0) {
-		t.Fatal("test-replica-0 restarted while test-replica-1 was missing")
+		t.Fatal("test-1-0 restarted while test-2-0 was missing")
 	}
 	// Back on the update revision but never ready (Failed, fenced): not
 	// waited for.
 	env.setPod(t, rolloutTestReplicaPod(testReplica1, rolloutUpdateRevision, false))
 	wantWaiting(t, r.reconcileVersionRollout(ctx, instance, primary, replicas), "restarting replica 0")
 	if env.podExists(t, testReplica0) {
-		t.Fatal("test-replica-0 not restarted once test-replica-1 ran the update revision")
+		t.Fatal("test-1-0 not restarted once test-2-0 ran the update revision")
 	}
 	// A streaming replica is waited for until it's ready.
 	env.setPod(t, rolloutTestReplicaPod(testReplica0, rolloutUpdateRevision, false))
@@ -203,7 +221,7 @@ func TestSyncVersionRolloutFlow(t *testing.T) {
 		t.Fatalf("rollout = %+v, seedID %q; want none, the hold ID kept", instance.Status.Replication.Rollout, instance.Status.Replication.SeedID)
 	}
 	if got := instance.Status.Replication.Replicas[0].State; got != kubebirdv1.ReplicaStateStreaming {
-		t.Errorf("test-replica-0 = %s, want still Streaming", got)
+		t.Errorf("test-1-0 = %s, want still Streaming", got)
 	}
 	if got := readyPhase(instance); got != phaseReady {
 		t.Errorf("phase = %s, want %s", got, phaseReady)
@@ -227,7 +245,7 @@ func TestSyncVersionRolloutStartsOver(t *testing.T) {
 		Stage: kubebirdv1.ReplicaRolloutStageRestarting}
 	env := newSeedTestEnv(t, instance, nil)
 	primary := rolloutTestStatefulSet(instance, rolloutNew, 1, 0, false)
-	replicas := rolloutTestStatefulSet(instance, rolloutNew, 2, 1, false)
+	replicas := rolloutTestReplicaSets(instance, rolloutNew, 1, false)
 
 	wantWaiting(t, env.r.reconcileVersionRollout(ctx, instance, primary, replicas), "starting over")
 	if instance.Status.Replication.Rollout.Version != rolloutOther || instance.Status.Replication.Rollout.Stage != kubebirdv1.ReplicaRolloutStageHolding || instance.Status.Replication.SeedID == "hold" {
@@ -250,7 +268,7 @@ func TestSyncVersionRolloutStartsOver(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			env := newSeedTestEnv(t, instance, nil)
 			primary := rolloutTestStatefulSet(instance, rolloutOld, 1, 1, true)
-			replicas := rolloutTestStatefulSet(instance, rolloutOld, 2, 2, true)
+			replicas := rolloutTestReplicaSets(instance, rolloutOld, 2, true)
 			if err := env.r.reconcileVersionRollout(ctx, instance, primary, replicas); err != nil ||
 				instance.Status.Replication.Rollout != nil {
 				t.Fatalf("got %v, rollout %+v; want none", err, instance.Status.Replication.Rollout)
@@ -283,15 +301,14 @@ func TestFenceBeforeMajorChange(t *testing.T) {
 		{Name: testReplica0, State: kubebirdv1.ReplicaStateFailed},
 		{Name: testReplica1, State: kubebirdv1.ReplicaStateFailed},
 	}}
-	old := rolloutTestStatefulSet(instance, rolloutOld, 2, 2, true)
-	old.Name, old.Namespace, old.Generation = testReplicaSTS, instance.Namespace, 0
+	olds := rolloutTestReplicaSets(instance, rolloutOld, 2, true)
 
 	var r *InstanceReconciler
 	var fenced []string
 	handler := func(pod string) fakeExecHandler {
 		return func(ctx context.Context, query url.Values, _ remotecommand.StreamOptions) error {
 			sts := &appsv1.StatefulSet{}
-			if err := r.Get(ctx, client.ObjectKey{Name: testReplicaSTS, Namespace: instance.Namespace}, sts); err != nil {
+			if err := r.Get(ctx, client.ObjectKey{Name: podMember(instance, pod), Namespace: instance.Namespace}, sts); err != nil {
 				return err
 			}
 			fenced = append(fenced, pod+"@"+statefulSetFirebirdVersion(sts))
@@ -302,8 +319,8 @@ func TestFenceBeforeMajorChange(t *testing.T) {
 		testReplica0 + "/" + containerName: handler(testReplica0),
 		testReplica1 + "/" + containerName: handler(testReplica1),
 	})
-	pods := make([]client.Object, 0, 4)
-	pods = append(pods, instance, old)
+	pods := make([]client.Object, 0, 5)
+	pods = append(pods, instance, olds[0], olds[1])
 	for _, name := range []string{testReplica0, testReplica1} {
 		pod := seedTestPod(name, seedPodServing, true, "")
 		pod.Namespace = instance.Namespace
@@ -318,12 +335,14 @@ func TestFenceBeforeMajorChange(t *testing.T) {
 	if len(fenced) < 2 || fenced[0] != testReplica0+"@"+rolloutOld || fenced[1] != testReplica1+"@"+rolloutOld {
 		t.Fatalf("fenced = %v, want both replicas fenced while their StatefulSet still ran %s", fenced, rolloutOld)
 	}
-	stored := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(old), stored); err != nil {
-		t.Fatal(err)
-	}
-	if got := statefulSetFirebirdVersion(stored); got != testFirebird5Version {
-		t.Errorf("replica StatefulSet = %s, want %s after the fence", got, testFirebird5Version)
+	for _, old := range olds {
+		stored := &appsv1.StatefulSet{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(old), stored); err != nil {
+			t.Fatal(err)
+		}
+		if got := statefulSetFirebirdVersion(stored); got != testFirebird5Version {
+			t.Errorf("replica StatefulSet %s = %s, want %s after the fence", old.Name, got, testFirebird5Version)
+		}
 	}
 
 	// Within a major version, nothing is fenced before the StatefulSet.
@@ -340,7 +359,7 @@ func TestFenceBeforeMajorChange(t *testing.T) {
 // can't be fenced, while a ready one is fenced and keeps them.
 func TestFenceBeforeMajorChangeDiscardsUnreadyReplicas(t *testing.T) {
 	ctx := context.Background()
-	const testReplica2 = "test-replica-2"
+	const testReplica2 = "test-3-0"
 	instance := replicaTestInstance(3)
 	instance.Spec.Version = testFirebird5Version
 	instance.Status.Replication = &kubebirdv1.ReplicationStatus{Replicas: []kubebirdv1.ReplicaStatus{
@@ -348,8 +367,7 @@ func TestFenceBeforeMajorChangeDiscardsUnreadyReplicas(t *testing.T) {
 		{Name: testReplica1, State: kubebirdv1.ReplicaStateFailed}, // not ready
 		{Name: testReplica2, State: kubebirdv1.ReplicaStateFailed}, // no pod
 	}}
-	old := rolloutTestStatefulSet(instance, rolloutOld, 3, 3, true)
-	old.Name, old.Namespace, old.Generation = testReplicaSTS, instance.Namespace, 0
+	olds := rolloutTestReplicaSets(instance, rolloutOld, 3, true)
 
 	var fenced []string
 	r, _ := fakeExecReconciler(t, map[string]fakeExecHandler{
@@ -358,11 +376,14 @@ func TestFenceBeforeMajorChangeDiscardsUnreadyReplicas(t *testing.T) {
 			return nil
 		},
 	})
-	objs := make([]client.Object, 0, 7)
-	objs = append(objs, instance, old)
+	objs := make([]client.Object, 0, 9)
+	objs = append(objs, instance)
+	for _, old := range olds {
+		objs = append(objs, old)
+	}
 	for _, name := range []string{testReplica0, testReplica1, testReplica2} {
 		objs = append(objs, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-			Name: replicaDataPVCName(name), Namespace: instance.Namespace}})
+			Name: podMember(instance, name) + "-data", Namespace: instance.Namespace}})
 	}
 	for name, ready := range map[string]bool{testReplica0: true, testReplica1: false} {
 		pod := seedTestPod(name, seedPodServing, ready, "")
@@ -386,7 +407,8 @@ func TestFenceBeforeMajorChangeDiscardsUnreadyReplicas(t *testing.T) {
 		return err == nil
 	}
 	pvc := func(name string) client.Object {
-		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: replicaDataPVCName(name), Namespace: instance.Namespace}}
+		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: podMember(instance, name) + "-data",
+			Namespace: instance.Namespace}}
 	}
 	pod := func(name string) client.Object {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: instance.Namespace}}
@@ -403,7 +425,7 @@ func TestFenceBeforeMajorChangeDiscardsUnreadyReplicas(t *testing.T) {
 
 	// Within a major version, no data is discarded.
 	instance.Spec.Version = "4.0.5"
-	objs = []client.Object{instance, old, pvc(testReplica1)}
+	objs = []client.Object{instance, olds[1], pvc(testReplica1)}
 	base = replicationTestReconciler(t, instance, objs...)
 	r.Client = base.Client
 	if err := r.fenceBeforeMajorChange(ctx, instance); err != nil || !exists(pvc(testReplica1)) {
@@ -416,7 +438,7 @@ func TestFenceBeforeMajorChangeDiscardsUnreadyReplicas(t *testing.T) {
 // not ready or failing one holds nothing up.
 func TestLabelReplicaVersions(t *testing.T) {
 	ctx := context.Background()
-	const replica2 = "test-replica-2"
+	const replica2 = "test-3-0"
 	instance := replicaTestInstance(3)
 	instance.Status.Replication = &kubebirdv1.ReplicationStatus{Replicas: []kubebirdv1.ReplicaStatus{
 		{Name: testReplica0, State: kubebirdv1.ReplicaStateStreaming},
