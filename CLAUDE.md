@@ -114,6 +114,7 @@ make test                  # unit/envtest suite (runs manifests generate fmt vet
 make test-e2e               # e2e suite against a Kind cluster (creates/tears down $KIND_CLUSTER, default "kubebuilder-test-e2e"); needs `kind` on PATH, else pass KIND=$PWD/bin/kind; runs with `-timeout 90m`, since the full suite outlasts go test's 10m default
 make run                   # run the manager locally against the current kubeconfig context
 make build-installer        # regen manifests + emit dist/install.yaml (CRD+RBAC+Deployment); IMG defaults to quay.io/kubebird/operator:latest
+make docker-build-fence     # build the fencing sidecar's image (Dockerfile.fence, cmd/fence); FENCE_IMG defaults to quay.io/kubebird/fence:dev
 make helm-chart             # regen dist/chart from config/ (Kubebuilder helm/v2-alpha plugin + hack/helm-chart.sh); also rewrites dist/install.yaml with IMG, so pass IMG=quay.io/kubebird/operator:dev to keep the committed one
 make test-chart             # install dist/chart on a throwaway Kind cluster ($KIND_CHART_CLUSTER, default "kubebird-test-chart") and reconcile an Instance in a watched namespace (hack/test-chart.sh)
 ```

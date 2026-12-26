@@ -1,5 +1,7 @@
 # Image URL to use all building/pushing image targets
 IMG ?= quay.io/kubebird/operator:latest
+# The fencing sidecar's image, versioned apart from the operator's.
+FENCE_IMG ?= quay.io/kubebird/fence:dev
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -122,6 +124,10 @@ run: manifests generate fmt vet ## Run a controller from your host.
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
 	$(CONTAINER_TOOL) build -t ${IMG} .
+
+.PHONY: docker-build-fence
+docker-build-fence: ## Build docker image with the fencing sidecar.
+	$(CONTAINER_TOOL) build -t ${FENCE_IMG} -f Dockerfile.fence .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.

@@ -810,7 +810,49 @@ stopped goes on when it starts again, even if the primary was ready in between.
 Covered by `TestPrimaryProbes`, `TestTrackPrimaryReadiness`, `TestPrimaryFailed`,
 `TestReconcileReportsFailedPrimary` and the envtest spec on the field's defaults and validation.
 
+### Fencing: the sidecar and the server wrapper
+
+Built on 2026-12-26 as programs of their own, **not yet part of any pod**: `internal/fence`, the
+sidecar `cmd/fence` and its image (`Dockerfile.fence`, `make docker-build-fence`, `FENCE_IMG`
+defaulting to `quay.io/kubebird/fence:dev`; no workflow publishes it yet: `fence-X.Y.Z` tags will). The design is in
+[replication-research.md](replication-research.md), "Fencing".
+
+**The Lease.** `Renewer` updates the Lease's `renewTime` every 5s, each request bounded to 4s, as
+long as `holderIdentity` is its own member. It never creates the Lease nor takes it: only the
+operator says who holds it, so the sidecar's Role needs `get` and `update` on that one name. A
+renewal is a single update of the copy last read, so a holder changed by the operator shows up as a
+conflict, and the Lease is read again at once.
+
+**The permit.** The two containers share a file in an `emptyDir`, `<boot id> <uptime>`: the server
+may run until that second of the node's uptime. Each renewal grants 30s (T) from just before it was
+sent. The design had a plain signal file; a permit that expires also fences the server when the
+sidecar itself dies or hangs, and the boot ID voids one left over by a node reboot, which the
+`emptyDir` survives while the uptime starts again. Another holder, or no Lease, revokes it at once;
+any other failure lets it expire.
+
+**The wrapper** (`WrapperCommand`, the Firebird container's command to be) checks the permit every
+second, and runs the image's `entrypoint.sh firebird` only while it's valid. Otherwise it holds, the
+container running. To stop the server it signals `fbguard` and waits for `firebird` to be gone: the
+image's entrypoint, signalled itself, exits without waiting for either. After 20s it kills them, so a
+fenced server is gone within about 52s, inside the 60s of W. Deleting the pod stops the server the
+same way.
+
+Confirmed on 2026-12-26 against 3.0.14, 4.0.3 and 5.0.4 in Docker: without a permit no server starts;
+revoking it stops the server in about half a second with an attachment open, the container not
+restarted; a new permit starts it again with the committed row there; stopping the container takes
+about 2s and exits 0. On Kind with 5.0.4 and the sidecar's image as a native sidecar, not root: no
+server without the Lease; serving a second after it's created; fenced 5s after it moves to another
+member, serving again 5s after it comes back; fenced 30s after renewals start being refused; no
+container restarted throughout.
+
+**To settle when wiring it in:** a fenced server doesn't listen, so the primary's TCP liveness probe
+would restart the held container over and over, with a growing delay before it serves again. The
+probe must pass while the server is held.
+
+Covered by `internal/fence`'s tests, the wrapper's run under `sh` with stub `entrypoint.sh`, `pkill`
+and `pgrep`.
+
 ### Not done yet
 
-The rest of failover (fencing, then the promotion) is still open. The open items are listed in
+The rest of failover (wiring fencing into the pods, its failsafe, then the promotion) is still open. The open items are listed in
 [replication-research.md](replication-research.md), section 6.
