@@ -56,6 +56,9 @@ type Renewer struct {
 	Member string
 	Permit *Permit
 	Log    logr.Logger
+	// Failsafe, if any, is asked when the Lease can't be renewed; no
+	// error keeps the server running.
+	Failsafe func(context.Context) error
 
 	// uptime is Uptime, replaced by tests.
 	uptime func() (time.Duration, error)
@@ -82,8 +85,9 @@ func (r *Renewer) Run(ctx context.Context) {
 }
 
 // step renews the Lease once: the permit is extended on success, revoked
-// when another member holds the Lease, and left to expire on any other
-// failure.
+// when another member holds the Lease. On any other failure the failsafe
+// extends it instead; without one, or its confirmation, it's left to
+// expire.
 func (r *Renewer) step(ctx context.Context) {
 	sent, err := r.renew(ctx)
 	switch {
@@ -100,9 +104,41 @@ func (r *Renewer) step(ctx context.Context) {
 		}
 		r.report("Fenced the server: the Lease isn't held by this member")
 	default:
-		r.state = ""
-		r.Log.Error(err, "Failed to renew the Lease, the server is fenced once its permit expires")
+		r.confirm(ctx, err)
 	}
+}
+
+// confirm extends the permit through the failsafe, after renewErr. It's
+// counted from before the replicas were asked, and so from before any of
+// them confirmed: their refusal to be promoted always outlasts it.
+func (r *Renewer) confirm(ctx context.Context, renewErr error) {
+	failure := "the Lease can't be renewed"
+	if r.Failsafe != nil {
+		asked, err := r.now()
+		if err == nil {
+			err = r.Failsafe(ctx)
+		}
+		if err == nil {
+			if err := r.Permit.Grant(asked + LeaseDuration); err != nil {
+				r.Log.Error(err, "Failed to grant the server's permit")
+				return
+			}
+			r.report("Kept the server running: the Lease can't be renewed, but every replica confirmed")
+			return
+		}
+		renewErr = errors.Join(renewErr, err)
+		failure += " and not every replica confirmed"
+	}
+	r.state = ""
+	r.Log.Error(renewErr, "Left the server's permit to expire: "+failure)
+}
+
+// now returns the node's uptime.
+func (r *Renewer) now() (time.Duration, error) {
+	if r.uptime != nil {
+		return r.uptime()
+	}
+	return Uptime()
 }
 
 // report logs message when it's a change.
@@ -146,11 +182,7 @@ func (r *Renewer) update(ctx context.Context) (time.Duration, error) {
 	}
 	lease.Spec.RenewTime = ptr.To(metav1.NowMicro())
 	lease.Spec.LeaseDurationSeconds = ptr.To(int32(LeaseDuration / time.Second))
-	uptime := r.uptime
-	if uptime == nil {
-		uptime = Uptime
-	}
-	sent, err := uptime()
+	sent, err := r.now()
 	if err != nil {
 		return 0, err
 	}

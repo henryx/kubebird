@@ -879,7 +879,41 @@ fenced primary, which starts again once the API server is back. `failover.enable
 Covered by `instance_fencing_test.go`, `TestLivenessScript`, and an e2e spec of the sync replication
 suite moving the Lease away with the operator stopped.
 
+### The failsafe's protocol
+
+Built on 2026-12-26 (`internal/fence/failsafe.go`), **not yet in any pod**: until it is, the cost above
+stands. The same sidecar image runs either side: `-lease` with `-failsafe` on the primary, `-listen`
+with `-failsafe` on a replica.
+
+- **The primary** (`Confirmer`) asks every replica at once when a renewal fails for any reason but
+  the Lease being another member's. If each confirms within 3s, the permit is extended by T, 30s,
+  from before they were asked; otherwise it's left to expire. No replica to ask, a name that doesn't
+  resolve, or a list that can't be read count as a refusal. A failed renewal and a round take up to
+  7s, so at least three are tried before a permit expires.
+- **A replica** (`Answerer`) records when it confirms before answering, and must then refuse to be
+  promoted for W, 60s (`PromotableIn`): longer than T plus the up to 22s the server takes to be gone.
+  A sidecar that just started doesn't know what it confirmed before, so it counts as having just
+  confirmed.
+- **Messages** are HTTP on port 3055, signed with HMAC-SHA256 with the instance's key, over a prefix
+  telling a request from an answer. A request names its target, and carries the sidecar's random boot
+  ID and a growing counter, so a replica refuses a replay; an answer carries its request's signature
+  and the replica's name. The key and the list of replicas are read again at each use, from a mounted
+  Secret. A replayed request can still be accepted once by a replica whose sidecar restarted since:
+  that only delays a promotion.
+
+**What the promotion must respect**, for there never to be two primaries:
+
+- **Every member is asked, not only the candidate.** The primary's mounted list lags behind a scale
+  by up to a minute or so: it may be serving on the confirmations of older replicas, without having
+  asked a new one, which would then agree to be promoted. So no replica member may still be within
+  its W, pods being deleted included, and scaling must wait while the primary isn't ready.
+- **Agreeing is final.** A replica that agreed to a promotion must refuse every later confirmation,
+  its sidecar restarting included.
+
+Covered by `failsafe_test.go`, each side against the other over HTTP, forged and replayed messages
+included.
+
 ### Not done yet
 
-The rest of failover (fencing's failsafe, then the promotion) is still open. The open items are listed in
+The rest of failover (the failsafe in the pods, then the promotion) is still open. The open items are listed in
 [replication-research.md](replication-research.md), section 6.

@@ -14,19 +14,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command fence is the fencing sidecar of an Instance's Firebird pods: it
-// renews the primary's Lease and lets the server run only while it does
-// (see internal/fence).
+// Command fence is the fencing sidecar of an Instance's Firebird pods (see
+// internal/fence). On the primary (-lease), it renews the Lease and lets
+// the server run only while it does, or while every replica confirms
+// (-failsafe). On a replica (-listen), it confirms.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
+	"github.com/go-logr/logr"
 	coordinationclient "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -41,16 +46,40 @@ func main() {
 	}
 }
 
-func run() error {
-	namespace := flag.String("namespace", "", "The Lease's namespace.")
-	lease := flag.String("lease", "", "The name of the primary's Lease.")
-	member := flag.String("member", "", "The member this pod runs, the holder identity it renews the Lease as.")
-	permitFile := flag.String("permit", fence.PermitFile, "The permit file shared with the Firebird container.")
-	flag.Parse()
-	if *namespace == "" || *lease == "" || *member == "" {
-		return fmt.Errorf("-namespace, -lease and -member are required")
-	}
+type options struct {
+	namespace, lease, member, permit, failsafe, listen string
 
+	log logr.Logger
+}
+
+func run() error {
+	var o options
+	flag.StringVar(&o.member, "member", "", "The member this pod runs, the holder identity it renews the Lease as.")
+	flag.StringVar(&o.namespace, "namespace", "", "The Lease's namespace.")
+	flag.StringVar(&o.lease, "lease", "", "The name of the primary's Lease, on the primary.")
+	flag.StringVar(&o.permit, "permit", fence.PermitFile, "The permit file shared with the Firebird container.")
+	flag.StringVar(&o.failsafe, "failsafe", "", "The directory holding the failsafe's key and replicas.")
+	flag.StringVar(&o.listen, "listen", "", "The address to confirm on, on a replica.")
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	o.log = zap.New()
+	switch {
+	case o.member == "" || (o.lease == "") == (o.listen == ""):
+		return errors.New("-member and either -lease or -listen are required")
+	case o.listen != "" && o.failsafe == "":
+		return errors.New("-listen needs -failsafe")
+	case o.listen != "":
+		return confirm(ctx, o)
+	case o.namespace == "":
+		return errors.New("-lease needs -namespace")
+	}
+	return renew(ctx, o)
+}
+
+// renew runs the primary's side until ctx is done.
+func renew(ctx context.Context, o options) error {
 	config, err := rest.InClusterConfig()
 	if err != nil {
 		return fmt.Errorf("failed to get the cluster configuration: %w", err)
@@ -59,18 +88,50 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("failed to create the Lease client: %w", err)
 	}
-	permit, err := fence.NewPermit(*permitFile)
+	permit, err := fence.NewPermit(o.permit)
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-	(&fence.Renewer{
-		Leases: client.Leases(*namespace),
-		Name:   *lease,
-		Member: *member,
+	renewer := &fence.Renewer{
+		Leases: client.Leases(o.namespace),
+		Name:   o.lease,
+		Member: o.member,
 		Permit: permit,
-		Log:    zap.New(),
-	}).Run(ctx)
+		Log:    o.log,
+	}
+	if o.failsafe != "" {
+		confirmer, err := fence.NewConfirmer(o.failsafe, o.member)
+		if err != nil {
+			return err
+		}
+		renewer.Failsafe = confirmer.Confirm
+	}
+	renewer.Run(ctx)
+	return nil
+}
+
+// confirm runs a replica's side until ctx is done.
+func confirm(ctx context.Context, o options) error {
+	answerer, err := fence.NewAnswerer(o.failsafe, o.member, os.Getenv("POD_UID"), o.log)
+	if err != nil {
+		return err
+	}
+	server := &http.Server{
+		Addr:              o.listen,
+		Handler:           answerer.Handler(),
+		ReadHeaderTimeout: fence.ConfirmTimeout,
+		ReadTimeout:       fence.ConfirmTimeout,
+		WriteTimeout:      fence.ConfirmTimeout,
+		MaxHeaderBytes:    1 << 13,
+	}
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdown)
+	}()
+	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("failed to serve confirmations: %w", err)
+	}
 	return nil
 }

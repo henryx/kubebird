@@ -215,7 +215,10 @@ func TestTimings(t *testing.T) {
 	if RequestTimeout >= RenewPeriod || 3*RenewPeriod > LeaseDuration {
 		t.Errorf("renewals every %s (timeout %s) are too slow for a %s lease", RenewPeriod, RequestTimeout, LeaseDuration)
 	}
-	if stopped := LeaseDuration + ServerStopTimeout + 2*time.Second; stopped >= time.Minute {
-		t.Errorf("a fenced server may take %s to be gone, want less than 60s", stopped)
+	if stopped := LeaseDuration + ServerStopTimeout + 2*time.Second; stopped >= PromotionHold {
+		t.Errorf("a fenced server may take %s to be gone, want less than the %s replicas refuse promotion for", stopped, PromotionHold)
+	}
+	if round := RequestTimeout + ConfirmTimeout; 3*round > LeaseDuration {
+		t.Errorf("a failed renewal and a round of confirmations take up to %s, too long to try three within %s", round, LeaseDuration)
 	}
 }
