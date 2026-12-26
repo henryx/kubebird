@@ -59,6 +59,24 @@ func asyncTestInstance(replicas int32) *kubebirdv1.Instance {
 	return instance
 }
 
+const (
+	asyncTestEpoch = "test-uid 1"
+	// asyncTestNextEpoch is the volume's after a promotion.
+	asyncTestNextEpoch = "test-uid 2\n"
+	// asyncTestNoReplica is a promotion seen with no replica marked to
+	// receive the segment: archiving nothing mustn't read as a success.
+	asyncTestNoReplica = "an older one, no replica to ship to"
+)
+
+// claimArchive writes asyncTestEpoch next to the archive root, as
+// security-database-init does, returning the primary's environment
+// variable holding the same.
+func claimArchive(t *testing.T, root string) string {
+	t.Helper()
+	writeFile(t, filepath.Join(filepath.Dir(root), replicationEpochFileName), asyncTestEpoch+"\n")
+	return replicationEpochEnvName + "=" + asyncTestEpoch
+}
+
 // runArchiveScript runs asyncArchiveScript for the database a.fdb under sh,
 // with the archive root at root, the segment at segment, and the replica
 // list at root's sibling "replicas" (none written: nothing deleted).
@@ -66,6 +84,7 @@ func runArchiveScript(t *testing.T, root, segment string) error {
 	t.Helper()
 	cmd := exec.Command("sh", "-c", asyncArchiveScript, "sh",
 		segment, filepath.Base(segment), root, streamingTestDatabaseA, root+".replicas")
+	cmd.Env = append(os.Environ(), claimArchive(t, root))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Logf("archive script output:\n%s", out)
@@ -175,7 +194,7 @@ func TestAsyncArchiveScriptStagesOutsideSource(t *testing.T) {
 
 	cmd := exec.Command("sh", "-c", asyncArchiveScript, "sh",
 		segment, asyncTestSegment, root, streamingTestDatabaseA, root+".replicas")
-	cmd.Env = append(os.Environ(), "PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = append(os.Environ(), claimArchive(t, root), "PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("archive script: %v\n%s", err, out)
 	}
@@ -200,7 +219,7 @@ func TestAsyncArchiveScriptHungVolume(t *testing.T) {
 	if err != nil {
 		t.Skip("no timeout on PATH")
 	}
-	for hung := range strings.FieldsSeq("find test rm cp mv") {
+	for hung := range strings.FieldsSeq("cat find test rm cp mv") {
 		t.Run(hung, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "archive")
 			segment := filepath.Join(t.TempDir(), asyncTestSegment)
@@ -226,7 +245,7 @@ func TestAsyncArchiveScriptHungVolume(t *testing.T) {
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "sh", "-c", asyncArchiveScript, "sh",
 				segment, asyncTestSegment, root, streamingTestDatabaseA, root+".replicas")
-			cmd.Env = append(os.Environ(), "PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"))
+			cmd.Env = append(os.Environ(), claimArchive(t, root), "PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"))
 			// A hung stub left behind holds the output pipe open.
 			cmd.WaitDelay = time.Second
 			start := time.Now()
@@ -290,7 +309,7 @@ func TestAsyncReplicationInitScript(t *testing.T) {
 	got := asyncReplicationInitScript(asyncTestInstance(1))
 	dirs := "'/var/lib/firebird/replication/archive' '/var/lib/firebird/data/.kubebird-journal' " +
 		"'/var/lib/firebird/data/.kubebird-journal/security4.fdb' '/var/lib/firebird/data/.kubebird-journal/a.fdb'"
-	if want := "mkdir -p " + dirs + "\nchown firebird:firebird " + dirs + "\n"; got != want {
+	if want := "mkdir -p " + dirs + "\nchown firebird:firebird " + dirs + "\n" + replicationEpochScript; got != want {
 		t.Errorf("init script =\n%s\nwant\n%s", got, want)
 	}
 
@@ -305,7 +324,9 @@ func TestAsyncReplicationInitScript(t *testing.T) {
 	}
 	dir := t.TempDir()
 	script := strings.ReplaceAll(asyncReplicationInitScript(instance), replicationDataMountPath, filepath.Join(dir, "replication"))
-	if out, err := seedScriptCommand(t, dir, script).CombinedOutput(); err != nil {
+	cmd := seedScriptCommand(t, dir, script)
+	cmd.Env = append(cmd.Environ(), replicationEpochEnvName+"="+replicationEpoch(instance))
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("init script failed: %v\n%s", err, out)
 	}
 	for _, sub := range []string{"replication/archive", "data/" + replicationJournalDirName} {
@@ -315,6 +336,92 @@ func TestAsyncReplicationInitScript(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(dir, "chown.log")); !strings.Contains(got, filepath.Join(dir, "data", replicationJournalDirName)) {
 		t.Errorf("chown calls:\n%s\nwant the journal root chowned", got)
+	}
+}
+
+// TestReplicationEpochScript checks a primary claims the volume over an
+// older epoch, another Instance's or a damaged one, never a newer one.
+func TestReplicationEpochScript(t *testing.T) {
+	const own = "uid 10"
+	for _, c := range []struct{ name, volume, want string }{
+		{"new volume", "", own},
+		{"restarted", own, own},
+		{"just promoted", "uid 9", own},
+		{"old primary restarted", "uid 11", "uid 11"},
+		{"left by an earlier Instance", "uid0 99", own},
+		{"damaged", "uid x", own},
+	} {
+		dir := t.TempDir()
+		file := filepath.Join(dir, replicationEpochFileName)
+		if c.volume != "" {
+			writeFile(t, file, c.volume+"\n")
+		}
+		cmd := exec.Command("sh", "-c", "set -e\n"+strings.ReplaceAll(replicationEpochScript, replicationDataMountPath, dir))
+		cmd.Env = append(os.Environ(), replicationEpochEnvName+"="+own)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("%s: %v\n%s", c.name, err, out)
+		}
+		if got := readFile(t, file); got != c.want+"\n" {
+			t.Errorf("%s: epoch = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestAsyncArchiveScriptEpoch checks a primary of another epoch than the
+// volume's delivers nothing, fails, so it keeps its segments, and deletes
+// no replica's directory; a promotion during the copy counts too.
+func TestAsyncArchiveScriptEpoch(t *testing.T) {
+	realCp, err := exec.LookPath("cp")
+	if err != nil {
+		t.Skip("no cp on PATH")
+	}
+	for _, c := range []struct{ name, volume, own, promotedDuring string }{
+		{"an older one", asyncTestNextEpoch, asyncTestEpoch, ""},
+		{"an earlier Instance's", "uid0 1\n", asyncTestEpoch, ""},
+		{"no epoch on the volume", "", asyncTestEpoch, ""},
+		{"none in the pod", "\n", "", ""},
+		{asyncTestNoReplica, asyncTestNextEpoch, asyncTestEpoch, ""},
+		{"promoted during the copy", asyncTestEpoch + "\n", asyncTestEpoch, asyncTestNextEpoch},
+	} {
+		root := filepath.Join(t.TempDir(), "archive")
+		segment := filepath.Join(t.TempDir(), asyncTestSegment)
+		writeFile(t, segment, "segment content")
+		dir := filepath.Join(root, testReplica0, streamingTestDatabaseA)
+		// Unknown to this primary's replica list.
+		added := filepath.Join(root, testReplica1)
+		for _, d := range []string{dir, added} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c.name == asyncTestNoReplica {
+			writeFile(t, root+".replicas", testReplica0+"\n"+testReplica1+"\n")
+		} else {
+			writeFile(t, filepath.Join(dir, replicaReceiveMarkerName), "")
+		}
+		epoch := filepath.Join(filepath.Dir(root), replicationEpochFileName)
+		if c.volume != "" {
+			writeFile(t, epoch, c.volume)
+		}
+		stubs := t.TempDir()
+		if c.promotedDuring != "" {
+			writeStub(t, stubs, "cp", "echo '"+strings.TrimSpace(c.promotedDuring)+"' > "+shellQuote(epoch)+"\nexec "+shellQuote(realCp)+" \"$@\"\n")
+		} else if c.name != asyncTestNoReplica {
+			writeFile(t, root+".replicas", testReplica0+"\n")
+		}
+		cmd := exec.Command("sh", "-c", asyncArchiveScript, "sh",
+			segment, asyncTestSegment, root, streamingTestDatabaseA, root+".replicas")
+		cmd.Env = append(os.Environ(), replicationEpochEnvName+"="+c.own,
+			"PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"))
+		if err := cmd.Run(); err == nil {
+			t.Errorf("%s: archived, so Firebird would drop the segment", c.name)
+		}
+		if exists(filepath.Join(dir, asyncTestSegment)) {
+			t.Errorf("%s: the segment reached the replica", c.name)
+		}
+		if !exists(added) {
+			t.Errorf("%s: a replica's directory was deleted", c.name)
+		}
 	}
 }
 
@@ -356,6 +463,11 @@ func TestMutateStatefulSetAsyncReplication(t *testing.T) {
 	if init.Name != securityDatabaseInitContainerName ||
 		!hasVolumeMount(init.VolumeMounts, corev1.VolumeMount{Name: replicationDataVolumeName, MountPath: replicationDataMountPath}) {
 		t.Errorf("security-database-init mounts = %+v, want the replication volume", init.VolumeMounts)
+	}
+	for _, c := range []corev1.Container{init, template.Spec.Containers[0]} {
+		if !slices.Contains(c.Env, corev1.EnvVar{Name: replicationEpochEnvName, Value: replicationEpoch(instance)}) {
+			t.Errorf("%s env = %+v, want the epoch", c.Name, c.Env)
+		}
 	}
 	if !strings.HasSuffix(init.Command[2], asyncReplicationInitScript(instance)) {
 		t.Errorf("security-database-init script doesn't end with the async directories:\n%s", init.Command[2])

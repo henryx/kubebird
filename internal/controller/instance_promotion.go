@@ -226,6 +226,7 @@ func (r *InstanceReconciler) moveRoleToPromoted(ctx context.Context, instance *k
 		return replica.Name == pod.Name
 	})
 	status.SeedID = ""
+	status.Epoch++
 	status.Promotion = nil
 	instance.Status.Replicas = streamingReplicas(status.Replicas)
 	if err := r.Status().Update(ctx, instance); err != nil {

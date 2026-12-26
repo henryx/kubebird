@@ -33,8 +33,11 @@
   the manager's `FENCE_IMAGE`) renews the `<name>-primary` Lease as the new `<name>-firebird`
   ServiceAccount, and the server only runs while it does. While the API server can't be reached, it
   keeps running as long as every replica confirms, through a sidecar of its own on port 3055, and is
-  stopped 30 seconds after one doesn't. Needs Kubernetes 1.29 or later; the operator gains permissions on Leases,
+  stopped 30 seconds after one doesn't. Every member also renews a Lease of its own, `<name>-<n>`.
+  Needs Kubernetes 1.29 or later; the operator gains permissions on Leases,
   ServiceAccounts, Roles and RoleBindings.
+- In async mode, only the current primary can ship journal segments: each move of the primary role
+  raises `status.replication.epoch`, and an older primary's archive command refuses to run.
 - Liveness and readiness probes (TCP on 3050) on every primary: a hung server is restarted, and the
   `<name>` Service only routes to a server accepting connections.
 - The primary side of sync replication. With `replicas` greater than 0, Kubebird publishes every

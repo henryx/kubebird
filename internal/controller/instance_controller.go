@@ -333,7 +333,7 @@ func (r *InstanceReconciler) reconcileSecrets(ctx context.Context, instance *kub
 
 // reconcilePrimaryDependencies ensures what the primary's pod needs to
 // start: its PVCs and, when it's fenced, the Lease its server only runs
-// while holding.
+// while holding (with what the replicas' sidecars need).
 func (r *InstanceReconciler) reconcilePrimaryDependencies(ctx context.Context, instance *kubebirdv1.Instance) error {
 	if err := r.reconcilePVCs(ctx, instance); err != nil {
 		return err

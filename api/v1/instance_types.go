@@ -810,6 +810,13 @@ type ReplicationStatus struct {
 	// +optional
 	Promotion *Promotion `json:"promotion,omitempty"`
 
+	// epoch counts the moves of the primary role. In async mode, only the
+	// primary of the current epoch archives journal segments to the
+	// replication volume, so an old primary's never reach the replicas.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	Epoch int64 `json:"epoch,omitempty"`
+
 	// primaryNotReadySince is when the operator first saw the primary's pod
 	// not ready, while failover is enabled and a replica is streaming.
 	// Unset while the pod is ready, or held on purpose (a seed, a version

@@ -70,6 +70,12 @@ const (
 	// its segments there. Replicas ignore hidden files (confirmed).
 	replicaReceiveMarkerName = ".kubebird-receive"
 
+	// replicationEpochFileName, on the replication volume, holds the epoch
+	// of the primary allowed to archive there (see replicationEpoch), and
+	// replicationEpochEnvName, in the primary's pod, that pod's own.
+	replicationEpochFileName = ".kubebird-epoch"
+	replicationEpochEnvName  = "KUBEBIRD_EPOCH"
+
 	// replicationArchiveScriptKey is the archive command's key in the
 	// replication Secret, and replicationReplicasKey the list of the
 	// replica pods (one name per line), both in replicationAsyncDir, where
@@ -126,6 +132,12 @@ const (
 // effort: nothing else would, and segments would pile up there. Without a
 // readable list nothing is deleted.
 //
+// A primary whose epoch isn't the volume's archives nothing, nor deletes
+// any directory (its replica list is outdated too): another member was
+// promoted. It's checked again right before each rename, the copy before
+// it being the only slow step. The command fails, so the old primary keeps
+// its segments.
+//
 // Every access to the replication volume runs under timeout, as a command
 // of its own (find, test, rm, cp, mv; never a glob or a shell builtin, which
 // timeout can't bound): an unreachable NFS server tends to hang a hard
@@ -151,10 +163,17 @@ vol() {
 	[ "$s" -lt 124 ] || exit 1
 	return "$s"
 }
+current() {
+	[ -n "$` + replicationEpochEnvName + `" ] || exit 1
+	e=$(vol ` + replicationVolumeTimeoutSeconds + ` cat "$epoch") || exit 1
+	[ "$e" = "$` + replicationEpochEnvName + `" ] || exit 1
+}
 deliver() {
+	current
 	replicas=$(vol ` + replicationVolumeTimeoutSeconds + ` find "$3" -mindepth 1 -maxdepth 1 -type d ! -name '.*') || return 1
 	for r in $replicas; do
 		if [ -f "$5" ] && ! grep -qxF "$(basename "$r")" "$5"; then
+			current
 			vol ` + replicationVolumeTimeoutSeconds + ` rm -rf "$r" || true
 			continue
 		fi
@@ -162,12 +181,14 @@ deliver() {
 		vol ` + replicationVolumeTimeoutSeconds + ` test -f "$d` + replicaReceiveMarkerName + `" || continue
 		vol ` + replicationVolumeTimeoutSeconds + ` test -f "$d$2" && continue
 		vol ` + replicationCopyTimeoutSeconds + ` cp "$1" "$r/.$4.$2.tmp" || return 1
+		current
 		vol ` + replicationVolumeTimeoutSeconds + ` mv -f "$r/.$4.$2.tmp" "$d$2" || return 1
 	done
 }
 IFS='
 '
 set -f
+epoch="${3%/*}/` + replicationEpochFileName + `"
 deliver "$@"
 `
 
@@ -202,6 +223,39 @@ func replicationPVCName(instance *kubebirdv1.Instance) string {
 
 // replicationArchiveRoot is the archive directory in the primary's pod.
 var replicationArchiveRoot = path.Join(replicationDataMountPath, replicationArchiveDirName)
+
+// replicationEpoch returns the primary's epoch, "<Instance UID> <n>", n
+// growing with every move of the role (status.replication.epoch): the UID
+// makes a volume left by another Instance of the same name start over. It
+// reaches the archive command through the pod's environment, fixed for the
+// pod's life, never through the replication Secret: an old primary's pod
+// mounts that too, and would get the new epoch as soon as it's refreshed.
+func replicationEpoch(instance *kubebirdv1.Instance) string {
+	epoch := int64(0)
+	if instance.Status.Replication != nil {
+		epoch = instance.Status.Replication.Epoch
+	}
+	return fmt.Sprintf("%s %d", instance.UID, epoch)
+}
+
+// replicationEpochScript claims the replication volume for this primary,
+// from security-database-init, so before it writes anything: its epoch
+// ($KUBEBIRD_EPOCH) replaces an older one, another Instance's or a damaged
+// one, never a newer one, which an old primary restarting would find. The
+// file is written in place, not renamed: an NFS client checks a file it
+// opens with the server, but may look up the name it had for a while. A
+// reader catching it half written refuses to archive, and tries again.
+var replicationEpochScript = fmt.Sprintf(`EPOCH_FILE=%[1]s
+current=
+if [ -f "$EPOCH_FILE" ]; then
+	current=$(cat "$EPOCH_FILE") || exit 1
+fi
+if [ "${current%%%% *}" = "${%[2]s%%%% *}" ] && [ "${current##* }" -gt "${%[2]s##* }" ] 2>/dev/null; then
+	echo "Another member was promoted since: this one no longer archives (epoch $%[2]s, now $current)"
+else
+	printf '%%s\n' "$%[2]s" > "$EPOCH_FILE" || exit 1
+fi
+`, shellQuote(path.Join(replicationDataMountPath, replicationEpochFileName)), replicationEpochEnvName)
 
 // replicationJournalDir returns the journal_directory of a replicated
 // database, on the primary's PVC.
@@ -261,7 +315,7 @@ func asyncReplicationConfig(instance *kubebirdv1.Instance) string {
 // journal directories replication.conf names (Firebird doesn't, and
 // commits made without one are never journaled), and the archive root on
 // the replication volume, owned by the firebird user the archive command
-// runs as.
+// runs as, then claims the volume (replicationEpochScript).
 func asyncReplicationInitScript(instance *kubebirdv1.Instance) string {
 	databases := asyncJournaledDatabases(instance)
 	// The journal root is listed on its own: before the first seed no
@@ -272,7 +326,8 @@ func asyncReplicationInitScript(instance *kubebirdv1.Instance) string {
 	for _, name := range databases {
 		dirs = append(dirs, shellQuote(replicationJournalDir(name)))
 	}
-	return fmt.Sprintf("mkdir -p %[1]s\nchown %[2]s %[1]s\n", strings.Join(dirs, " "), fileOwner)
+	return fmt.Sprintf("mkdir -p %[1]s\nchown %[2]s %[1]s\n", strings.Join(dirs, " "), fileOwner) +
+		replicationEpochScript
 }
 
 // addAsyncReplicationToPodTemplate mounts, in async mode, the archive
@@ -296,8 +351,10 @@ func addAsyncReplicationToPodTemplate(sts *appsv1.StatefulSet, instance *kubebir
 		},
 	})
 	data := corev1.VolumeMount{Name: replicationDataVolumeName, MountPath: replicationDataMountPath}
+	epoch := corev1.EnvVar{Name: replicationEpochEnvName, Value: replicationEpoch(instance)}
 	for i := range spec.Containers {
 		if spec.Containers[i].Name == containerName {
+			spec.Containers[i].Env = append(spec.Containers[i].Env, epoch)
 			spec.Containers[i].VolumeMounts = append(spec.Containers[i].VolumeMounts, corev1.VolumeMount{
 				Name:      replicationVolumeName,
 				MountPath: replicationAsyncDir,
@@ -307,6 +364,7 @@ func addAsyncReplicationToPodTemplate(sts *appsv1.StatefulSet, instance *kubebir
 	}
 	for i := range spec.InitContainers {
 		if spec.InitContainers[i].Name == securityDatabaseInitContainerName {
+			spec.InitContainers[i].Env = append(spec.InitContainers[i].Env, epoch)
 			spec.InitContainers[i].VolumeMounts = append(spec.InitContainers[i].VolumeMounts, data)
 		}
 	}

@@ -270,6 +270,40 @@ spec:
 			expectNoReconcileError(asyncReplicationInstanceName)
 		})
 
+		It("should ship nothing while the volume belongs to another primary", func() {
+			// As a promotion leaves it to an old primary still running.
+			inPrimary := func(script string) string {
+				output, err := utils.Run(exec.Command("kubectl", "exec", repl.podName(), "-n", namespace, "-c", firebirdContainer,
+					"--", "sh", "-c", script))
+				Expect(err).NotTo(HaveOccurred())
+				return strings.TrimSpace(output)
+			}
+			const epochFile = "/var/lib/firebird/replication/.kubebird-epoch"
+			own := inPrimary("printenv KUBEBIRD_EPOCH")
+			Expect(own).To(HaveSuffix(" 0"))
+			Expect(inPrimary("cat " + epochFile)).To(Equal(own))
+			before := count(Default, repl.replicaHost(0))
+			Expect(before).To(Equal(count(Default, "localhost")))
+
+			inPrimary("echo 'another-uid 1' > " + epochFile)
+			repl.sql(Default, "localhost", replicationDatabase, "INSERT INTO MARKER VALUES (900);\nCOMMIT;")
+			Consistently(func(g Gomega) {
+				g.Expect(count(g, repl.replicaHost(0))).To(Equal(before))
+			}, 30*time.Second, 5*time.Second).Should(Succeed())
+
+			By("shipping it, with no gap, once the volume is this primary's again")
+			inPrimary("printenv KUBEBIRD_EPOCH > " + epochFile)
+			// Not a row on every poll: the replica, a few seconds behind,
+			// would never hold them all. Counting on the primary attaches
+			// to it, which is enough for Firebird to retry.
+			repl.sql(Default, "localhost", replicationDatabase, "INSERT INTO MARKER VALUES (901);\nCOMMIT;")
+			Eventually(func(g Gomega) {
+				repl.expectStreaming(g, 1, securityDatabase, replicationDatabase)
+				g.Expect(count(g, repl.replicaHost(0))).To(Equal(count(g, "localhost")))
+			}, asyncShipTimeout, 5*time.Second).Should(Succeed())
+			expectNoReconcileError(asyncReplicationInstanceName)
+		})
+
 		It("should seed a second replica when scaled to 2", func() {
 			cmd := exec.Command("kubectl", "scale", "instance", asyncReplicationInstanceName, "-n", namespace, "--replicas=2")
 			_, err := utils.Run(cmd)

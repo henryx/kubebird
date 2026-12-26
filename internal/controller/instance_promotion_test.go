@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -251,8 +252,10 @@ func TestLegacyPromotionFlow(t *testing.T) {
 	if err := r.Get(ctx, client.ObjectKeyFromObject(instance), stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored.Status.PrimaryMember != testPrimaryMember || stored.Status.Replication.Promotion != nil {
-		t.Errorf("stored status: primary %s, promotion %+v", stored.Status.PrimaryMember, stored.Status.Replication.Promotion)
+	replication := stored.Status.Replication
+	if got, want := fmt.Sprint(stored.Status.PrimaryMember, replication.Promotion == nil, replication.Epoch),
+		fmt.Sprint(testPrimaryMember, true, int64(1)); got != want {
+		t.Errorf("stored primary, promotion cleared, epoch = %s, want %s", got, want)
 	}
 	if handled, err := r.reconcilePromotion(ctx, instance); handled || err != nil {
 		t.Errorf("after the promotion: handled %v, err %v; want the reconcile back", handled, err)

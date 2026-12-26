@@ -17,7 +17,8 @@ limitations under the License.
 // Command fence is the fencing sidecar of an Instance's Firebird pods (see
 // internal/fence). On the primary (-lease), it renews the Lease and lets
 // the server run only while it does, or while every replica confirms
-// (-failsafe). On a replica (-listen), it confirms.
+// (-failsafe). On a replica (-listen), it confirms. On either, it renews
+// the member's own Lease, named after it.
 package main
 
 import (
@@ -55,7 +56,7 @@ type options struct {
 func run() error {
 	var o options
 	flag.StringVar(&o.member, "member", "", "The member this pod runs, the holder identity it renews the Lease as.")
-	flag.StringVar(&o.namespace, "namespace", "", "The Lease's namespace.")
+	flag.StringVar(&o.namespace, "namespace", "", "The Leases' namespace.")
 	flag.StringVar(&o.lease, "lease", "", "The name of the primary's Lease, on the primary.")
 	flag.StringVar(&o.permit, "permit", fence.PermitFile, "The permit file shared with the Firebird container.")
 	flag.StringVar(&o.failsafe, "failsafe", "", "The directory holding the failsafe's key and replicas.")
@@ -66,20 +67,11 @@ func run() error {
 	defer stop()
 	o.log = zap.New()
 	switch {
-	case o.member == "" || (o.lease == "") == (o.listen == ""):
-		return errors.New("-member and either -lease or -listen are required")
+	case o.member == "" || o.namespace == "" || (o.lease == "") == (o.listen == ""):
+		return errors.New("-member, -namespace and either -lease or -listen are required")
 	case o.listen != "" && o.failsafe == "":
 		return errors.New("-listen needs -failsafe")
-	case o.listen != "":
-		return confirm(ctx, o)
-	case o.namespace == "":
-		return errors.New("-lease needs -namespace")
 	}
-	return renew(ctx, o)
-}
-
-// renew runs the primary's side until ctx is done.
-func renew(ctx context.Context, o options) error {
 	config, err := rest.InClusterConfig()
 	if err != nil {
 		return fmt.Errorf("failed to get the cluster configuration: %w", err)
@@ -88,12 +80,23 @@ func renew(ctx context.Context, o options) error {
 	if err != nil {
 		return fmt.Errorf("failed to create the Lease client: %w", err)
 	}
+	leases := client.Leases(o.namespace)
+	// On its own, so a slow renewal never delays the primary's Lease.
+	go (&fence.Heartbeat{Leases: leases, Member: o.member, Log: o.log}).Run(ctx)
+	if o.listen != "" {
+		return confirm(ctx, o)
+	}
+	return renew(ctx, o, leases)
+}
+
+// renew runs the primary's side until ctx is done.
+func renew(ctx context.Context, o options, leases coordinationclient.LeaseInterface) error {
 	permit, err := fence.NewPermit(o.permit)
 	if err != nil {
 		return err
 	}
 	renewer := &fence.Renewer{
-		Leases: client.Leases(o.namespace),
+		Leases: leases,
 		Name:   o.lease,
 		Member: o.member,
 		Permit: permit,

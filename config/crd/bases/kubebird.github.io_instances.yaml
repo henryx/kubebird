@@ -1755,6 +1755,14 @@ spec:
                   replication tracks the replicas while spec.replicas is greater than
                   0, or while there are replicas left to remove.
                 properties:
+                  epoch:
+                    description: |-
+                      epoch counts the moves of the primary role. In async mode, only the
+                      primary of the current epoch archives journal segments to the
+                      replication volume, so an old primary's never reach the replicas.
+                    format: int64
+                    minimum: 0
+                    type: integer
                   logOffset:
                     description: |-
                       logOffset is how far, in bytes, the operator has read the primary's

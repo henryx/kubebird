@@ -220,6 +220,17 @@ spec:
 				"-o", "jsonpath={.spec.holderIdentity} {.spec.renewTime}"))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(HavePrefix(string(repl) + "-0 2"))
+			// Each member's own Lease, renewed whatever its role.
+			memberRenewed := func(member string) string {
+				renewed, err := utils.Run(exec.Command("kubectl", "get", "lease", member, "-n", namespace,
+					"-o", "jsonpath={.spec.renewTime}"))
+				Expect(err).NotTo(HaveOccurred())
+				return renewed
+			}
+			members := []string{string(repl) + "-0", repl.replicaMember(0)}
+			for _, member := range members {
+				Expect(memberRenewed(member)).NotTo(BeEmpty(), member)
+			}
 
 			By("stopping the operator, which would put the Lease back, and moving it to the replica")
 			scaleOperator(0)
@@ -236,9 +247,16 @@ spec:
 
 			By("stopping the server, and holding it past the liveness window")
 			Eventually(serverUp, 30*time.Second, time.Second).Should(BeFalse())
+			fenced := map[string]string{}
+			for _, member := range members {
+				fenced[member] = memberRenewed(member)
+			}
 			Consistently(serverUp, 100*time.Second, 5*time.Second).Should(BeFalse())
 			Expect(repl.podField(Default, "{.status.containerStatuses[0].ready}")).To(Equal("false"))
 			Expect(repl.podField(Default, restarts)).To(Equal(before))
+			for _, member := range members {
+				Expect(memberRenewed(member)).NotTo(Equal(fenced[member]), "%s stopped renewing its own Lease", member)
+			}
 
 			By("serving again once the operator puts the Lease back")
 			scaleOperator(1)

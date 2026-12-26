@@ -70,7 +70,7 @@ func TestFencedPodTemplate(t *testing.T) {
 		t.Errorf("first init container = %s (%s, restartPolicy %v), want the native sidecar",
 			sidecar.Name, sidecar.Image, sidecar.RestartPolicy)
 	}
-	if want := []string{"-namespace=default", "-lease=" + testPrimaryLease, "-member=" + testPrimaryMember, "-failsafe=" + fence.FailsafeDir}; !slices.Equal(sidecar.Args, want) {
+	if want := []string{"-namespace=default", "-member=" + testPrimaryMember, "-lease=" + testPrimaryLease, "-failsafe=" + fence.FailsafeDir}; !slices.Equal(sidecar.Args, want) {
 		t.Errorf("sidecar args = %v, want %v", sidecar.Args, want)
 	}
 	if len(spec.InitContainers) != 3 || spec.InitContainers[2].Name != replicaSeedContainerName {
@@ -127,18 +127,22 @@ func TestFailsafeReplicaPodTemplate(t *testing.T) {
 		t.Errorf("first init container = %s (%s, restartPolicy %v), want the native sidecar",
 			sidecar.Name, sidecar.Image, sidecar.RestartPolicy)
 	}
-	if want := []string{"-listen=:3055", "-member=" + testReplicaMember, "-failsafe=" + fence.FailsafeDir}; !slices.Equal(sidecar.Args, want) {
+	if want := []string{"-namespace=default", "-member=" + testReplicaMember, "-listen=:3055",
+		"-failsafe=" + fence.FailsafeDir}; !slices.Equal(sidecar.Args, want) {
 		t.Errorf("sidecar args = %v, want %v", sidecar.Args, want)
 	}
 	if len(sidecar.Env) != 1 || sidecar.Env[0].Name != podUIDEnvName || sidecar.Env[0].ValueFrom.FieldRef.FieldPath != "metadata.uid" {
 		t.Errorf("sidecar env = %+v, want the pod's UID", sidecar.Env)
 	}
-	if ptr.Deref(spec.AutomountServiceAccountToken, true) || spec.ServiceAccountName != "" {
-		t.Error("a replica's pod gets a token")
+	if ptr.Deref(spec.AutomountServiceAccountToken, true) || spec.ServiceAccountName != testServiceAccount {
+		t.Errorf("service account %q, automount %v; want %s, false",
+			spec.ServiceAccountName, spec.AutomountServiceAccountToken, testServiceAccount)
 	}
 	for _, c := range append(slices.Clone(spec.InitContainers), spec.Containers...) {
-		if mounted := mountsVolume(c, failsafeVolumeName); mounted != (c.Name == fenceContainerName) {
-			t.Errorf("container %s mounts the failsafe's Secret: %v", c.Name, mounted)
+		for _, volume := range []string{fenceTokenVolumeName, failsafeVolumeName} {
+			if mounted := mountsVolume(c, volume); mounted != (c.Name == fenceContainerName) {
+				t.Errorf("container %s mounts %s: %v", c.Name, volume, mounted)
+			}
 		}
 	}
 	if !slices.ContainsFunc(spec.Volumes, func(v corev1.Volume) bool {
@@ -150,6 +154,7 @@ func TestFailsafeReplicaPodTemplate(t *testing.T) {
 	instance.Spec.Replication.Failover.Enabled = ptr.To(false)
 	spec = render()
 	if slices.Contains(containerNames(spec.InitContainers), fenceContainerName) || spec.AutomountServiceAccountToken != nil ||
+		spec.ServiceAccountName != "" || spec.DeprecatedServiceAccount != "" ||
 		slices.ContainsFunc(spec.Volumes, func(v corev1.Volume) bool { return v.Name == failsafeVolumeName }) {
 		t.Errorf("without failover: still there: %+v", spec)
 	}
@@ -252,9 +257,9 @@ func TestReconcileFencing(t *testing.T) {
 	if err := get(testServiceAccount, role); err != nil {
 		t.Fatal(err)
 	}
-	if len(role.Rules) != 1 || !slices.Equal(role.Rules[0].ResourceNames, []string{testPrimaryLease}) ||
+	if len(role.Rules) != 1 || !slices.Equal(role.Rules[0].ResourceNames, []string{testPrimaryLease, testPrimaryMember, testReplicaMember}) ||
 		!slices.Equal(role.Rules[0].Resources, []string{"leases"}) || !slices.Equal(role.Rules[0].Verbs, []string{"get", "update"}) {
-		t.Errorf("Role rules = %+v, want get and update on the Lease only", role.Rules)
+		t.Errorf("Role rules = %+v, want get and update on the instance's Leases only", role.Rules)
 	}
 	if err := get(testServiceAccount, binding); err != nil {
 		t.Fatal(err)
@@ -312,6 +317,65 @@ func TestReconcileFencing(t *testing.T) {
 	if err := get(testServiceAccount, &corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
 		t.Errorf("ServiceAccount after the release = %v, want it gone", err)
 	}
+}
+
+// TestReconcileMemberLeases checks each member has a Lease of its own,
+// following spec.replicas, its renewals kept, the primary's Lease and
+// another instance's left alone, and none left without fencing.
+func TestReconcileMemberLeases(t *testing.T) {
+	ctx := context.Background()
+	instance := replicaTestInstance(2)
+	foreignMember := foreignTestInstance + "-0"
+	other := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: foreignMember, Namespace: instance.Namespace,
+		Labels: map[string]string{instanceLabelKey: foreignTestInstance, memberLabelKey: foreignMember}}}
+	r := replicationTestReconciler(t, instance, instance, other)
+	leases := func() []string {
+		t.Helper()
+		var list coordinationv1.LeaseList
+		if err := r.List(ctx, &list, client.InNamespace(instance.Namespace)); err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, 0, len(list.Items))
+		for _, lease := range list.Items {
+			names = append(names, lease.Name)
+			if lease.Labels[memberLabelKey] == lease.Name && lease.Name != other.Name && ptr.Deref(lease.Spec.HolderIdentity, "") != lease.Name {
+				t.Errorf("Lease %s held by %v", lease.Name, lease.Spec.HolderIdentity)
+			}
+		}
+		slices.Sort(names)
+		return names
+	}
+	step := func(when string, want ...string) {
+		t.Helper()
+		if err := r.reconcileFencing(ctx, instance); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.releaseFencing(ctx, instance, true); err != nil {
+			t.Fatal(err)
+		}
+		if got := leases(); !slices.Equal(got, want) {
+			t.Errorf("%s: Leases = %v, want %v", when, got, want)
+		}
+	}
+	step("two replicas", other.Name, testPrimaryMember, testReplicaMember, testReplicaMember2, testPrimaryLease)
+
+	lease := &coordinationv1.Lease{}
+	key := client.ObjectKey{Namespace: instance.Namespace, Name: testReplicaMember}
+	if err := r.Get(ctx, key, lease); err != nil {
+		t.Fatal(err)
+	}
+	renewed := metav1.NowMicro()
+	lease.Spec.RenewTime = &renewed
+	if err := r.Update(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	instance.Spec.Replicas = 1
+	step("one replica", other.Name, testPrimaryMember, testReplicaMember, testPrimaryLease)
+	if err := r.Get(ctx, key, lease); err != nil || lease.Spec.RenewTime == nil {
+		t.Errorf("the kept Lease = %+v (%v), want its renewal kept", lease.Spec, err)
+	}
+	instance.Spec.Replication.Failover.Enabled = ptr.To(false)
+	step("failover disabled", other.Name)
 }
 
 // TestLeaseHolderChanged checks renewals don't trigger reconciles, while a

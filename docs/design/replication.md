@@ -914,7 +914,7 @@ included.
 Wired in on 2026-12-26 (`instance_fencing.go`), when `fencingEnabled`.
 
 - **The replicas** (`addFailsafeToReplicaPodTemplate`) carry the sidecar as their first init container,
-  so it confirms through the seed's hold too. It never calls the API server, so the pod gets no token.
+  so it confirms through the seed's hold too.
   Adding it, or changing `failover.enabled`, changes the replicas' template: each restarts once, and
   in sync mode is seeded again.
 - **The Secret** (`reconcileFailsafeSecret`), `<name>-fence`, holds the key, generated once, and the
@@ -938,6 +938,46 @@ replica's sidecar frozen (`SIGSTOP`) too, it stopped 31 seconds later and stayed
 within seconds of the sidecar resuming, and through the API server's return. No Firebird or sidecar
 container restarted. No e2e spec does this yet: it also takes down the operator and the cluster's
 controllers.
+
+### A Lease per member
+
+Built on 2026-12-26 (`reconcileMemberLeases`, `internal/fence/heartbeat.go`). Each member's sidecar,
+whatever the member's role, renews a Lease named after the member (`<name>-<n>`) every 10 seconds, on
+its own: it grants nothing and never delays the primary's. It tells the operator that a member's node
+reaches the API server again, which a fenced old primary's readiness never does. **Nothing reads it
+yet**: the promotion will.
+
+- The operator creates the Leases and deletes those of members gone, or all of them once fencing is
+  off. Their label is `kubebird.github.io/member`; the primary's Lease doesn't carry it.
+- The replicas' sidecars now need a token, so their pods run as `<name>-firebird` too, whose Role
+  lists every Lease by name, following `spec.replicas`.
+
+### The epoch, in async mode
+
+Built on 2026-12-26. It stops what timing can't: an old primary frozen (a paused VM, say) through a
+promotion, waking up to ship a segment before it notices the lost Lease.
+
+- **The epoch** (`replicationEpoch`) is `<Instance UID> <n>`, `n` being `status.replication.epoch`,
+  incremented in the same status update that moves the role. The UID makes a volume left by an earlier
+  `Instance` of the same name start over.
+- **The primary's own** is in its pod's environment (`KUBEBIRD_EPOCH`), fixed for the pod's life, and
+  inherited by the archive command (confirmed against 4.0.3 and 5.0.4). Not in the replication Secret:
+  the old primary mounts that too, and would get the new epoch as soon as the kubelet refreshed it.
+- **The volume's** is `.kubebird-epoch`, written by `security-database-init` before the server starts
+  (`replicationEpochScript`), over anything but a newer one.
+- **The archive command** refuses, failing, unless both are equal: first of all, before deleting the
+  directory of a replica missing from its list (an old primary's list is outdated too), and right
+  before each rename. So the old primary keeps its segments, for a manual recovery.
+- **What's left open:** a primary frozen between that last check and the rename itself, a single short
+  call, still delivers that one segment.
+- An epoch file deleted by hand stops the shipping until the primary restarts.
+
+**What the promotion must respect:** the epoch must be on the volume before the replicas apply their
+last segments and reset, not only once the new primary's pod starts.
+
+Covered by `TestReconcileMemberLeases`, `TestHeartbeat`, `TestReplicationEpochScript` and
+`TestAsyncArchiveScriptEpoch`, and by both replication e2e suites: the members' Leases renewed while
+the primary is fenced, and nothing shipped while the volume holds another epoch.
 
 ### Not done yet
 
