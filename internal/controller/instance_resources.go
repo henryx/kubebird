@@ -550,6 +550,8 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	addReplicationToPodTemplate(sts, instance, password)
 	addAsyncReplicationToPodTemplate(sts, instance)
 	addReplicaSeedToPodTemplate(sts, instance, image)
+	// Last: the sidecar goes before every other init container.
+	addFencingToPodTemplate(sts, instance, r.fenceImage())
 	// Copied as is: changing spec.affinity changes the pod template, so the
 	// pod is rescheduled under the new rules.
 	template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()

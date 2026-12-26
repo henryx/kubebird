@@ -1,8 +1,8 @@
 name: Release fence
 
 # Triggered by pushing a "fence-X.Y.Z" tag (e.g. "fence-1.0.0"), which
-# release.yml doesn't match. Runs the Lint and Tests workflows first and only
-# proceeds if both pass, then builds the fencing sidecar's image (cmd/fence)
+# release.yml doesn't match. Runs the Lint, Tests, E2E Tests and Test Chart
+# workflows first and only proceeds if all of them pass, then builds the fencing sidecar's image (cmd/fence)
 # and pushes it to quay.io tagged with the version, without "fence-". The
 # sidecar is versioned apart from the operator, which names the version it
 # runs: there is no "latest" tag and no GitHub Release.
@@ -29,8 +29,18 @@ jobs:
     permissions:
       contents: read
 
+  test-e2e:
+    uses: ./.github/workflows/test-e2e.yml
+    permissions:
+      contents: read
+
+  test-chart:
+    uses: ./.github/workflows/test-chart.yml
+    permissions:
+      contents: read
+
   release-fence:
-    needs: [lint, test]
+    needs: [lint, test, test-e2e, test-chart]
     permissions:
       contents: read
     name: Build and push the fencing sidecar's image

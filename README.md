@@ -61,7 +61,8 @@
 
 ### Prerequisites
 
-- A Kubernetes cluster you have `cluster-admin` on (needed to install the CRD and RBAC).
+- A Kubernetes 1.29 or later cluster (for native sidecar containers) you have `cluster-admin` on
+  (needed to install the CRD and RBAC).
 - `kubectl`, configured against that cluster, and Helm to install the chart.
 - To build from source: Go (see `go.mod` for the required version), `make`, and a container tool
   (Docker or podman) if you also want to build/push your own manager image.

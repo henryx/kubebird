@@ -235,9 +235,10 @@ func TestReplicaSeedFlow(t *testing.T) {
 	// The primary's pod template now holds it for that seed.
 	sts := replicationTestStatefulSet(t, r, instance)
 	inits := sts.Spec.Template.Spec.InitContainers
-	if len(inits) != 2 || inits[0].Name != securityDatabaseInitContainerName || inits[1].Name != replicaSeedContainerName ||
-		!strings.Contains(inits[1].Command[2], replicaSeedDoneMarker(seedID)) {
-		t.Fatalf("init containers = %+v, want security-database-init then replica-seed for seed %s", inits, seedID)
+	if names := containerNames(inits); !slices.Equal(names, []string{
+		fenceContainerName, securityDatabaseInitContainerName, replicaSeedContainerName,
+	}) || !strings.Contains(inits[2].Command[2], replicaSeedDoneMarker(seedID)) {
+		t.Fatalf("init containers = %v, want fence, security-database-init then replica-seed for seed %s", names, seedID)
 	}
 	if got := sts.Spec.Template.Annotations[replicaSeedIDAnnotationKey]; got != seedID {
 		t.Fatalf("seed ID annotation = %q, want %q", got, seedID)

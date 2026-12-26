@@ -342,14 +342,14 @@ func TestPrimaryReplicationLogMount(t *testing.T) {
 	if !mounted {
 		t.Fatal("replication.log isn't mounted from the primary's PVC into the firebird container")
 	}
-	if init := sts.Spec.Template.Spec.InitContainers[0].Command[2]; !strings.HasSuffix(init, replicationLogInitScript()) {
+	if init := testSecurityInitScript(t, sts); !strings.HasSuffix(init, replicationLogInitScript()) {
 		t.Fatalf("security-database-init doesn't end creating the log:\n%s", init)
 	}
 
 	instance = replicationTestInstance(0)
 	r = replicationTestReconciler(t, instance, instance)
 	sts = replicationTestStatefulSet(t, r, instance)
-	if strings.Contains(sts.Spec.Template.Spec.InitContainers[0].Command[2], replicationLogFileName) {
+	if strings.Contains(testSecurityInitScript(t, sts), replicationLogFileName) {
 		t.Fatal("an Instance without replicas creates the log")
 	}
 	for _, m := range sts.Spec.Template.Spec.Containers[0].VolumeMounts {

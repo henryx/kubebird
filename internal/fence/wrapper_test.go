@@ -18,6 +18,7 @@ package fence
 
 import (
 	"bytes"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -235,6 +236,59 @@ func TestWrapperStopsWithPod(t *testing.T) {
 		if w.up() || serving != strings.Contains(w.log(), "pkill -TERM -x fbguard") {
 			t.Errorf("serving %v: still up %v, calls %q", serving, w.up(), w.log())
 		}
+	}
+}
+
+// TestLivenessScript checks the probe passes while the server answers, or
+// is held without a permit, and fails when a server allowed to run doesn't.
+func TestLivenessScript(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	port := listener.Addr().(*net.TCPAddr).Port
+	// Bound but not listening: refused, and nobody else can take it, as
+	// they could a port just closed.
+	closed, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Close(closed) }()
+	if err := syscall.Bind(closed, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := syscall.Getsockname(closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := bound.(*syscall.SockaddrInet4).Port
+	permit, err := NewPermit(filepath.Join(t.TempDir(), "permit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := func(port int) bool {
+		return exec.Command("bash", "-c", livenessScript(permit.path, port)).Run() == nil
+	}
+	now, err := Uptime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := permit.Grant(now + time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if !live(port) {
+		t.Error("fails with the server answering")
+	}
+	if live(closedPort) {
+		t.Error("passes with a server allowed to run not answering")
+	}
+	if err := permit.Revoke(); err != nil {
+		t.Fatal(err)
+	}
+	if !live(closedPort) {
+		t.Error("fails while the server is held")
 	}
 }
 

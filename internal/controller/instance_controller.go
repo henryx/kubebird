@@ -24,7 +24,9 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,6 +35,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -126,6 +129,10 @@ type InstanceReconciler struct {
 	// reconcileReplicationLog); zero means
 	// DefaultReplicationLogPollInterval.
 	ReplicationLogPollInterval time.Duration
+
+	// FenceImage is the fencing sidecar's image; empty means
+	// fence.DefaultImage.
+	FenceImage string
 }
 
 // +kubebuilder:rbac:groups=kubebird.github.io,namespace=kubebird-system,resources=instances,verbs=get;list;watch;create;update;patch;delete
@@ -139,6 +146,9 @@ type InstanceReconciler struct {
 // +kubebuilder:rbac:groups="",namespace=kubebird-system,resources=pods,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",namespace=kubebird-system,resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups=batch,namespace=kubebird-system,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=coordination.k8s.io,namespace=kubebird-system,resources=leases,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",namespace=kubebird-system,resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,namespace=kubebird-system,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile drives the cluster state for an Instance towards the desired
 // state: a Secret-backed StatefulSet running Firebird, a Service exposing
@@ -243,7 +253,7 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 		return fmt.Errorf("failed to reconcile Service: %w", err)
 	}
 
-	if err := r.reconcilePVCs(ctx, instance); err != nil {
+	if err := r.reconcilePrimaryDependencies(ctx, instance); err != nil {
 		return err
 	}
 
@@ -321,12 +331,25 @@ func (r *InstanceReconciler) reconcileSecrets(ctx context.Context, instance *kub
 	return r.reconcileS3Secrets(ctx, instance)
 }
 
+// reconcilePrimaryDependencies ensures what the primary's pod needs to
+// start: its PVCs and, when it's fenced, the Lease its server only runs
+// while holding.
+func (r *InstanceReconciler) reconcilePrimaryDependencies(ctx context.Context, instance *kubebirdv1.Instance) error {
+	if err := r.reconcilePVCs(ctx, instance); err != nil {
+		return err
+	}
+	return r.reconcileFencing(ctx, instance)
+}
+
 // reconcileOnceServing runs the steps that need the primary's pod ready:
 // releasing the storage a move onto member names left (once the pod runs
 // its current template, the promoted member's), the scheduled backup
 // CronJobs, and the version label.
 func (r *InstanceReconciler) reconcileOnceServing(ctx context.Context, instance *kubebirdv1.Instance, sts *appsv1.StatefulSet) error {
 	if err := r.releaseLegacyStorage(ctx, instance, podTemplateRolledOut(sts)); err != nil {
+		return err
+	}
+	if err := r.releaseFencing(ctx, instance, podTemplateRolledOut(sts)); err != nil {
 		return err
 	}
 	if err := r.reconcileScheduledBackups(ctx, instance); err != nil {
@@ -677,6 +700,10 @@ func (r *InstanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ConfigMap{}).
 		Owns(&batchv1.CronJob{}).
+		Owns(&corev1.ServiceAccount{}).
+		Owns(&rbacv1.Role{}).
+		Owns(&rbacv1.RoleBinding{}).
+		Owns(&coordinationv1.Lease{}, builder.WithPredicates(leaseHolderChanged())).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.findInstancesForSecret)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(findInstanceForPod)).
 		WatchesRawSource(source.Channel(r.seedEvents, &handler.EnqueueRequestForObject{})).

@@ -10,6 +10,9 @@ type: application
 version: 0.0.0-dev
 appVersion: "dev"
 
+# Native sidecar containers (the fencing sidecar).
+kubeVersion: ">=1.29.0-0"
+
 home: https://github.com/henryx/kubebird
 sources:
   - https://github.com/henryx/kubebird

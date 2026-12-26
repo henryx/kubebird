@@ -1,0 +1,281 @@
+/*
+Copyright 2026 Enrico Bianchi.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+package controller
+
+import (
+	"context"
+	"fmt"
+
+	appsv1 "k8s.io/api/apps/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+
+	kubebirdv1 "github.com/henryx/kubebird/api/v1"
+	"github.com/henryx/kubebird/internal/fence"
+)
+
+// Fencing (docs/design/replication.md, "Fencing in the primary's pod"):
+// with failover enabled, the primary's pod carries the fencing sidecar,
+// and its server runs under internal/fence's wrapper, only while the
+// sidecar renews the "<name>-primary" Lease. The operator alone says which
+// member holds it.
+const (
+	// primaryLeaseSuffix names the Lease, "<name>-primary".
+	primaryLeaseSuffix = "-primary"
+	// firebirdServiceAccountSuffix names the fenced pod's ServiceAccount
+	// and the Role and RoleBinding giving it the Lease, "<name>-firebird".
+	firebirdServiceAccountSuffix = "-firebird"
+
+	fenceContainerName    = "fence"
+	fencePermitVolumeName = "fence-permit"
+	fenceTokenVolumeName  = "fence-token"
+	// serviceAccountMountPath is where client-go looks for the token.
+	serviceAccountMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+	// fenceUser is the distroless image's nonroot user.
+	fenceUser = 65532
+
+	fencedLivenessTimeoutSeconds = 5
+)
+
+// primaryLeaseName returns the name of the Lease the primary renews.
+func primaryLeaseName(instance *kubebirdv1.Instance) string {
+	return instance.Name + primaryLeaseSuffix
+}
+
+// firebirdServiceAccountName returns the name of the fenced pod's
+// ServiceAccount, and of its Role and RoleBinding.
+func firebirdServiceAccountName(instance *kubebirdv1.Instance) string {
+	return instance.Name + firebirdServiceAccountSuffix
+}
+
+// fencingEnabled reports whether the primary is fenced: with failover
+// enabled, except a legacy instance's primary, never promoted from while
+// it runs (it's held, then deleted, by the move onto member names).
+func fencingEnabled(instance *kubebirdv1.Instance) bool {
+	return failoverEnabled(instance) && !legacyMember(instance, primaryMemberName(instance))
+}
+
+// fenceImage returns the sidecar's image.
+func (r *InstanceReconciler) fenceImage() string {
+	if r.FenceImage != "" {
+		return r.FenceImage
+	}
+	return fence.DefaultImage
+}
+
+// addFencingToPodTemplate runs the primary's server under the wrapper, and
+// adds the sidecar as the first init container, with restartPolicy Always:
+// it renews the Lease through the other init containers' holds, and stops
+// after the server. Only the sidecar gets the ServiceAccount's token.
+func addFencingToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance, image string) {
+	spec := &sts.Spec.Template.Spec
+	// The API server copies serviceAccountName into the deprecated field,
+	// and back when only the former is cleared.
+	spec.ServiceAccountName, spec.DeprecatedServiceAccount, spec.AutomountServiceAccountToken = "", "", nil
+	if !fencingEnabled(instance) {
+		return
+	}
+	spec.ServiceAccountName = firebirdServiceAccountName(instance)
+	spec.DeprecatedServiceAccount = spec.ServiceAccountName
+	spec.AutomountServiceAccountToken = ptr.To(false)
+
+	permit := corev1.VolumeMount{Name: fencePermitVolumeName, MountPath: fence.PermitDir}
+	server := &spec.Containers[0]
+	server.Command = fence.WrapperCommand()
+	server.LivenessProbe.ProbeHandler = corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: fence.LivenessCommand(firebirdPort)}}
+	server.LivenessProbe.TimeoutSeconds = fencedLivenessTimeoutSeconds
+	readOnlyPermit := permit
+	readOnlyPermit.ReadOnly = true
+	server.VolumeMounts = append(server.VolumeMounts, readOnlyPermit)
+
+	spec.InitContainers = append([]corev1.Container{{
+		Name:  fenceContainerName,
+		Image: image,
+		Args: []string{
+			"-namespace=" + instance.Namespace,
+			"-lease=" + primaryLeaseName(instance),
+			"-member=" + sts.Name,
+		},
+		RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
+		SecurityContext: &corev1.SecurityContext{
+			RunAsUser:                ptr.To(int64(fenceUser)),
+			RunAsNonRoot:             ptr.To(true),
+			AllowPrivilegeEscalation: ptr.To(false),
+			ReadOnlyRootFilesystem:   ptr.To(true),
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
+		VolumeMounts: []corev1.VolumeMount{
+			permit,
+			{Name: fenceTokenVolumeName, MountPath: serviceAccountMountPath, ReadOnly: true},
+		},
+	}}, spec.InitContainers...)
+
+	spec.Volumes = append(spec.Volumes,
+		corev1.Volume{Name: fencePermitVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		corev1.Volume{Name: fenceTokenVolumeName, VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+			Sources: []corev1.VolumeProjection{
+				{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"}},
+				{ConfigMap: &corev1.ConfigMapProjection{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+					Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+				}},
+			},
+		}}})
+}
+
+// reconcileFencing ensures what the fenced primary's pod needs before it
+// starts: its ServiceAccount, allowed to get and update the instance's
+// Lease and nothing else, and the Lease, held by the primary.
+func (r *InstanceReconciler) reconcileFencing(ctx context.Context, instance *kubebirdv1.Instance) error {
+	if !fencingEnabled(instance) {
+		return nil
+	}
+	name := firebirdServiceAccountName(instance)
+	meta := metav1.ObjectMeta{Name: name, Namespace: instance.Namespace}
+
+	account := &corev1.ServiceAccount{ObjectMeta: meta}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, account, func() error {
+		account.Labels = labelsForInstance(instance.Name)
+		account.AutomountServiceAccountToken = ptr.To(false)
+		return controllerutil.SetControllerReference(instance, account, r.Scheme)
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile the Firebird ServiceAccount: %w", err)
+	}
+	role := &rbacv1.Role{ObjectMeta: meta}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, role, func() error {
+		role.Labels = labelsForInstance(instance.Name)
+		role.Rules = []rbacv1.PolicyRule{{
+			APIGroups:     []string{coordinationv1.GroupName},
+			Resources:     []string{"leases"},
+			ResourceNames: []string{primaryLeaseName(instance)},
+			Verbs:         []string{"get", "update"},
+		}}
+		return controllerutil.SetControllerReference(instance, role, r.Scheme)
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile the Firebird Role: %w", err)
+	}
+	binding := &rbacv1.RoleBinding{ObjectMeta: meta}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+		binding.Labels = labelsForInstance(instance.Name)
+		if binding.CreationTimestamp.IsZero() {
+			// Immutable.
+			binding.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}
+		}
+		binding.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: instance.Namespace}}
+		return controllerutil.SetControllerReference(instance, binding, r.Scheme)
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile the Firebird RoleBinding: %w", err)
+	}
+	return r.reconcilePrimaryLease(ctx, instance)
+}
+
+// reconcilePrimaryLease creates the primary's Lease, or moves it to the
+// member holding the role. The sidecar renews it every few seconds, so the
+// holder is patched, whatever the Lease's version: an update would keep
+// conflicting with the renewals. The sidecar's next one conflicts instead,
+// and it reads the holder again.
+func (r *InstanceReconciler) reconcilePrimaryLease(ctx context.Context, instance *kubebirdv1.Instance) error {
+	holder := primaryMemberName(instance)
+	lease := &coordinationv1.Lease{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: instance.Namespace, Name: primaryLeaseName(instance)}, lease)
+	if apierrors.IsNotFound(err) {
+		lease = &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      primaryLeaseName(instance),
+				Namespace: instance.Namespace,
+				Labels:    labelsForInstance(instance.Name),
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder},
+		}
+		if err := controllerutil.SetControllerReference(instance, lease, r.Scheme); err != nil {
+			return err
+		}
+		if err := r.Create(ctx, lease); err != nil {
+			return fmt.Errorf("failed to create the primary's Lease: %w", err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get the primary's Lease: %w", err)
+	}
+	from := ptr.Deref(lease.Spec.HolderIdentity, "")
+	if from == holder {
+		return nil
+	}
+	base := lease.DeepCopy()
+	lease.Spec.HolderIdentity = &holder
+	if err := r.Patch(ctx, lease, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("failed to move the primary's Lease to %s: %w", holder, err)
+	}
+	logf.FromContext(ctx).Info("Moved the primary's Lease", "from", from, "to", holder)
+	return nil
+}
+
+// releaseFencing deletes reconcileFencing's objects once the primary runs
+// without the sidecar (rolledOut): deleting the Lease earlier would fence
+// a primary still running with it.
+func (r *InstanceReconciler) releaseFencing(ctx context.Context, instance *kubebirdv1.Instance, rolledOut bool) error {
+	if fencingEnabled(instance) || !rolledOut {
+		return nil
+	}
+	meta := metav1.ObjectMeta{Name: firebirdServiceAccountName(instance), Namespace: instance.Namespace}
+	for _, obj := range []client.Object{
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: primaryLeaseName(instance), Namespace: instance.Namespace}},
+		&rbacv1.RoleBinding{ObjectMeta: meta},
+		&rbacv1.Role{ObjectMeta: meta},
+		&corev1.ServiceAccount{ObjectMeta: meta},
+	} {
+		if err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("failed to get %T %s: %w", obj, obj.GetName(), err)
+		}
+		if !metav1.IsControlledBy(obj, instance) {
+			continue
+		}
+		if err := r.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("failed to delete %T %s: %w", obj, obj.GetName(), err)
+		}
+	}
+	return nil
+}
+
+// leaseHolderChanged ignores the Lease's renewals, so only a holder that
+// changed, or the Lease's deletion, triggers a reconcile, which puts it
+// back: either stops the primary's server.
+func leaseHolderChanged() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before, ok := e.ObjectOld.(*coordinationv1.Lease)
+			after, okAfter := e.ObjectNew.(*coordinationv1.Lease)
+			return ok && okAfter &&
+				ptr.Deref(before.Spec.HolderIdentity, "") != ptr.Deref(after.Spec.HolderIdentity, "")
+		},
+	}
+}

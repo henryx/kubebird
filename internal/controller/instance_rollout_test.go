@@ -184,11 +184,13 @@ func TestOrderedVersionChange(t *testing.T) {
 }
 
 // templateImages returns the image of every container and init container
-// of sts's pod template but the AWS CLI's.
+// of sts's pod template but the fencing sidecar's.
 func templateImages(sts *appsv1.StatefulSet) map[string]string {
 	images := map[string]string{}
 	for _, c := range append(sts.Spec.Template.Spec.InitContainers, sts.Spec.Template.Spec.Containers...) {
-		images[c.Name] = c.Image
+		if c.Name != fenceContainerName {
+			images[c.Name] = c.Image
+		}
 	}
 	return images
 }

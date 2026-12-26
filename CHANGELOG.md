@@ -29,6 +29,11 @@
 - `spec.replication.failover` (`enabled`, true by default, and `after`, `5m` by default and at least
   `1m`): with a streaming replica, a primary whose pod is not ready for longer than `after` is
   reported as failed (`Available` condition, reason `PrimaryFailed`). No replica is promoted yet.
+- Fencing of the primary, with replicas and failover enabled: a sidecar (`quay.io/kubebird/fence`, or
+  the manager's `FENCE_IMAGE`) renews the `<name>-primary` Lease as the new `<name>-firebird`
+  ServiceAccount, and the server only runs while it does: it's stopped 30 seconds after the API server
+  was last reached. Needs Kubernetes 1.29 or later; the operator gains permissions on Leases,
+  ServiceAccounts, Roles and RoleBindings.
 - Liveness and readiness probes (TCP on 3050) on every primary: a hung server is restarted, and the
   `<name>` Service only routes to a server accepting connections.
 - The primary side of sync replication. With `replicas` greater than 0, Kubebird publishes every

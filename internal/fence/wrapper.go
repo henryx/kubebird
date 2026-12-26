@@ -21,6 +21,11 @@ import (
 	"time"
 )
 
+// DefaultImage is the fencing sidecar's image the operator runs, unless told
+// otherwise. A released operator must name a released sidecar here
+// (docs/design/release.md).
+const DefaultImage = "quay.io/kubebird/fence:dev"
+
 // ServerStopTimeout is how long the wrapper lets a fenced server stop
 // cleanly before killing it. Fencing's W (60s) must outlast LeaseDuration
 // plus this and the wrapper's one second checks.
@@ -30,6 +35,34 @@ const ServerStopTimeout = 20 * time.Second
 // sidecar: tini, as in the image, running wrapperScript.
 func WrapperCommand() []string {
 	return []string{"tini", "--", "sh", "-c", wrapperScript(PermitFile)}
+}
+
+// LivenessCommand is the liveness probe of a Firebird container running
+// WrapperCommand: the server accepts connections on port, or is held
+// without a valid permit, which restarting the container wouldn't change.
+// bash, which the image's entrypoint needs too, is what can connect.
+func LivenessCommand(port int) []string {
+	return []string{"bash", "-c", livenessScript(PermitFile, port)}
+}
+
+func livenessScript(permit string, port int) string {
+	return allowedFunction(permit) + fmt.Sprintf("allowed || exit 0\nexec 3<>/dev/tcp/127.0.0.1/%d\n", port)
+}
+
+// allowedFunction is the shell function telling whether permit (see
+// Permit) lets the server run.
+func allowedFunction(permit string) string {
+	return fmt.Sprintf(`PERMIT='%[1]s'
+allowed() {
+	id= until=
+	{ read -r id until < "$PERMIT"; } 2>/dev/null || return 1
+	case "$until" in ''|*[!0-9]*) return 1 ;; esac
+	read -r boot < %[2]s || return 1
+	[ "$id" = "$boot" ] || return 1
+	read -r now idle < %[3]s || return 1
+	[ "${now%%%%.*}" -lt "$until" ]
+}
+`, permit, bootIDFile, uptimeFile)
 }
 
 // wrapperScript runs the image's entrypoint, and so the server, only while
@@ -45,22 +78,12 @@ func WrapperCommand() []string {
 // stop runs when the pod is deleted (SIGTERM). A server that exits by
 // itself ends the container, as without the wrapper.
 func wrapperScript(permit string) string {
-	return fmt.Sprintf(`PERMIT='%[1]s'
-allowed() {
-	id= until=
-	{ read -r id until < "$PERMIT"; } 2>/dev/null || return 1
-	case "$until" in ''|*[!0-9]*) return 1 ;; esac
-	read -r boot < %[2]s || return 1
-	[ "$id" = "$boot" ] || return 1
-	read -r now idle < %[3]s || return 1
-	[ "${now%%%%.*}" -lt "$until" ]
-}
-stop_server() {
+	return allowedFunction(permit) + fmt.Sprintf(`stop_server() {
 	waited=0
 	signalled=
 	while kill -0 "$server" 2>/dev/null || pgrep -x firebird >/dev/null; do
-		if [ "$waited" -ge %[4]d ]; then
-			echo "Killing the Firebird server: it didn't stop within %[4]d seconds"
+		if [ "$waited" -ge %[1]d ]; then
+			echo "Killing the Firebird server: it didn't stop within %[1]d seconds"
 			pkill -KILL -x fbguard
 			pkill -KILL -x firebird
 			kill -KILL "$server" 2>/dev/null
@@ -101,5 +124,5 @@ while :; do
 	wait "$server"
 	exit $?
 done
-`, permit, bootIDFile, uptimeFile, int(ServerStopTimeout/time.Second))
+`, int(ServerStopTimeout/time.Second))
 }

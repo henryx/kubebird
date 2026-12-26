@@ -27,6 +27,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/henryx/kubebird/internal/fence"
 	"github.com/henryx/kubebird/test/utils"
 )
 
@@ -60,6 +61,14 @@ var _ = BeforeSuite(func() {
 	By("loading the manager image on Kind")
 	err = utils.LoadImageToKindClusterWithName(managerImage)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
+
+	// Under the name the operator runs, so no pod pulls it.
+	By("building the fencing sidecar's image and loading it on Kind")
+	cmd = exec.Command("make", "docker-build-fence", fmt.Sprintf("FENCE_IMG=%s", fence.DefaultImage))
+	_, err = utils.Run(cmd)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the fencing sidecar's image")
+	err = utils.LoadImageToKindClusterWithName(fence.DefaultImage)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the fencing sidecar's image into Kind")
 
 	configureKubectlKubeRC()
 	setupCertManager()

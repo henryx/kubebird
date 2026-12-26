@@ -199,6 +199,57 @@ spec:
 			Expect(output).To(ContainSubstring("read-only"))
 		})
 
+		It("should fence the primary while another member holds its Lease, and only then", func() {
+			lease := string(repl) + "-primary"
+			serverUp := func() bool {
+				_, err := utils.Run(exec.Command("kubectl", "exec", repl.podName(), "-n", namespace, "-c", firebirdContainer,
+					"--", "pgrep", "-x", "firebird"))
+				return err == nil
+			}
+			restarts := "{.status.containerStatuses[0].restartCount} {.status.initContainerStatuses[0].restartCount}"
+			before := repl.podField(Default, restarts)
+			scaleOperator := func(replicas int) {
+				_, err := utils.Run(exec.Command("kubectl", "scale", "deployment/kubebird-controller-manager",
+					"-n", namespace, fmt.Sprintf("--replicas=%d", replicas)))
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			By("renewing the Lease as the primary member")
+			Expect(serverUp()).To(BeTrue())
+			output, err := utils.Run(exec.Command("kubectl", "get", "lease", lease, "-n", namespace,
+				"-o", "jsonpath={.spec.holderIdentity} {.spec.renewTime}"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(output).To(HavePrefix(string(repl) + "-0 2"))
+
+			By("stopping the operator, which would put the Lease back, and moving it to the replica")
+			scaleOperator(0)
+			DeferCleanup(scaleOperator, 1)
+			Eventually(func(g Gomega) {
+				pods, err := utils.Run(exec.Command("kubectl", "get", "pods", "-n", namespace,
+					"-l", "control-plane=controller-manager", "-o", "name"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(pods)).To(BeEmpty())
+			}, time.Minute, time.Second).Should(Succeed())
+			_, err = utils.Run(exec.Command("kubectl", "patch", "lease", lease, "-n", namespace, "--type=merge",
+				"-p", fmt.Sprintf(`{"spec":{"holderIdentity":%q}}`, repl.replicaMember(0))))
+			Expect(err).NotTo(HaveOccurred())
+
+			By("stopping the server, and holding it past the liveness window")
+			Eventually(serverUp, 30*time.Second, time.Second).Should(BeFalse())
+			Consistently(serverUp, 100*time.Second, 5*time.Second).Should(BeFalse())
+			Expect(repl.podField(Default, "{.status.containerStatuses[0].ready}")).To(Equal("false"))
+			Expect(repl.podField(Default, restarts)).To(Equal(before))
+
+			By("serving again once the operator puts the Lease back")
+			scaleOperator(1)
+			Eventually(func(g Gomega) {
+				g.Expect(repl.podField(g, "{.status.containerStatuses[0].ready}")).To(Equal("true"))
+				repl.expectStreaming(g, 1, securityDatabase, replicationDatabase)
+				repl.sql(g, "localhost", replicationDatabase, "SELECT COUNT(*) FROM RDB$DATABASE;")
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+			Expect(repl.podField(Default, restarts)).To(Equal(before))
+		})
+
 		It("should let a regular user log in on the replica", func() {
 			Eventually(func(g Gomega) {
 				output, err := repl.runSQL(g, replicationReader, replicationReaderSecret,

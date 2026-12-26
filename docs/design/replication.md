@@ -812,7 +812,7 @@ Covered by `TestPrimaryProbes`, `TestTrackPrimaryReadiness`, `TestPrimaryFailed`
 
 ### Fencing: the sidecar and the server wrapper
 
-Built on 2026-12-26 as programs of their own, **not yet part of any pod**: `internal/fence`, the
+Built on 2026-12-26 as programs of their own: `internal/fence`, the
 sidecar `cmd/fence` and its image (`Dockerfile.fence`, `make docker-build-fence`, `FENCE_IMG`
 defaulting to `quay.io/kubebird/fence:dev`; published by `fence-X.Y.Z` tags, see
 [release.md](release.md)). The design is in [replication-research.md](replication-research.md),
@@ -846,14 +846,40 @@ server without the Lease; serving a second after it's created; fenced 5s after i
 member, serving again 5s after it comes back; fenced 30s after renewals start being refused; no
 container restarted throughout.
 
-**To settle when wiring it in:** a fenced server doesn't listen, so the primary's TCP liveness probe
-would restart the held container over and over, with a growing delay before it serves again. The
-probe must pass while the server is held.
-
 Covered by `internal/fence`'s tests, the wrapper's run under `sh` with stub `entrypoint.sh`, `pkill`
 and `pgrep`.
 
+### Fencing in the primary's pod
+
+Wired in on 2026-12-26 (`instance_fencing.go`), when `fencingEnabled`: replicas, failover enabled, and
+not a legacy instance's primary, which the move onto member names holds and deletes. Turning it on or
+off changes the primary's template, so it restarts.
+
+- **The pod** (`addFencingToPodTemplate`). The sidecar is the first init container, with
+  `restartPolicy: Always`, so it renews the Lease through the other init containers' holds and stops
+  after the server. The design's startup probe, holding Firebird until the first renewal, was left
+  out: the wrapper holds the server anyway. The pod runs as `<name>-firebird`, whose token is mounted
+  in the sidecar only. Without fencing, `serviceAccountName` and the deprecated `serviceAccount` are
+  both cleared: the API server copies either into the other.
+- **Liveness.** `LivenessCommand`, an exec probe, replaces the TCP one: it passes while the server is
+  held without a permit, since restarting the container would only delay it by the kubelet's backoff,
+  and otherwise connects to 3050 with bash.
+- **The Lease** (`reconcilePrimaryLease`), `<name>-primary`, is created and moved by the operator
+  before the StatefulSet is touched. The holder is patched, since an update would keep conflicting
+  with the renewals.
+- **Self-repair.** The operator watches the ServiceAccount, Role, RoleBinding and Lease (its holder
+  and deletion only, `leaseHolderChanged`, not every renewal): losing any of them stops a healthy
+  primary. They are owned by the `Instance`, and deleted once a primary without the sidecar has
+  rolled out (`releaseFencing`).
+- **The image** is `fence.DefaultImage`, or the manager's `FENCE_IMAGE`, e.g. for a private registry.
+
+**Known cost until the failsafe is built:** an API server outage longer than 30 seconds stops every
+fenced primary, which starts again once the API server is back. `failover.enabled: false` avoids it.
+
+Covered by `instance_fencing_test.go`, `TestLivenessScript`, and an e2e spec of the sync replication
+suite moving the Lease away with the operator stopped.
+
 ### Not done yet
 
-The rest of failover (wiring fencing into the pods, its failsafe, then the promotion) is still open. The open items are listed in
+The rest of failover (fencing's failsafe, then the promotion) is still open. The open items are listed in
 [replication-research.md](replication-research.md), section 6.

@@ -75,7 +75,7 @@ jobs:
   # The fencing sidecar's rolling image, only when what it's built from
   # changed: running Firebird pods restart on a new sidecar.
   dev-image-fence:
-    needs: [lint, test]
+    needs: [lint, test, test-e2e, test-chart]
     permissions:
       contents: read
     name: Build and push the fencing sidecar's dev image

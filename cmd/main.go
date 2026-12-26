@@ -249,6 +249,7 @@ func main() {
 		ClientSet:  clientSet,
 
 		ReplicationLogPollInterval: replicationLogPollInterval,
+		FenceImage:                 os.Getenv("FENCE_IMAGE"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "instance")
 		os.Exit(1)

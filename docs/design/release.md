@@ -43,8 +43,9 @@ code does.
   doesn't run lint and the tests twice. If that run fails before the job, re-run it: a later push that
   doesn't touch the sidecar won't publish it.
 
-Both wait for `lint.yml` and `test.yml` only: no e2e spec runs the sidecar yet, so the e2e suite must
-be added to their gates once the pods do. The `fence` repository must exist on quay.io, and the robot
+Both wait for the same four test workflows as the operator's: the e2e suite runs the sidecar, built
+from the same commit. The operator runs the image `fence.DefaultImage` names (`internal/fence`),
+`:dev` until the first sidecar release: **an operator release must name a released version there**. The `fence` repository must exist on quay.io, and the robot
 account must be allowed to push to it.
 
 ### Gating on the test workflows
