@@ -598,7 +598,9 @@ func firebirdContainer(instance *kubebirdv1.Instance, image string) corev1.Conta
 			// by the time this container starts.
 			{Name: securityDatabaseEnvName, Value: securityDatabasePath(instance)},
 		},
-		VolumeMounts: volumeMounts(instance),
+		VolumeMounts:   volumeMounts(instance),
+		LivenessProbe:  firebirdLivenessProbe(),
+		ReadinessProbe: primaryReadinessProbe(),
 	}
 }
 

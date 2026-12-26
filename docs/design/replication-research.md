@@ -892,9 +892,11 @@ silently backing up physical runs from the primary; and Kubebird's own restores 
 on Firebird 4.0 and later rather than only documenting it. What was built is described in
 [replication.md](replication.md), "Scheduled backups from a replica".
 
-## 6. Failover (not started)
+## 6. Failover (in progress)
 
-Failover is still open. The plan until 2026-12-19 had two steps: manual promotion first
+Step 1 (one StatefulSet per member) was built by 2026-12-22, and step 2's API, probes and failure
+detection on 2026-12-26 ([replication.md](replication.md), "Failover"); fencing and the promotion are
+still open. The plan until 2026-12-19 had two steps: manual promotion first
 (`gfix -replica none` on a replica, moving the `kubebird.github.io/role: primary` label of section 2
 to it, reseeding the old primary as a replica, driven by `spec.replication.promote: <pod>`), then
 automatic failover with fencing of the old primary. On 2026-12-19, designing the first, the

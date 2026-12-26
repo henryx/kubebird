@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -1192,6 +1193,32 @@ var _ = Describe("Instance Controller", func() {
 			Expect(asyncInstance.Spec.Replication.Async.ArchiveTimeoutSeconds).To(Equal(int32(60)))
 			Expect(asyncInstance.Spec.Replication.Async.MaxPendingSegments).To(Equal(int32(64)))
 			Expect(k8sClient.Delete(ctx, asyncInstance)).To(Succeed())
+		})
+
+		It("defaults replication.failover to enabled after 5m, and refuses less than 1m or an invalid duration", func() {
+			instance := instanceWithReplicas("test-replicas-failover", replicationVersion, 1,
+				kubebirdv1.ReplicationSpec{Failover: kubebirdv1.FailoverSpec{Enabled: ptr.To(true)}})
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			Expect(instance.Spec.Replication.Failover.After.Duration).To(Equal(5 * time.Minute))
+			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
+
+			instance = instanceWithReplicas("test-replicas-failover-after", replicationVersion, 1,
+				kubebirdv1.ReplicationSpec{Failover: kubebirdv1.FailoverSpec{After: &metav1.Duration{Duration: 90 * time.Second}}})
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			Expect(instance.Spec.Replication.Failover.Enabled).To(HaveValue(BeTrue()))
+			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
+
+			for _, after := range []string{"59s", "soon"} {
+				raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(
+					instanceWithReplicas("test-replicas-failover-bad", replicationVersion, 1, kubebirdv1.ReplicationSpec{}))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(unstructured.SetNestedField(raw, after, "spec", "replication", "failover", "after")).To(Succeed())
+				u := &unstructured.Unstructured{Object: raw}
+				u.SetGroupVersionKind(kubebirdv1.GroupVersion.WithKind("Instance"))
+				err = k8sClient.Create(ctx, u)
+				Expect(err).To(HaveOccurred(), after)
+				Expect(err.Error()).To(ContainSubstring("spec.replication.failover.after"))
+			}
 		})
 
 		It("refuses async.maxPendingSegments below 1", func() {

@@ -26,6 +26,11 @@
   greater than 0. `Instance` gains the scale subresource (`kubectl scale instance <name>
   --replicas=<n>`) and a `REPLICAS` printer column (`status.replicas`, the number of streaming
   replicas).
+- `spec.replication.failover` (`enabled`, true by default, and `after`, `5m` by default and at least
+  `1m`): with a streaming replica, a primary whose pod is not ready for longer than `after` is
+  reported as failed (`Available` condition, reason `PrimaryFailed`). No replica is promoted yet.
+- Liveness and readiness probes (TCP on 3050) on every primary: a hung server is restarted, and the
+  `<name>` Service only routes to a server accepting connections.
 - The primary side of sync replication. With `replicas` greater than 0, Kubebird publishes every
   database (and, from the `security-database-init` init container, the security database) for
   replication, recording them in `status.replication.publishedDatabases`, and mounts a generated

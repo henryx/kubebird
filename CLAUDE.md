@@ -45,6 +45,9 @@ spec:
     service: # the "<name>-ro" Service, load-balancing across the replicas
       type: ClusterIP
       port: 3050
+    failover: # optional; today a failed primary is only reported, no replica is promoted yet
+      enabled: true # defaults to true; false when the replicas only scale reads
+      after: 5m # how long the primary may be not ready before it has failed; at least 1m, defaults to 5m
     async: # required with mode: async, refused otherwise
       archiveTimeoutSeconds: 60 # seconds before a partial journal segment is archived; defaults to 60
       maxPendingSegments: 64 # journal segments (up to 16MiB each) that may wait on the primary's volume while the replication volume is unavailable; past it, replicas are seeded again. defaults to 64

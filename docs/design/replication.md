@@ -777,7 +777,40 @@ Not handled: the member's pod scheduled on a node other than the backup PVC's, w
 storage. The new primary mounts the backup volume, which the legacy primary had, so a
 `ReadWriteOnce` backup PVC on node-local storage keeps it `Pending`. Failover has the same problem.
 
+### Failover
+
+Built so far (2026-12-26): the API, the primary's probes and failure detection. A failed primary is
+only reported; nothing is promoted until the old primary can be fenced.
+
+**API.** `spec.replication.failover` has `enabled` (default true) and `after` (default `5m`, at
+least `1m`, checked by a CEL rule: it must stay well above the 30s readiness window below). An
+omitted `failover` gets no CRD defaults (`omitzero`), so `failoverEnabled` and `failoverAfter` apply
+them too.
+
+**Probes.** Every primary, standalone and legacy ones included, gets a liveness probe (6 x 10s, after
+30s, the replicas' own) and a readiness probe (3 x 10s), both TCP on 3050. The windows are the W and
+T fencing will use ([replication-research.md](replication-research.md), "Fencing"). Upgrading the
+operator from 0.5.0 already restarts the primary once for the role label, so they add no restart;
+the replicas' template doesn't change. Confirmed against 3.0.14, 4.0.3 and 5.0.4 (2026-12-26): 200
+connections opened and closed at once leave no thread or descriptor behind in the server, and
+nothing in `firebird.log`.
+
+**Detection.** `trackPrimaryReadiness`, right after `reconcilePromotion` and so before any step that
+fails or waits because the primary is down, records in `status.replication.primaryNotReadySince` when
+the operator first saw the primary's pod not ready or missing. It's cleared once the pod is ready,
+and never set while an operation holds the primary on purpose (`primaryHeld`: a seed, a rollout with
+sync replicas, a major upgrade, a promotion), with failover disabled, or with no streaming replica,
+which leaves nothing to promote. Past `failover.after` (`primaryFailed`), the `Available` condition
+turns to reason `PrimaryFailed`.
+
+Two limits to settle with the promotion: a primary lost for good during one of those operations is
+never counted, since the operation stays recorded; and a count recorded before the operator itself
+stopped goes on when it starts again, even if the primary was ready in between.
+
+Covered by `TestPrimaryProbes`, `TestTrackPrimaryReadiness`, `TestPrimaryFailed`,
+`TestReconcileReportsFailedPrimary` and the envtest spec on the field's defaults and validation.
+
 ### Not done yet
 
-Failover (a replica promoted when the primary fails) is still open. The open items are listed in
+The rest of failover (fencing, then the promotion) is still open. The open items are listed in
 [replication-research.md](replication-research.md), section 6.

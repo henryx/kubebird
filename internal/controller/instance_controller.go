@@ -204,6 +204,11 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 		return err
 	}
 
+	// Before any step that may fail or wait because the primary is down.
+	if err := r.trackPrimaryReadiness(ctx, instance, time.Now()); err != nil {
+		return err
+	}
+
 	// A major version upgrade takes over until its backups are taken and
 	// the old storage is released; only then does the rest of this
 	// function start spec.version on fresh storage, restoring them.
@@ -295,11 +300,13 @@ func (r *InstanceReconciler) reconcileInstance(ctx context.Context, instance *ku
 	if err := r.setPhase(ctx, instance, phase); err != nil {
 		return err
 	}
-	if err := r.setAvailable(ctx, instance, metav1.ConditionFalse,
-		"StatefulSetNotReady", "Waiting for the Firebird StatefulSet to become ready"); err != nil {
-		return err
+	if primaryFailed(instance, time.Now()) {
+		return r.setAvailable(ctx, instance, metav1.ConditionFalse, "PrimaryFailed",
+			fmt.Sprintf("The primary %s has been not ready for longer than %s (spec.replication.failover.after)",
+				primaryMemberName(instance), failoverAfter(instance)))
 	}
-	return nil
+	return r.setAvailable(ctx, instance, metav1.ConditionFalse,
+		"StatefulSetNotReady", "Waiting for the Firebird StatefulSet to become ready")
 }
 
 // reconcileSecrets ensures SYSDBA's, the regular users' and the S3

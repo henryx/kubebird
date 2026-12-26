@@ -1430,6 +1430,28 @@ spec:
                     required:
                     - storage
                     type: object
+                  failover:
+                    description: |-
+                      failover configures what happens when the primary fails; see
+                      FailoverSpec.
+                    properties:
+                      after:
+                        default: 5m
+                        description: |-
+                          after is how long the primary's pod must have been not ready before
+                          the primary has failed, e.g. "5m" (the default) or "90s"; at least
+                          one minute.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: failover.after must be at least 1m
+                          rule: duration(self) >= duration('1m')
+                      enabled:
+                        default: true
+                        description: |-
+                          enabled turns failure detection on. Defaults to true; set it to
+                          false when the replicas only scale reads.
+                        type: boolean
+                    type: object
                   mode:
                     default: sync
                     description: |-
@@ -1742,6 +1764,14 @@ spec:
                     format: int64
                     minimum: 0
                     type: integer
+                  primaryNotReadySince:
+                    description: |-
+                      primaryNotReadySince is when the operator first saw the primary's pod
+                      not ready, while failover is enabled and a replica is streaming.
+                      Unset while the pod is ready, or held on purpose (a seed, a version
+                      change, a promotion): the count starts again after that.
+                    format: date-time
+                    type: string
                   promotion:
                     description: |-
                       promotion is the move of the primary role to a replica member in

@@ -139,6 +139,33 @@ type ReplicationSpec struct {
 	// refused otherwise.
 	// +optional
 	Async *AsyncReplicationSpec `json:"async,omitempty"`
+
+	// failover configures what happens when the primary fails; see
+	// FailoverSpec.
+	// +optional
+	Failover FailoverSpec `json:"failover,omitzero"`
+}
+
+// FailoverSpec configures how a failed primary is detected. A primary has
+// failed once its pod has been not ready for longer than after, while at
+// least one replica is streaming. A primary Kubebird holds on purpose,
+// while seeding replicas or changing version, never counts as failed.
+// Today a failed primary is only reported, in the Available condition: no
+// replica is promoted yet.
+type FailoverSpec struct {
+	// enabled turns failure detection on. Defaults to true; set it to
+	// false when the replicas only scale reads.
+	// +kubebuilder:default=true
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// after is how long the primary's pod must have been not ready before
+	// the primary has failed, e.g. "5m" (the default) or "90s"; at least
+	// one minute.
+	// +kubebuilder:default="5m"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m')",message="failover.after must be at least 1m"
+	// +optional
+	After *metav1.Duration `json:"after,omitempty"`
 }
 
 // AsyncReplicationSpec configures async replication: the primary archives
@@ -782,6 +809,13 @@ type ReplicationStatus struct {
 	// is removed, so the Instance moves onto member names.
 	// +optional
 	Promotion *Promotion `json:"promotion,omitempty"`
+
+	// primaryNotReadySince is when the operator first saw the primary's pod
+	// not ready, while failover is enabled and a replica is streaming.
+	// Unset while the pod is ready, or held on purpose (a seed, a version
+	// change, a promotion): the count starts again after that.
+	// +optional
+	PrimaryNotReadySince *metav1.Time `json:"primaryNotReadySince,omitempty"`
 }
 
 // PromotionStage is the step a promotion is at.

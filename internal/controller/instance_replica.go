@@ -70,10 +70,7 @@ const (
 	// replicas holding the primary's databases.
 	replicaSeededMarkerName = ".kubebird-replica-seeded"
 
-	replicaLivenessInitialDelaySeconds = 30
-	replicaLivenessPeriodSeconds       = 10
-	replicaLivenessFailureThreshold    = 6
-	replicaReadinessPeriodSeconds      = 5
+	replicaReadinessPeriodSeconds = 5
 )
 
 // replicaSeededMarker is replicaSeededMarkerName's path in a replica pod.
@@ -229,12 +226,7 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 		},
 		VolumeMounts: append(slices.Clone(mounts),
 			corev1.VolumeMount{Name: aliasesVolumeName, MountPath: aliasesMountPath, SubPath: aliasesMountFileName, ReadOnly: true}),
-		LivenessProbe: &corev1.Probe{
-			ProbeHandler:        corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(firebirdPort)}},
-			InitialDelaySeconds: replicaLivenessInitialDelaySeconds,
-			PeriodSeconds:       replicaLivenessPeriodSeconds,
-			FailureThreshold:    replicaLivenessFailureThreshold,
-		},
+		LivenessProbe: firebirdLivenessProbe(),
 		ReadinessProbe: &corev1.Probe{
 			ProbeHandler:  corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"test", "-f", replicaSeededMarker}}},
 			PeriodSeconds: replicaReadinessPeriodSeconds,
