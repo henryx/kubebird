@@ -814,8 +814,9 @@ Covered by `TestPrimaryProbes`, `TestTrackPrimaryReadiness`, `TestPrimaryFailed`
 
 Built on 2026-12-26 as programs of their own, **not yet part of any pod**: `internal/fence`, the
 sidecar `cmd/fence` and its image (`Dockerfile.fence`, `make docker-build-fence`, `FENCE_IMG`
-defaulting to `quay.io/kubebird/fence:dev`; no workflow publishes it yet: `fence-X.Y.Z` tags will). The design is in
-[replication-research.md](replication-research.md), "Fencing".
+defaulting to `quay.io/kubebird/fence:dev`; published by `fence-X.Y.Z` tags, see
+[release.md](release.md)). The design is in [replication-research.md](replication-research.md),
+"Fencing".
 
 **The Lease.** `Renewer` updates the Lease's `renewTime` every 5s, each request bounded to 4s, as
 long as `holderIdentity` is its own member. It never creates the Lease nor takes it: only the

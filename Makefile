@@ -129,6 +129,10 @@ docker-build: ## Build docker image with the manager.
 docker-build-fence: ## Build docker image with the fencing sidecar.
 	$(CONTAINER_TOOL) build -t ${FENCE_IMG} -f Dockerfile.fence .
 
+.PHONY: docker-push-fence
+docker-push-fence: ## Push docker image with the fencing sidecar.
+	$(CONTAINER_TOOL) push ${FENCE_IMG}
+
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
 	$(CONTAINER_TOOL) push ${IMG}

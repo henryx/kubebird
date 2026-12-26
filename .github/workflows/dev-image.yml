@@ -4,7 +4,8 @@ name: Dev image
 # Runs the Lint, Tests, E2E Tests and Test Chart workflows first and only
 # proceeds if all of them pass, then builds the manager image and pushes
 # it to quay.io tagged "dev", giving a rolling image that tracks main
-# without cutting a versioned release or GitHub Release.
+# without cutting a versioned release or GitHub Release. The fencing
+# sidecar's "dev" image is built the same way, only when it changed.
 #
 # Requires these repository secrets:
 #   QUAY_USERNAME - quay.io robot account (or user) name
@@ -70,3 +71,44 @@ jobs:
 
       - name: Build and push the dev image
         run: make docker-build docker-push IMG=quay.io/kubebird/operator:dev
+
+  # The fencing sidecar's rolling image, only when what it's built from
+  # changed: running Firebird pods restart on a new sidecar.
+  dev-image-fence:
+    needs: [lint, test]
+    permissions:
+      contents: read
+    name: Build and push the fencing sidecar's dev image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Every commit of the push is compared, not only the last. Without a
+      # usable starting commit (e.g. after a forced push), it's built.
+      - name: Check whether the sidecar changed
+        id: changes
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          changed=true
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null &&
+            git diff --quiet "$BEFORE" HEAD -- cmd/fence internal/fence Dockerfile.fence go.mod go.sum; then
+            changed=false
+          fi
+          echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Log in to quay.io
+        if: steps.changes.outputs.changed == 'true'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Build and push the sidecar's dev image
+        if: steps.changes.outputs.changed == 'true'
+        run: make docker-build-fence docker-push-fence FENCE_IMG=quay.io/kubebird/fence:dev

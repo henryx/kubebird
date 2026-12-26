@@ -4,9 +4,9 @@
 
 Kubebird publishes two kinds of builds from GitHub Actions: versioned releases, cut by pushing a
 tag, and a rolling development image that follows `main`. Both are published to quay.io, and
-neither is published unless every test suite passes on the commit first. This document describes
-the two workflows, what gates them, where the images and the Helm chart go, and why the chart is
-pushed with `oras` rather than `helm push`.
+neither is published unless every test suite passes on the commit first. The fencing sidecar has an
+image and versions of its own. This document describes the workflows, what gates them, where the
+images and the Helm chart go, and why the chart is pushed with `oras` rather than `helm push`.
 
 ### Two triggers
 
@@ -26,9 +26,30 @@ A chart installed from a checkout runs this image by default (see
 Both workflows log in to quay.io with the `QUAY_USERNAME` and `QUAY_PASSWORD` repository secrets,
 a robot account (or user) name and its token.
 
+### The fencing sidecar's image
+
+The fencing sidecar ([replication.md](replication.md), "Fencing: the sidecar and the server wrapper")
+has an image of its own, `quay.io/kubebird/fence`, versioned apart from the operator (tags decided on
+2026-12-26): a new sidecar restarts every Firebird pod running one, so it must only change when its
+code does.
+
+- **Versions.** `.github/workflows/release-fence.yml` runs when a `fence-X.Y.Z` tag is pushed, and
+  publishes `quay.io/kubebird/fence:X.Y.Z`. `release.yml` only matches plain `X.Y.Z` tags, so neither
+  starts the other. There is no `latest` and no GitHub Release: only the operator uses the image, by
+  the version it names, so a sidecar release must be cut before the operator release that uses it.
+- **`:dev`.** The `dev-image-fence` job of `dev-image.yml` publishes it on a push to `main` that
+  changes `cmd/fence`, `internal/fence`, `Dockerfile.fence`, `go.mod` or `go.sum`, comparing every
+  commit of the push. It's a job there, not a workflow with a `paths` filter, so a push to `main`
+  doesn't run lint and the tests twice. If that run fails before the job, re-run it: a later push that
+  doesn't touch the sidecar won't publish it.
+
+Both wait for `lint.yml` and `test.yml` only: no e2e spec runs the sidecar yet, so the e2e suite must
+be added to their gates once the pods do. The `fence` repository must exist on quay.io, and the robot
+account must be allowed to push to it.
+
 ### Gating on the test workflows
 
-Neither workflow publishes anything on its own judgement. Each calls the four test workflows,
+Neither operator workflow publishes anything on its own judgement. Each calls the four test workflows,
 `lint.yml`, `test.yml`, `test-e2e.yml` and `test-chart.yml`, as reusable workflows
 (`uses: ./.github/workflows/<name>.yml`, which works because each of them also declares the
 `workflow_call` trigger), and its build and publish job declares

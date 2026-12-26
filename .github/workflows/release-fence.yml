@@ -1,0 +1,52 @@
+name: Release fence
+
+# Triggered by pushing a "fence-X.Y.Z" tag (e.g. "fence-1.0.0"), which
+# release.yml doesn't match. Runs the Lint and Tests workflows first and only
+# proceeds if both pass, then builds the fencing sidecar's image (cmd/fence)
+# and pushes it to quay.io tagged with the version, without "fence-". The
+# sidecar is versioned apart from the operator, which names the version it
+# runs: there is no "latest" tag and no GitHub Release.
+#
+# Requires these repository secrets:
+#   QUAY_USERNAME - quay.io robot account (or user) name
+#   QUAY_PASSWORD - quay.io robot account token (or password)
+
+on:
+  push:
+    tags:
+      - 'fence-[0-9]+.[0-9]+.[0-9]+'
+
+permissions: {}
+
+jobs:
+  lint:
+    uses: ./.github/workflows/lint.yml
+    permissions:
+      contents: read
+
+  test:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+
+  release-fence:
+    needs: [lint, test]
+    permissions:
+      contents: read
+    name: Build and push the fencing sidecar's image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Log in to quay.io
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Build and push the versioned image
+        run: make docker-build-fence docker-push-fence FENCE_IMG="quay.io/kubebird/fence:${GITHUB_REF_NAME#fence-}"

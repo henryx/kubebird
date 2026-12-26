@@ -153,7 +153,7 @@ Recorded in `PROJECT` — never hand-edit that file either. The project was boot
 
 ### Release/publishing
 
-A semver tag (e.g. `0.6.0`) runs `release.yml` (image to `quay.io/kubebird/operator`, GitHub Release with `dist/install.yaml`, chart pushed with `oras` to `oci://quay.io/kubebird/charts`); every push to `main` runs `dev-image.yml` (`:dev` image). Both run only after lint, test, the e2e matrix (3.0.14, 4.0.3, 5.0.4) and the chart test pass. Details: `docs/design/release.md`.
+A semver tag (e.g. `0.6.0`) runs `release.yml` (image to `quay.io/kubebird/operator`, GitHub Release with `dist/install.yaml`, chart pushed with `oras` to `oci://quay.io/kubebird/charts`); every push to `main` runs `dev-image.yml` (`:dev` image). Both run only after lint, test, the e2e matrix (3.0.14, 4.0.3, 5.0.4) and the chart test pass. The fencing sidecar has its own image and versions: a `fence-X.Y.Z` tag runs `release-fence.yml` (`quay.io/kubebird/fence:X.Y.Z`), and a push to `main` changing the sidecar publishes its `:dev`. Details: `docs/design/release.md`.
 
 ### envtest CRD source
 
