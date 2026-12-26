@@ -25,7 +25,7 @@ jobs:
   test-e2e:
     permissions:
       contents: read
-    name: Run on Ubuntu (Firebird ${{ matrix.firebird-version }})
+    name: Run on Ubuntu (Firebird ${{ matrix.firebird-version }}, ${{ matrix.specs.name }})
     runs-on: ubuntu-latest
     strategy:
       # Run every version to completion, so one version's failure doesn't
@@ -36,6 +36,13 @@ jobs:
         # test/e2e/instance_helpers_test.go). Specs pinning their own
         # versions (version upgrades, incremental backups) run on every leg.
         firebird-version: ["3.0.14", "4.0.3", "5.0.4"]
+        # The suite's two halves, about as long as each other, by Ginkgo label
+        # (test/e2e/e2e_test.go). Together they must match every spec.
+        specs:
+          - name: replication
+            filter: "replication || manager"
+          - name: other specs
+            filter: "!replication"
     steps:
       - name: Clone the code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -59,6 +66,7 @@ jobs:
       - name: Running Test e2e
         env:
           FIREBIRD_VERSION: ${{ matrix.firebird-version }}
+          E2E_LABEL_FILTER: ${{ matrix.specs.filter }}
         run: |
           go mod tidy
           make test-e2e

@@ -127,7 +127,7 @@ KUBEBUILDER_ASSETS="$(bin/setup-envtest use -p path)" go test ./internal/control
 KUBEBUILDER_ASSETS="$(bin/setup-envtest use -p path)" go test ./internal/controller/... --ginkgo.focus="should reconcile the Service, ConfigMap and StatefulSet"
 ```
 
-The e2e specs deploy Firebird `3.0.14` unless `FIREBIRD_VERSION` says otherwise (e.g. `FIREBIRD_VERSION=5.0.4 make test-e2e`; `firebirdVersion` in `test/e2e/instance_helpers_test.go`, with `securityDatabaseFile` deriving the matching `securityN.fdb`/`.fbk`). The version-upgrade, in-place upgrade and incremental-backup specs pin their own versions regardless, and the replication specs use 4.0.3 when `FIREBIRD_VERSION` is a 3.x release.
+The e2e specs deploy Firebird `3.0.14` unless `FIREBIRD_VERSION` says otherwise (e.g. `FIREBIRD_VERSION=5.0.4 make test-e2e`; `firebirdVersion` in `test/e2e/instance_helpers_test.go`, with `securityDatabaseFile` deriving the matching `securityN.fdb`/`.fbk`). The version-upgrade, in-place upgrade and incremental-backup specs pin their own versions regardless, and the replication specs use 4.0.3 when `FIREBIRD_VERSION` is a 3.x release. CI runs each version in two halves by Ginkgo label: a new replication spec group needs `Label(replicationLabel)`; run one half with `E2E_LABEL_FILTER` (`'!replication'` or `'replication || manager'`).
 
 `make test` excludes `./test/e2e/...` (`go list ./... | grep -v /e2e`). e2e tests are build-tagged `e2e` and require a Kind cluster — never point `test-e2e` at a real dev/prod cluster.
 

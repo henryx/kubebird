@@ -97,7 +97,7 @@ spec:
 		return repl.sql(g, host, replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")
 	}
 
-	Context("Instance async replication", Ordered, func() {
+	Context("Instance async replication", Ordered, Label(replicationLabel), func() {
 		AfterEach(func() {
 			if CurrentSpecReport().Failed() {
 				dumpAsyncReplicationState(repl)

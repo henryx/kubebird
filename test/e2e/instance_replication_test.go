@@ -92,7 +92,7 @@ spec:
 	major, _, _ := strings.Cut(replicationFirebirdVersion, ".")
 	securityDatabase := "security" + major + ".fdb"
 
-	Context("Instance replication", Ordered, func() {
+	Context("Instance replication", Ordered, Label(replicationLabel), func() {
 		AfterAll(func() {
 			By("deleting the e2e-replication Instance")
 			cmd := exec.Command("kubectl", "delete", "instance", replicationInstanceName,

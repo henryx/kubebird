@@ -44,6 +44,19 @@ const metricsServiceName = "kubebird-controller-manager-metrics-service"
 // metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
 const metricsRoleBindingName = "kubebird-metrics-binding"
 
+// Labels splitting the suite in two halves, each run by a CI job of its own
+// (E2E_LABEL_FILTER, see .github/workflows/test-e2e.yml): "replication ||
+// manager" and "!replication".
+const (
+	// replicationLabel marks every spec group deploying read-only replicas for
+	// their own sake, about half of the suite's run time.
+	replicationLabel = "replication"
+
+	// managerLabel marks the spec both halves run: it waits for the manager and
+	// records its pod's name, which AfterEach reads the logs of.
+	managerLabel = "manager"
+)
+
 var _ = Describe("Manager", Ordered, func() {
 	var controllerPodName string
 
@@ -146,7 +159,7 @@ var _ = Describe("Manager", Ordered, func() {
 	SetDefaultEventuallyPollingInterval(time.Second)
 
 	Context("Manager", func() {
-		It("should run successfully", func() {
+		It("should run successfully", Label(managerLabel), func() {
 			By("validating that the controller-manager pod is running as expected")
 			verifyControllerUp := func(g Gomega) {
 				By("getting the name of the controller-manager pod")

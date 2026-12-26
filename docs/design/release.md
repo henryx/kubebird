@@ -70,7 +70,9 @@ file runs everything, as before. Release tags ignore paths, so a release always 
 `main` has no branch protection, so a skipped workflow leaves no required check waiting.
 
 `test-e2e.yml` runs the e2e suite as a matrix over `FIREBIRD_VERSION` (`3.0.14`, `4.0.3` and
-`5.0.4`), the version most e2e specs deploy, with one Kind cluster per leg. The matrix is
+`5.0.4`), the version most e2e specs deploy, and over the suite's two halves, the replication specs
+and all the others (see "Two halves in CI" in `testing.md`), so six legs, with one Kind cluster per
+leg. The matrix is
 `fail-fast: false`, so one version's failure doesn't hide whether the others pass, and
 `needs: test-e2e` waits for every leg. Specs that pin their own versions, such as the version
 upgrades and the incremental backups, run on every leg regardless.

@@ -101,11 +101,33 @@ They run in this order:
 Most specs deploy the Firebird version in `FIREBIRD_VERSION` (`firebirdVersion` in
 `instance_helpers_test.go`, `3.0.14` when unset, with `securityDatabaseFile` deriving the matching
 `securityN.fdb` or `.fbk`). CI's `test-e2e.yml` runs the whole suite once per version, `3.0.14`,
-`4.0.3` and `5.0.4`, each leg on its own Kind cluster and without failing fast, so one version's
+`4.0.3` and `5.0.4`, in two halves, each leg on its own Kind cluster and without failing fast, so one version's
 failure doesn't hide whether the others pass. Specs about version changes and incremental backups
 pin their own versions and so run identically on every leg. The replication specs run on
 `replicationFirebirdVersion` (`replication_helpers_test.go`), which is `FIREBIRD_VERSION` unless
 that is a 3.x release, in which case they use `4.0.3`, since Firebird 3 has no replication.
+
+### Two halves in CI (2026-12-27)
+
+The specs run one after another, in one `Ordered` block sharing an operator and a namespace, and by
+2026-12-26 a CI leg took 31 to 33 minutes: about 6 to set up (cluster, images, cert-manager, Silo,
+NFS), 13.5 for the replication specs and 13 for all the others (measured on Firebird 4.0.3). So
+`test-e2e.yml` runs each version as two jobs, by Ginkgo label, each on its own runner and cluster:
+
+| Job | Label filter | Specs |
+| --- | --- | --- |
+| `replication` | `replication \|\| manager` | `instanceReplicationSpecs`, `instanceLegacyMigrationSpecs`, `instanceAsyncReplicationSpecs` |
+| `other specs` | `!replication` | everything else |
+
+The `manager` label is on "should run successfully", which both halves run: it waits for the manager
+and records its pod's name, which the failure logs need. A new replication spec group needs
+`Label(replicationLabel)` on its `Context`; a group without it runs in the other half, so none can
+be left out. Spec groups must not rely on one from the other half having run before them.
+
+`make test-e2e` still runs everything; `E2E_LABEL_FILTER='!replication' make test-e2e` runs one half.
+A filter matching no spec fails (`-ginkgo.fail-on-empty`) instead of passing without testing anything.
+
+A three-way split was left out: setup would be over a third of each job.
 
 There is no dedicated e2e spec for deleting an `Instance` without `spec.backup`: every scenario worth
 running on a real cluster needs a backup volume to have anything left to assert after deletion, and

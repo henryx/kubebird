@@ -113,7 +113,7 @@ spec:
 		return output
 	}
 
-	Context("Instance replication from Kubebird 0.5.0's names", Ordered, func() {
+	Context("Instance replication from Kubebird 0.5.0's names", Ordered, Label(replicationLabel), func() {
 		AfterAll(func() {
 			By("deleting the e2e-migration Instance")
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "instance", migrationInstanceName,
