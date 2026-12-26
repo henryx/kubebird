@@ -127,6 +127,14 @@ be left out. Spec groups must not rely on one from the other half having run bef
 `make test-e2e` still runs everything; `E2E_LABEL_FILTER='!replication' make test-e2e` runs one half.
 A filter matching no spec fails (`-ginkgo.fail-on-empty`) instead of passing without testing anything.
 
+Measured on the split's first CI run (2026-12-27), against the last run before it, the same day:
+
+| Firebird | One job | `replication` | `other specs` |
+| --- | --- | --- | --- |
+| 3.0.14 | 29m28s | 17m49s | 17m36s |
+| 4.0.3 | 29m48s | 17m36s | 19m51s |
+| 5.0.4 | 27m47s | 15m34s | 17m19s |
+
 A three-way split was left out: setup would be over a third of each job.
 
 There is no dedicated e2e spec for deleting an `Instance` without `spec.backup`: every scenario worth
