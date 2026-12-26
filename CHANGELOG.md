@@ -36,6 +36,8 @@
   stopped 30 seconds after one doesn't. Every member also renews a Lease of its own, `<name>-<n>`.
   Needs Kubernetes 1.29 or later; the operator gains permissions on Leases,
   ServiceAccounts, Roles and RoleBindings.
+- In async mode, segments the replication volume can't take are kept on the primary's PVC and shipped
+  once it's back, so commits no longer wait for it, and an idle database catches up too.
 - In async mode, only the current primary can ship journal segments: each move of the primary role
   raises `status.replication.epoch`, and an older primary's archive command refuses to run.
 - Liveness and readiness probes (TCP on 3050) on every primary: a hung server is restarted, and the

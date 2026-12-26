@@ -244,26 +244,36 @@ spec:
 			}, 2*time.Minute, 5*time.Second).Should(Succeed())
 
 			By("committing rows in new sessions while it hangs")
+			const spill = "ls /var/lib/firebird/data/.kubebird-spill/" + replicationDatabase
+			spilled := func(g Gomega) []string {
+				output, err := utils.Run(exec.Command("kubectl", "exec", repl.podName(), "-n", namespace, "-c", firebirdContainer,
+					"--", "sh", "-c", spill))
+				g.Expect(err).NotTo(HaveOccurred())
+				return strings.Fields(output)
+			}
 			for id := 200; id < 205; id++ {
 				start := time.Now()
 				output, err := commit(id)
+				took := time.Since(start)
 				Expect(err).NotTo(HaveOccurred(), "commit %d with the replication volume hung:\n%s", id, output)
-				_, _ = fmt.Fprintf(GinkgoWriter, "commit %d took %s\n", id, time.Since(start))
+				_, _ = fmt.Fprintf(GinkgoWriter, "commit %d took %s\n", id, took)
+				if id > 200 {
+					// 2 more seconds each while Firebird kept the segments.
+					Expect(took).To(BeNumerically("<", 6*time.Second), "commit %d waited for the volume", id)
+				}
 			}
 			Expect(repl.podField(Default, "{.status.startTime}")).To(Equal(primaryStart))
+			Expect(spilled(Default)).To(HaveLen(5))
+			want := count(Default, "localhost")
 
 			reconnect()
-			By("shipping every row once the volume is back, with no seed and no primary restart")
-			// Firebird retries a failed archive command only while the
-			// database is attached (4.0.3: the retries stopped with the last
-			// detach, and the waiting segments stayed on the primary), so
-			// commit a row on every poll.
-			id := 205
+			By("shipping every row once the volume is back, the database idle, with no seed and no primary restart")
+			// Nothing attaches to the primary's database here: Firebird
+			// itself only retries a segment while something does.
 			Eventually(func(g Gomega) {
-				id++
-				repl.sql(g, "localhost", replicationDatabase, fmt.Sprintf("INSERT INTO MARKER VALUES (%d);\nCOMMIT;", id))
+				g.Expect(spilled(g)).To(BeEmpty())
 				repl.expectStreaming(g, 1, securityDatabase, replicationDatabase)
-				g.Expect(count(g, repl.replicaHost(0))).To(Equal(count(g, "localhost")))
+				g.Expect(count(g, repl.replicaHost(0))).To(Equal(want))
 			}, 8*time.Minute, 10*time.Second).Should(Succeed())
 			Expect(repl.jsonPath(Default, "{.status.replication.seedID}")).To(Equal(seedID))
 			Expect(repl.podField(Default, "{.status.startTime}")).To(Equal(primaryStart))

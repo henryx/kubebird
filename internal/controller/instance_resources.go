@@ -552,6 +552,7 @@ func (r *InstanceReconciler) mutateStatefulSet(ctx context.Context, sts *appsv1.
 	addReplicaSeedToPodTemplate(sts, instance, image)
 	// Last: the sidecar goes before every other init container.
 	addFencingToPodTemplate(sts, instance, r.fenceImage())
+	addSpillDrainToPodTemplate(sts, instance)
 	// Copied as is: changing spec.affinity changes the pod template, so the
 	// pod is rescheduled under the new rules.
 	template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()

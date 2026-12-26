@@ -467,11 +467,10 @@ seed. The price is lag, and a volume both sides can reach:
 - Firebird runs as root in its pods, so the volume must not squash root (on NFS, export it with
   `no_root_squash`): Kubebird creates the directories there and gives them to the `firebird` user.
 - While the replication volume can't be written to, segments wait on the primary's PVC, up to
-  `replication.async.maxPendingSegments` (default 64, so up to about 1 GiB: size `storage.primary`
-  for it). Past that, Firebird stops replicating (on 5.0, commits also block for minutes): every
-  replica is set `Failed` and seeded again once the volume is back. Firebird logs each failed
-  archive attempt to its `replication.log` on the primary's PVC; Kubebird trims that log past
-  16 MiB, dropping those entries.
+  `replication.async.maxPendingSegments` per database (default 64, so up to about 1 GiB each: size
+  `storage.primary` for it), without slowing commits down, and are shipped in order once it's back.
+  Past that limit they're dropped, and every replica is set `Failed` and seeded again once the volume
+  is back; until then the replicas keep serving what they have.
 - An error in a replica's own `replication.log` (kept on its data PVC, e.g. a missing segment) sets
   that replica `Failed`, and it's seeded again.
 

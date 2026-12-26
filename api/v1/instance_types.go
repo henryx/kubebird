@@ -180,12 +180,11 @@ type AsyncReplicationSpec struct {
 	// +optional
 	ArchiveTimeoutSeconds int32 `json:"archiveTimeoutSeconds,omitempty"`
 
-	// maxPendingSegments is how many journal segments may wait on the
-	// primary's volume for archiving, e.g. while the replication volume
-	// is unavailable (Firebird's journal_segment_count). Each holds up to
-	// 16 MiB, so size the primary's storage for it. Past it, replication
-	// stops (Firebird 5.0 also blocks every commit for minutes meanwhile)
-	// and every replica is seeded again.
+	// maxPendingSegments is how many journal segments of each database may
+	// wait on the primary's volume while the replication volume is
+	// unavailable. Each holds up to 16 MiB, so size the primary's storage
+	// for it. Past it, they're dropped, and every replica is seeded again
+	// once the replication volume is back.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=64
 	// +optional

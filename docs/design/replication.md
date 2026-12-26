@@ -540,11 +540,44 @@ async mode, `replicaDropScript` takes the database's source directory as `$3`: i
 are removed, so the archive command stops delivering there, but the directory stays, since the
 running replica still lists it until it restarts.
 
+### The spill directory, in async mode
+
+Built on 2026-12-26 (`asyncArchiveScript`). A segment the archive command can't deliver, the
+replication volume failing or hanging, goes to `.kubebird-spill/<database>/` on the primary's data
+PVC, flushed to disk, and the command succeeds: Firebird keeps nothing waiting, so commits don't slow
+down with every segment.
+
+- **Order.** Replicas apply segments only in sequence, so while anything is spilled, new segments go
+  there too, without touching the volume.
+- **Draining** (`addSpillDrainToPodTemplate`). Every 5 seconds, `--drain` delivers what's spilled,
+  oldest first, stopping at the first failure. So an idle database ships its last changes too, which
+  Firebird, retrying only while the database is attached, never did. No lock is needed: a segment is
+  deleted only once delivered, so a new one either finds it and queues behind, or is next.
+- **In the firebird container, not the sidecar**, as the design had it: an instance with
+  `failover.enabled: false` has no sidecar, and the container already has both volumes, the right user
+  and the epoch. The loop wraps the server's command, the fencing wrapper or the image's own.
+- **The limit**, `maxPendingSegments` per database. Past it, everything spilled is dropped, and every
+  later segment, leaving a `.overflow` marker. Once the volume is back, the drain logs an error to
+  `replication.log`, which has every replica of the database marked `Failed` and seeded again like any
+  other. Not before: a seed restarts the primary, whose init container would hang on the volume.
+  Until then the replicas stay `Streaming`, serving old data.
+- **The epoch** covers the drain too: an old primary's spilled segments stay where they are. Without a
+  valid epoch the archive command fails rather than spill, as before.
+- The directory is deleted when async mode starts over with no replica seeded.
+
+Confirmed on Kind on 2026-12-26 (4.0.3 and 5.0.4, the e2e spec): with the volume hung, the first
+commit took 2.2 seconds, its one timeout, and the next four about 0.2 each (up to 12 before), and the
+idle database shipped every row once the volume was back.
+
+Covered by `TestAsyncSpillKeepsOrder`, `TestAsyncSpillOverflow`, `TestAsyncSpillEpoch`,
+`TestSpillDrainCommand`, `TestAsyncArchiveScriptHungVolume`, and the async e2e suite's hung volume spec.
+
 ### Missed changes in async mode
 
 On the primary's log, `transientAsyncLogError` drops archive command failures ("Unexpected result
 (256) while executing journal archive command: ..."): the segment waits and the command is retried,
-nothing is lost. What's left is what happens once `maxPendingSegments` segments wait: "Out of available
+nothing is lost. They're rare now that such segments are spilled: a full data PVC, or an old
+primary's epoch. What's left is what happens once `maxPendingSegments` segments wait: "Out of available
 space in journal segments", then "Replication is stopped due to critical error(s)" (confirmed on 4.0.3
 and 5.0.4, each with the database's `Database:` line, and repeated on every later attachment).
 Replication of the database stops until it's next attached, so every replica holding it misses what

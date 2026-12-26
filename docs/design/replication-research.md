@@ -1222,7 +1222,9 @@ stopping past `journal_segment_count`. Its consequences:
   (a hard mount) rather than fail, and a hung archive command holds every commit. Done ahead of
   failover on 2026-12-21, for every access to the volume (see "The hung replication volume,
   fixed").
-- The fencing sidecar moves the spilled segments, on a timer: the archive command only runs when a
+- (Built on 2026-12-26 in the firebird container instead: see "The spill directory, in async mode" in
+  [replication.md](replication.md).)
+  The fencing sidecar moves the spilled segments, on a timer: the archive command only runs when a
   segment is archived, so an idle database would never drain them.
 - `async.maxPendingSegments` caps the spill directory, keeping its documented meaning (segments
   waiting on the primary's volume; past it, the replicas are reseeded), so a long outage can't fill
