@@ -17,7 +17,10 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -40,7 +43,9 @@ import (
 // with failover enabled, the primary's pod carries the fencing sidecar,
 // and its server runs under internal/fence's wrapper, only while the
 // sidecar renews the "<name>-primary" Lease. The operator alone says which
-// member holds it.
+// member holds it. Each replica's pod carries the sidecar too, to confirm
+// the primary while the API server can't be reached ("The failsafe in the
+// pods").
 const (
 	// primaryLeaseSuffix names the Lease, "<name>-primary".
 	primaryLeaseSuffix = "-primary"
@@ -51,6 +56,13 @@ const (
 	fenceContainerName    = "fence"
 	fencePermitVolumeName = "fence-permit"
 	fenceTokenVolumeName  = "fence-token"
+	// failsafeSuffix names the Secret holding the failsafe's key and
+	// replicas, "<name>-fence", and failsafeVolumeName its volume.
+	failsafeSuffix     = "-fence"
+	failsafeVolumeName = "fence-failsafe"
+	// failsafeKeyBytes is how long a generated key is, before hex.
+	failsafeKeyBytes = 32
+	podUIDEnvName    = "POD_UID"
 	// serviceAccountMountPath is where client-go looks for the token.
 	serviceAccountMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
 	// fenceUser is the distroless image's nonroot user.
@@ -110,30 +122,15 @@ func addFencingToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Insta
 	readOnlyPermit.ReadOnly = true
 	server.VolumeMounts = append(server.VolumeMounts, readOnlyPermit)
 
-	spec.InitContainers = append([]corev1.Container{{
-		Name:  fenceContainerName,
-		Image: image,
-		Args: []string{
-			"-namespace=" + instance.Namespace,
-			"-lease=" + primaryLeaseName(instance),
-			"-member=" + sts.Name,
-		},
-		RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
-		SecurityContext: &corev1.SecurityContext{
-			RunAsUser:                ptr.To(int64(fenceUser)),
-			RunAsNonRoot:             ptr.To(true),
-			AllowPrivilegeEscalation: ptr.To(false),
-			ReadOnlyRootFilesystem:   ptr.To(true),
-			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-		},
-		VolumeMounts: []corev1.VolumeMount{
-			permit,
-			{Name: fenceTokenVolumeName, MountPath: serviceAccountMountPath, ReadOnly: true},
-		},
-	}}, spec.InitContainers...)
+	sidecar := fenceSidecar(image,
+		"-namespace="+instance.Namespace,
+		"-lease="+primaryLeaseName(instance),
+		"-member="+sts.Name)
+	sidecar.VolumeMounts = append(sidecar.VolumeMounts, permit,
+		corev1.VolumeMount{Name: fenceTokenVolumeName, MountPath: serviceAccountMountPath, ReadOnly: true})
+	spec.InitContainers = append([]corev1.Container{sidecar}, spec.InitContainers...)
 
-	spec.Volumes = append(spec.Volumes,
+	spec.Volumes = append(spec.Volumes, failsafeVolume(instance),
 		corev1.Volume{Name: fencePermitVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		corev1.Volume{Name: fenceTokenVolumeName, VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 			Sources: []corev1.VolumeProjection{
@@ -146,9 +143,100 @@ func addFencingToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Insta
 		}}})
 }
 
+// addFailsafeToReplicaPodTemplate adds the sidecar to a replica's pod, as
+// its first init container, so it confirms the primary even while the
+// replica is held for its seed. It never calls the API server, and gets no
+// token.
+func addFailsafeToReplicaPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance, image string) {
+	spec := &sts.Spec.Template.Spec
+	spec.AutomountServiceAccountToken = nil
+	if !fencingEnabled(instance) {
+		return
+	}
+	spec.AutomountServiceAccountToken = ptr.To(false)
+	sidecar := fenceSidecar(image, fmt.Sprintf("-listen=:%d", fence.FailsafePort), "-member="+sts.Name)
+	sidecar.Ports = []corev1.ContainerPort{{Name: fenceContainerName, ContainerPort: fence.FailsafePort}}
+	sidecar.Env = []corev1.EnvVar{{
+		Name:      podUIDEnvName,
+		ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}},
+	}}
+	spec.InitContainers = append([]corev1.Container{sidecar}, spec.InitContainers...)
+	spec.Volumes = append(spec.Volumes, failsafeVolume(instance))
+}
+
+// fenceSidecar returns the sidecar, with the failsafe's Secret mounted.
+func fenceSidecar(image string, args ...string) corev1.Container {
+	return corev1.Container{
+		Name:          fenceContainerName,
+		Image:         image,
+		Args:          append(args, "-failsafe="+fence.FailsafeDir),
+		RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
+		SecurityContext: &corev1.SecurityContext{
+			RunAsUser:                ptr.To(int64(fenceUser)),
+			RunAsNonRoot:             ptr.To(true),
+			AllowPrivilegeEscalation: ptr.To(false),
+			ReadOnlyRootFilesystem:   ptr.To(true),
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
+		VolumeMounts: []corev1.VolumeMount{{Name: failsafeVolumeName, MountPath: fence.FailsafeDir, ReadOnly: true}},
+	}
+}
+
+func failsafeVolume(instance *kubebirdv1.Instance) corev1.Volume {
+	return corev1.Volume{Name: failsafeVolumeName, VolumeSource: corev1.VolumeSource{
+		Secret: &corev1.SecretVolumeSource{SecretName: failsafeSecretName(instance)},
+	}}
+}
+
+// failsafeSecretName returns the name of the failsafe's Secret.
+func failsafeSecretName(instance *kubebirdv1.Instance) string {
+	return instance.Name + failsafeSuffix
+}
+
+// failsafePeers lists every replica the primary must ask, one
+// "<member> <host:port>" line each: the ones not seeded yet too, since any
+// of them left out could be promoted while the primary serves.
+func failsafePeers(instance *kubebirdv1.Instance) string {
+	var peers strings.Builder
+	for _, member := range replicaMembers(instance) {
+		fmt.Fprintf(&peers, "%s %s.%s.%s.svc:%d\n", member, memberPodName(member), membersServiceName(instance),
+			instance.Namespace, fence.FailsafePort)
+	}
+	return peers.String()
+}
+
+// reconcileFailsafeSecret keeps the failsafe's Secret: the replicas, and a
+// key generated once, replaced only when missing or too short. Deleting
+// the Secret rotates the key: until every pod has the new one mounted, a
+// minute or so, replicas don't confirm.
+func (r *InstanceReconciler) reconcileFailsafeSecret(ctx context.Context, instance *kubebirdv1.Instance) error {
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: failsafeSecretName(instance), Namespace: instance.Namespace}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
+		secret.Labels = labelsForInstance(instance.Name)
+		key := secret.Data[fence.FailsafeKeyFile]
+		if len(key) < fence.MinKeyBytes {
+			random := make([]byte, failsafeKeyBytes)
+			if _, err := rand.Read(random); err != nil {
+				return err
+			}
+			key = []byte(hex.EncodeToString(random))
+		}
+		secret.Data = map[string][]byte{
+			fence.FailsafeKeyFile:   key,
+			fence.FailsafePeersFile: []byte(failsafePeers(instance)),
+		}
+		return controllerutil.SetControllerReference(instance, secret, r.Scheme)
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile the failsafe Secret: %w", err)
+	}
+	return nil
+}
+
 // reconcileFencing ensures what the fenced primary's pod needs before it
 // starts: its ServiceAccount, allowed to get and update the instance's
-// Lease and nothing else, and the Lease, held by the primary.
+// Lease and nothing else, the failsafe's Secret, which the replicas' pods
+// mount too, and the Lease, held by the primary.
 func (r *InstanceReconciler) reconcileFencing(ctx context.Context, instance *kubebirdv1.Instance) error {
 	if !fencingEnabled(instance) {
 		return nil
@@ -188,6 +276,9 @@ func (r *InstanceReconciler) reconcileFencing(ctx context.Context, instance *kub
 		return controllerutil.SetControllerReference(instance, binding, r.Scheme)
 	}); err != nil {
 		return fmt.Errorf("failed to reconcile the Firebird RoleBinding: %w", err)
+	}
+	if err := r.reconcileFailsafeSecret(ctx, instance); err != nil {
+		return err
 	}
 	return r.reconcilePrimaryLease(ctx, instance)
 }
@@ -247,6 +338,7 @@ func (r *InstanceReconciler) releaseFencing(ctx context.Context, instance *kubeb
 		&rbacv1.RoleBinding{ObjectMeta: meta},
 		&rbacv1.Role{ObjectMeta: meta},
 		&corev1.ServiceAccount{ObjectMeta: meta},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: failsafeSecretName(instance), Namespace: instance.Namespace}},
 	} {
 		if err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
 			if apierrors.IsNotFound(err) {

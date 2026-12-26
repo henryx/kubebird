@@ -394,6 +394,12 @@ With `replicas` greater than 0, Kubebird:
 - Creates a headless `<name>-members` Service, through which the primary reaches each replica, and
   a `<name>-ro` Service (`replication.service`, defaulting like `service`) load-balancing clients
   across the ready replicas.
+- Unless `failover.enabled` is `false`, runs the primary's server only while a sidecar (the `fence`
+  init container) renews the `<name>-primary` Lease, so a primary cut off from the cluster stops. If
+  the API server can't be reached, the primary keeps running as long as every replica's own sidecar
+  confirms it, and stops about 30 seconds after one doesn't (a replica that's down counts). The
+  sidecars talk on port 3055, signing with a key generated in the `<name>-fence` Secret: if you
+  restrict the Firebird pods with a NetworkPolicy, allow 3055 between them.
 - Lists every replica pod in `status.replication.replicas` with its state (`Pending` until it's
   seeded, then `Seeding`, `Streaming` or `Failed`), the databases it holds, and a message (e.g. the
   seed's progress), and counts the streaming ones in `status.replicas`, shown in the `REPLICAS`

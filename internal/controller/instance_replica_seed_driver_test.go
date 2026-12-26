@@ -725,7 +725,7 @@ func TestReplicaStatefulSetSeedInitContainer(t *testing.T) {
 	if err := r.mutateReplicaStatefulSet(sts, instance, nil); err != nil {
 		t.Fatal(err)
 	}
-	inits := sts.Spec.Template.Spec.InitContainers
+	inits := sts.Spec.Template.Spec.InitContainers[1:] // After the fencing sidecar.
 	if len(inits) != 2 || inits[0].Name != securityDatabaseInitContainerName || inits[1].Name != replicaSeedContainerName {
 		t.Fatalf("init containers = %+v, want security-database-init then replica-seed", inits)
 	}

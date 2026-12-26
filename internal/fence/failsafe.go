@@ -58,11 +58,12 @@ const (
 	FailsafeDir       = "/etc/kubebird-fence"
 	FailsafeKeyFile   = "key"
 	FailsafePeersFile = "peers"
+	// MinKeyBytes is the shortest key either side accepts.
+	MinKeyBytes = 32
 
 	confirmPath      = "/confirm"
 	signatureHeader  = "X-Kubebird-Signature"
 	maxMessageBytes  = 4096
-	minKeyBytes      = 32
 	requestSignature = "kubebird-fence request v1\n"
 	answerSignature  = "kubebird-fence answer v1\n"
 )
@@ -104,8 +105,8 @@ func readKey(dir string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the failsafe key: %w", err)
 	}
-	if len(key) < minKeyBytes {
-		return nil, fmt.Errorf("the failsafe key is %d bytes long, want at least %d", len(key), minKeyBytes)
+	if len(key) < MinKeyBytes {
+		return nil, fmt.Errorf("the failsafe key is %d bytes long, want at least %d", len(key), MinKeyBytes)
 	}
 	return key, nil
 }

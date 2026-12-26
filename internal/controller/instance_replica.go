@@ -254,6 +254,7 @@ func (r *InstanceReconciler) mutateReplicaStatefulSet(sts *appsv1.StatefulSet, i
 		})
 	}
 	addAsyncReplicationToReplicaPodTemplate(sts, instance)
+	addFailsafeToReplicaPodTemplate(sts, instance, r.fenceImage())
 	sts.Spec.Template.Spec.Affinity = instance.Spec.Affinity.DeepCopy()
 	return controllerutil.SetControllerReference(instance, sts, r.Scheme)
 }

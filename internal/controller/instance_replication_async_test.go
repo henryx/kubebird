@@ -463,7 +463,7 @@ func TestMutateReplicaStatefulSetAsync(t *testing.T) {
 	}) {
 		t.Errorf("volumes = %+v, want the replication PVC", spec.Volumes)
 	}
-	if init := spec.InitContainers[0]; !strings.HasSuffix(init.Command[2], replicationLogInitScript()) {
+	if init := spec.InitContainers[1]; !strings.HasSuffix(init.Command[2], replicationLogInitScript()) {
 		t.Errorf("replica security-database-init doesn't create replication.log:\n%s", init.Command[2])
 	}
 	if !hasVolumeMount(spec.Containers[0].VolumeMounts, corev1.VolumeMount{
@@ -474,7 +474,7 @@ func TestMutateReplicaStatefulSetAsync(t *testing.T) {
 		t.Errorf("replica firebird mounts = %+v, want replication.log and replication.conf from its data PVC",
 			spec.Containers[0].VolumeMounts)
 	}
-	seed := spec.InitContainers[1]
+	seed := spec.InitContainers[2]
 	if seed.Name != replicaSeedContainerName || seed.Command[2] != replicaSeedScript(true) {
 		t.Errorf("init container %s doesn't run the async seed script", seed.Name)
 	}

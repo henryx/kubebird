@@ -1385,13 +1385,13 @@ drawn at start) and a counter, signed with an HMAC of the key; a replica remembe
 per boot ID, so a captured request can't be replayed. Each answer signs the request's values with
 the replica's pod name and UID, so it can't be replayed or given by another pod. No clock,
 certificate or API call is involved, and a Secret mounted as a volume can be rotated without
-changing the pod template. On top of it, a NetworkPolicy allows the sidecar's port only from the
-instance's own Firebird pods; it only works with network plugins that enforce NetworkPolicy, and
-does no harm where they don't. Dropped: mutual TLS with a per-instance CA (certificates can't be
+changing the pod template. A NetworkPolicy allowing the sidecar's port only from the instance's own
+Firebird pods was planned on top of it, and left out on 2026-12-26: it would have to allow 3050 from
+everywhere, undoing a user's own policy ("The failsafe in the pods" in
+[replication.md](replication.md)). Dropped: mutual TLS with a per-instance CA (certificates can't be
 renewed during an API server outage, and one expiring in it would fence every primary), and the
 pods' ServiceAccount tokens (a TokenReview needs the API server; verifying them offline means
-caching the cluster's signing keys). The operator needs RBAC on NetworkPolicies in each watched
-namespace.
+caching the cluster's signing keys).
 
 **Still open:** the probes' timing, which sets T and W, fixed by Kubebird ([Open questions
 answered](#open-questions-answered-2026-12-19)), its values chosen in step 2.

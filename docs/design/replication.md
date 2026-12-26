@@ -873,16 +873,12 @@ off changes the primary's template, so it restarts.
   rolled out (`releaseFencing`).
 - **The image** is `fence.DefaultImage`, or the manager's `FENCE_IMAGE`, e.g. for a private registry.
 
-**Known cost until the failsafe is built:** an API server outage longer than 30 seconds stops every
-fenced primary, which starts again once the API server is back. `failover.enabled: false` avoids it.
-
 Covered by `instance_fencing_test.go`, `TestLivenessScript`, and an e2e spec of the sync replication
 suite moving the Lease away with the operator stopped.
 
 ### The failsafe's protocol
 
-Built on 2026-12-26 (`internal/fence/failsafe.go`), **not yet in any pod**: until it is, the cost above
-stands. The same sidecar image runs either side: `-lease` with `-failsafe` on the primary, `-listen`
+Built on 2026-12-26 (`internal/fence/failsafe.go`). The same sidecar image runs either side: `-lease` with `-failsafe` on the primary, `-listen`
 with `-failsafe` on a replica.
 
 - **The primary** (`Confirmer`) asks every replica at once when a renewal fails for any reason but
@@ -913,7 +909,36 @@ with `-failsafe` on a replica.
 Covered by `failsafe_test.go`, each side against the other over HTTP, forged and replayed messages
 included.
 
+### The failsafe in the pods
+
+Wired in on 2026-12-26 (`instance_fencing.go`), when `fencingEnabled`.
+
+- **The replicas** (`addFailsafeToReplicaPodTemplate`) carry the sidecar as their first init container,
+  so it confirms through the seed's hold too. It never calls the API server, so the pod gets no token.
+  Adding it, or changing `failover.enabled`, changes the replicas' template: each restarts once, and
+  in sync mode is seeded again.
+- **The Secret** (`reconcileFailsafeSecret`), `<name>-fence`, holds the key, generated once, and the
+  replicas (`failsafePeers`): every member `spec.replicas` asks for, seeded or not. Only the sidecars
+  mount it. Kubelets refresh a mounted Secret after up to a minute or so, without restarting anything.
+  Deleting the Secret rotates the key; until every pod has the new one, replicas don't confirm, which
+  only matters if the API server is lost in that minute.
+- **What still stops the primary** in an API server outage: any replica down, not scheduled yet or
+  restarting, or CoreDNS not answering. That's the price of never having two primaries.
+- **No NetworkPolicy**, unlike the design's plan. Selecting the Firebird pods would block all their
+  other inbound traffic, so it would have to allow 3050 from everywhere, and policies only add up: it
+  would undo a user's own policy restricting 3050. The signatures protect the port already. Where the
+  user's policies restrict the Firebird pods, they must allow 3055 between them (README).
+
+Covered by `TestFailsafeReplicaPodTemplate` and `TestReconcileFailsafeSecret`, and by the replication
+e2e suites for the pods starting and seeding with it.
+
+Confirmed on Kind on 2026-12-26 (5.0.4, sync, two replicas), by moving the API server's static pod
+manifest away: with it gone, the primary accepted connections throughout 108 seconds; with one
+replica's sidecar frozen (`SIGSTOP`) too, it stopped 31 seconds later and stayed down; it served again
+within seconds of the sidecar resuming, and through the API server's return. No Firebird or sidecar
+container restarted. No e2e spec does this yet: it also takes down the operator and the cluster's
+controllers.
+
 ### Not done yet
 
-The rest of failover (the failsafe in the pods, then the promotion) is still open. The open items are listed in
-[replication-research.md](replication-research.md), section 6.
+The promotion itself is still open. The open items are listed in [replication-research.md](replication-research.md), section 6.

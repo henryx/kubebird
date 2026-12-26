@@ -31,8 +31,9 @@
   reported as failed (`Available` condition, reason `PrimaryFailed`). No replica is promoted yet.
 - Fencing of the primary, with replicas and failover enabled: a sidecar (`quay.io/kubebird/fence`, or
   the manager's `FENCE_IMAGE`) renews the `<name>-primary` Lease as the new `<name>-firebird`
-  ServiceAccount, and the server only runs while it does: it's stopped 30 seconds after the API server
-  was last reached. Needs Kubernetes 1.29 or later; the operator gains permissions on Leases,
+  ServiceAccount, and the server only runs while it does. While the API server can't be reached, it
+  keeps running as long as every replica confirms, through a sidecar of its own on port 3055, and is
+  stopped 30 seconds after one doesn't. Needs Kubernetes 1.29 or later; the operator gains permissions on Leases,
   ServiceAccounts, Roles and RoleBindings.
 - Liveness and readiness probes (TCP on 3050) on every primary: a hung server is restarted, and the
   `<name>` Service only routes to a server accepting connections.
