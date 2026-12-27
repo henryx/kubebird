@@ -44,9 +44,12 @@ code does.
   doesn't touch the sidecar won't publish it.
 
 Both wait for the same four test workflows as the operator's: the e2e suite runs the sidecar, built
-from the same commit. The operator runs the image `fence.DefaultImage` names (`internal/fence`),
-`:dev` until the first sidecar release: **an operator release must name a released version there**. The `fence` repository must exist on quay.io, and the robot
-account must be allowed to push to it.
+from the same commit, under the name the operator runs. That is the image `fence.DefaultImage` names
+(`internal/fence`), `1.0.0` since 2026-12-27: **an operator release must name a released version
+there**. So a sidecar change on `main` reaches the operator, its `:dev` image included, only once a new
+`fence-X.Y.Z` is released and named there: until then the e2e suite tests that change, but the
+operator runs the older image. An operator change that needs it must therefore wait for that release.
+The `fence` repository must exist on quay.io, and the robot account must be allowed to push to it.
 
 ### Gating on the test workflows
 

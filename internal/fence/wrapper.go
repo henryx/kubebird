@@ -24,7 +24,7 @@ import (
 // DefaultImage is the fencing sidecar's image the operator runs, unless told
 // otherwise. A released operator must name a released sidecar here
 // (docs/design/release.md).
-const DefaultImage = "quay.io/kubebird/fence:dev"
+const DefaultImage = "quay.io/kubebird/fence:1.0.0"
 
 // ServerStopTimeout is how long the wrapper lets a fenced server stop
 // cleanly before killing it. Fencing's W (60s) must outlast LeaseDuration
