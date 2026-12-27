@@ -400,6 +400,8 @@ With `replicas` greater than 0, Kubebird:
   confirms it, and stops about 30 seconds after one doesn't (a replica that's down counts). The
   sidecars talk on port 3055, signing with a key generated in the `<name>-fence` Secret: if you
   restrict the Firebird pods with a NetworkPolicy, allow 3055 between them.
+- In sync mode, sends the primary's changes through the same sidecar, which gives up on a replica that
+  doesn't answer. With `failover.enabled: false` a sync primary runs it for that alone.
 - Lists every replica pod in `status.replication.replicas` with its state (`Pending` until it's
   seeded, then `Seeding`, `Streaming` or `Failed`), the databases it holds, and a message (e.g. the
   seed's progress), and counts the streaming ones in `status.replicas`, shown in the `REPLICAS`
@@ -436,11 +438,13 @@ Services and the `<name>-replication` Secret, and restarts the primary without
 
 With sync replication (confirmed against Firebird 4.0.3 and 5.0.4), a replica the primary can't
 reach (e.g. restarted by a node drain or an eviction) never fails the primary's commits, but misses
-whatever changed meanwhile. The primary logs it in its `replication.log`, which Kubebird keeps on
+whatever changed meanwhile. One that stops answering without refusing (e.g. its node is lost, or the
+network is cut) holds a commit for about 3 seconds, or 10 when the session was already connected to it. The primary logs it in its `replication.log`, which Kubebird keeps on
 the primary's PVC (`.kubebird-replication.log`, mounted at `/opt/firebird/replication.log`) and
 reads every 30 seconds while there are replicas (the manager's `--replication-log-poll-interval`
 flag, at least `1s`; with the Helm chart, add it to `manager.args`, e.g.
-`--replication-log-poll-interval=2m`). A replica it names is set `Failed` (with the error
+`--replication-log-poll-interval=2m`). A replica it names (as
+`127.1.0.<n>`, the sidecar's address for `<name>-<n>`) is set `Failed` (with the error
 in its message, and when in `failedAt`), taken out of `<name>-ro`, and seeded again with every
 database once its pod is back, which restarts the primary once, into the seed. The primary keeps
 sending it changes meanwhile (they're of no use, but it's how the seed avoids a second restart);
@@ -448,6 +452,10 @@ if the replica's server isn't back within 3 minutes, Kubebird takes it out of th
 `replication.conf` (restarting the primary), so that the primary stops trying to reach it. A seed's target named there
 before the primary stopped for its copy gets every database copied too; one named after the copy,
 while the primary is starting again, is set `Failed` like a streaming one.
+
+When a session loses a replica it was already connected to, for instance in a network cut longer than
+about 10 seconds, **every** replica is set `Failed` and seeded again: Firebird stops sending that
+session's changes to all of them, and the primary serves nothing while they're copied.
 
 #### Async replication
 

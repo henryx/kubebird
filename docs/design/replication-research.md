@@ -34,6 +34,7 @@ never committed and weren't kept; the findings below are what remains of them.
 | 2026-12-20 | Fencing's details decided (CoreDNS failures, the sidecar's identity and authentication, the old primary's return); its Phase 0 on Kind, which found a hanging replication volume stopping an async primary |
 | 2026-12-21 | That defect fixed: every access of the archive script to the replication volume bounded by `timeout`, e2e-tested on Kind against 4.0.3 and 5.0.4; failover's step 1 started: explicit member PVCs, member names for new instances, a legacy instance moved by seeding then promoting; member names built |
 | 2026-12-22 | One StatefulSet per replica member built; each member's own shadow built, after finding that a seed over a stale shadow file keeps it; a legacy instance moved onto member names, promoting offline after finding that an online `gfix -replica none` needs no other attachment, and never works on the security database |
+| 2026-12-27 | A silent sync replica found to hold the primary's commits for minutes; sync replication proxied through the fencing sidecar |
 
 ## Starting point (2026-11-30)
 
@@ -753,6 +754,35 @@ not dropping a replica whose pod is already back when the seed starts. Done on 2
 a replica set `Failed` by a missed change keeps its place in `replication.conf` (`failedAt`) until
 its seed, or until `replicaRejoinTimeout` (3 minutes) passes with its server not back
 (`detachUnreachableReplicas`).
+
+### A silent sync replica (2026-12-27)
+
+The e2e spec deleting a replica's pod under writes failed twice in a row on 4.0.3 in CI, a commit
+held for 136s, then 133s. The replica's address no longer answered, instead of refusing: Linux retries
+a connection for over two minutes. The 2026-12-05 checks had only covered a replica that refuses or
+whose name doesn't resolve. Firebird's `ConnectionTimeout` doesn't change it (4.0.3 and 5.0.4).
+
+Decided: proxy the primary's replication through the fencing sidecar, which gives up after 3s
+connecting or 10s of silence. Measured on Kind, dropping the replica's traffic ("before" on 4.0.3,
+"after" on both versions):
+
+| The replica goes silent | Before | After | Seeded again |
+| --- | --- | --- | --- |
+| before the session connects | 136s | 3.2 to 3.4s | that replica |
+| while the session is connected | 956s | 10.5s | every replica |
+
+In the second case Firebird's error names no replica, and seeding all of them is right: Firebird stops
+sending the session's changes to every one, and a healthy replica was seen missing a row. Closing a
+new connection the proxy can't forward gave the same nameless error, though the other replicas miss
+nothing, so the proxy answers with the network error Firebird would have raised itself, naming its
+address for that replica. Commits were as fast through the proxy as without it.
+
+Checked the same day with the e2e specs, on 4.0.3 and 5.0.4: 3.3s and 10.5 to 10.6s, session start
+included. And by hand on 4.0.3, deleting a replica's pod under a connected session, twice: the entries
+were "Error reading data from the connection." and "Replication is stopped due to critical error(s)",
+naming no host; both replicas were seeded again, once in two seeds (the primary restarting twice, as
+the deleted pod wasn't back when the first started) and once in one, every member ending with the same
+rows.
 
 ### Major upgrades with replicas (2026-12-05)
 

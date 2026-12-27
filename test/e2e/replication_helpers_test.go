@@ -30,6 +30,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/henryx/kubebird/internal/fence"
 	"github.com/henryx/kubebird/test/utils"
 )
 
@@ -89,6 +90,10 @@ func (r replicationInstance) replicaPodName(n int) string { return r.replicaMemb
 func (r replicationInstance) replicaHost(n int) string {
 	return fmt.Sprintf("%s.%s.%s.svc/3050", r.replicaPodName(n), r.membersService(), namespace)
 }
+
+// proxyAddress returns the address the primary's replication.conf, and so
+// its replication.log, names the n-th replica by in sync mode.
+func (r replicationInstance) proxyAddress(n int) string { return fence.ProxyAddress(n + 1) }
 
 // jsonPath returns a JSONPath of the Instance.
 func (r replicationInstance) jsonPath(g Gomega, jsonPath string) string {
@@ -155,6 +160,57 @@ func (r replicationInstance) waitForPrimaryServing() {
 		g.Expect(r.sql(g, "localhost", replicationDatabase, "SELECT 1 AS UP FROM RDB$DATABASE;")).
 			To(MatchRegexp(`UP\s+1`))
 	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+}
+
+// replicationLog returns the replication.log kept on the primary's PVC.
+func (r replicationInstance) replicationLog(g Gomega) string {
+	output, err := utils.Run(exec.Command("kubectl", "exec", r.podName(), "-n", namespace, "-c", firebirdContainer,
+		"--", "cat", replicationDataPath+".kubebird-replication.log"))
+	g.Expect(err).NotTo(HaveOccurred())
+	return output
+}
+
+// replicationLogErrors counts the errors of a piece of the primary's
+// replication.log naming host, and those naming no host at all.
+func replicationLogErrors(log, host string) (named, unnamed int) {
+	for entry := range strings.SplitSeq(log, "\n\n") {
+		switch {
+		case !strings.Contains(entry, "ERROR:"):
+		case strings.Contains(entry, `host "`+host+`"`):
+			named++
+		case !strings.Contains(entry, `host "`):
+			unnamed++
+		}
+	}
+	return named, unnamed
+}
+
+// expectSameMarkers checks every replica holds exactly the primary's MARKER
+// rows, the given IDs among them.
+func (r replicationInstance) expectSameMarkers(replicas int, ids ...int) {
+	const query = "SELECT ID FROM MARKER ORDER BY ID;"
+	rows := r.sql(Default, "localhost", replicationDatabase, query)
+	for _, id := range ids {
+		Expect(rows).To(MatchRegexp(`ID\s+%d\b`, id))
+	}
+	Eventually(func(g Gomega) {
+		for n := range replicas {
+			g.Expect(r.sql(g, r.replicaHost(n), replicationDatabase, query)).To(Equal(rows), "replica %d", n)
+		}
+	}, time.Minute, 2*time.Second).Should(Succeed())
+}
+
+// silencePod drops on the Kind node everything sent to pod from other pods,
+// as if its node was lost: nothing answers, nothing is refused. The
+// kubelet still reaches it, so its probes pass. It returns a function
+// undoing it, to run with defer in the spec; running it twice is harmless.
+func silencePod(pod string) func() {
+	By("silencing " + pod)
+	ip, err := utils.Run(exec.Command("kubectl", "get", "pod", pod, "-n", namespace, "-o", "jsonpath={.status.podIP}"))
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	ExpectWithOffset(1, ip).NotTo(BeEmpty())
+	return addKindNodeRule([]string{"FORWARD", "-d", ip, "-j", "DROP",
+		"-m", "comment", "--comment", "kubebird-e2e-silent-pod"})
 }
 
 // replicaHasFile reports whether the n-th replica holds a file in its data

@@ -317,12 +317,31 @@ A database added to `spec.databases` must be seeded to both replicas and its row
 once removed again it must be dropped from both replicas' volumes.
 
 The reseed step first plants a `stale.fdb` file on a replica's volume, then deletes that replica's
-pod while the primary commits a row every half second. Every commit must succeed until the replica
-is `Failed`, with "Missed the primary's changes to" in its message, while the other replica stays
-`Streaming`. The error must show up in the primary's `.kubebird-replication.log`, and the replica
-must be seeded again, holding as many rows as the primary. The primary's StatefulSet must have
-gained exactly one ControllerRevision (`primaryRevision`), proving the reseed restarted the primary
-once rather than twice, and the full reseed must have removed `stale.fdb`.
+pod while the primary commits a row every half second. Every commit must succeed, within
+`silentReplicaCommitLimit` (30s), until the replica is `Failed`, with "Missed the primary's changes
+to" in its message. The replica must be seeded again, every member holding the same rows
+(`expectSameMarkers`), and the full reseed must have removed `stale.fdb`. What else must hold depends
+on what the primary logged meanwhile (`replicationLogErrors`):
+
+- Only errors naming the replica: the other one must have stayed `Streaming`, and the primary's
+  StatefulSet must have gained exactly one ControllerRevision (`primaryRevision`), proving the reseed
+  restarted the primary once rather than twice.
+- One naming no replica: a session was connected to it as its pod went, so both are seeded again, and
+  the primary may restart twice, when the deleted pod isn't back as the other's seed starts. Whether a
+  run takes this branch is a matter of timing; it was checked by hand on 2026-12-27.
+
+The step first failed on `main` on 2026-12-27, when it expected the former only, because a commit was
+held for over two minutes: see [replication-research.md](replication-research.md), "A silent sync
+replica". Two more steps cover that, with every packet from other pods to a replica dropped on the
+Kind node (`silencePod`; the kubelet's probes still pass, so only the primary notices):
+
+- Silenced before a session connects, the commit must take under 30s, only that replica must be
+  failed, named in the log, and the primary must restart once.
+- Silenced under an `isql` session whose first row had reached both replicas, the next commit must
+  take under 30s, and both replicas must be failed.
+
+Each also checks a minimum time, so a rule that silenced nothing fails the spec, and ends with the
+same rows on every member.
 
 The reseed step failed CI once (on 2026-12-15, in the 4.0.3 leg) with a `Failed` replica whose
 message was "Seeding from the primary". It read the replica's state and then its message in two

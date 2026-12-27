@@ -19,7 +19,10 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"time"
@@ -43,6 +46,10 @@ const (
 	replicationReaderSecret   = replicationInstanceName + "-user-" + replicationReader
 	replicationDataPath       = "/var/lib/firebird/data/"
 	replicationSeedTimeout    = 8 * time.Minute
+	// silentReplicaCommitLimit bounds a commit made while a replica doesn't
+	// answer: the sidecar's proxy gives up after 3s connecting or 10s of
+	// silence, Linux after over two minutes.
+	silentReplicaCommitLimit = 30 * time.Second
 )
 
 // instanceReplicationSpecs exercises sync replication (spec.replicas) on a real Firebird 4.0+
@@ -51,8 +58,9 @@ const (
 // it, a scheduled backup taken from it (spec.backup.source), a second replica seeded when scaled to
 // 2, a database added later seeded to both and, once removed from spec.databases, dropped from
 // both, a replica whose pod was deleted while the primary took writes marked Failed (the primary's
-// commits carrying on) and seeded again with every row, a move to another release of the same major
-// version and back with the primary held while the replicas restart (no seed, reads served through
+// commits carrying on) and seeded again with every row, a replica that goes silent holding a commit
+// for seconds only, whether the session was connected to it yet or not, a move to another release of
+// the same major version and back with the primary held while the replicas restart (no seed, reads served through
 // "<name>-ro" meanwhile), both replicas serving reads during a major upgrade to 5.0.4 (from 4.x
 // only) and seeded again on it, and everything removed again once scaled to 0 through the scale
 // subresource.
@@ -137,7 +145,7 @@ spec:
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(output).To(ContainSubstring("database = " + replicationDataPath + replicationDatabase))
 				g.Expect(output).To(ContainSubstring("database = " + replicationDataPath + securityDatabase))
-				g.Expect(strings.Count(output, "@"+repl.replicaHost(0)+":")).To(Equal(2))
+				g.Expect(strings.Count(output, "@"+repl.proxyAddress(0)+"/")).To(Equal(2))
 			}, time.Minute, 2*time.Second).Should(Succeed())
 
 			By("having published the database")
@@ -425,6 +433,7 @@ gbak -create -kill -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "
 			Expect(err).NotTo(HaveOccurred())
 			repl.waitForPrimaryServing()
 			revision := repl.primaryRevision()
+			logged := len(repl.replicationLog(Default))
 
 			By("planting a database file the primary doesn't have on the replica, which its full reseed removes")
 			cmd = exec.Command("kubectl", "exec", repl.replicaPodName(1), "-n", namespace, "-c", firebirdContainer,
@@ -439,18 +448,25 @@ gbak -create -kill -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "
 			// State and message in one read: read apart, a reseed can start
 			// between them, a Failed state then paired with "Seeding from the
 			// primary".
-			statusPath := `{.status.replication.replicas[1].state}{"\n"}{.status.replication.replicas[1].message}`
+			statusPath := `{.status.replication.replicas[1].state}{"\n"}{.status.replication.replicas[0].state}{"\n"}` +
+				`{.status.replication.replicas[1].message}`
+			var other string
 			deadline := time.Now().Add(3 * time.Minute)
 			rows := 2
 			for {
+				start := time.Now()
 				_, insertErr := repl.runSQL(Default, "SYSDBA", repl.sysdbaSecret(),
 					"localhost:"+replicationDataPath+replicationDatabase,
 					fmt.Sprintf("INSERT INTO MARKER VALUES (%d);\nCOMMIT;", 100+rows))
+				took := time.Since(start)
 				// Failed, or already Seeding again: only a missed change
 				// takes a Streaming replica out of Streaming here. The
 				// primary may be restarting already, dropping the replica
 				// from its replication.conf.
-				state, message, _ := strings.Cut(repl.jsonPath(Default, statusPath), "\n")
+				fields := strings.SplitN(repl.jsonPath(Default, statusPath), "\n", 3)
+				Expect(fields).To(HaveLen(3))
+				state, message := fields[0], fields[2]
+				other = fields[1]
 				if state != "Streaming" {
 					if state == "Failed" {
 						Expect(message).To(ContainSubstring("Missed the primary's changes to"))
@@ -458,38 +474,133 @@ gbak -create -kill -replica none "$F" /tmp/restored.fdb -user SYSDBA -password "
 					break
 				}
 				Expect(insertErr).NotTo(HaveOccurred(), "a commit failed while a replica was unreachable")
+				Expect(took).To(BeNumerically("<", silentReplicaCommitLimit), "a commit waited for the unreachable replica")
 				rows++
 				Expect(time.Now()).To(BeTemporally("<", deadline), "replica 1 never failed")
 				time.Sleep(500 * time.Millisecond)
 			}
-			Expect(repl.jsonPath(Default, "{.status.replication.replicas[0].state}")).To(Equal("Streaming"))
-
-			By("having logged it in the replication.log kept on the primary's PVC")
-			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "exec", repl.podName(), "-n", namespace, "-c", firebirdContainer,
-					"--", "cat", replicationDataPath+".kubebird-replication.log")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring(repl.replicaPodName(1) + "." + repl.membersService()))
-			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("seeding it again, holding every row")
 			Eventually(func(g Gomega) {
 				repl.expectStreaming(g, 2, securityDatabase, replicationDatabase)
 			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
-			// The seed's hold only: the Failed replica stayed in the
-			// primary's replication.conf until its seed.
-			Expect(repl.primaryRevision()).To(Equal(revision+1), "the primary restarted more than once")
+
+			By("having logged it in the replication.log kept on the primary's PVC")
+			repl.waitForPrimaryServing()
+			named, unnamed := replicationLogErrors(repl.replicationLog(Default)[logged:], repl.proxyAddress(1))
+			Expect(named+unnamed).To(BeNumerically(">", 0), "the primary logged no error")
+			if unnamed == 0 {
+				Expect(other).To(Equal("Streaming"), "a replica that missed nothing was failed")
+				// The seed's hold only: the Failed replica stayed in the
+				// primary's replication.conf until its seed.
+				Expect(repl.primaryRevision()).To(Equal(revision+1), "the primary restarted more than once")
+			} else {
+				// A session was connected to the replica as its pod went:
+				// the error names none, so both are seeded, apart when the
+				// deleted pod isn't back as the other's seed starts.
+				By("having lost an open connection, so every replica was seeded again")
+				Expect(repl.primaryRevision()).To(SatisfyAny(Equal(revision+1), Equal(revision+2)),
+					"the primary restarted more than twice")
+			}
 			Expect(repl.replicaHasFile(1, "stale.fdb")).To(BeFalse(), "the full reseed left a stale database file")
 			Expect(repl.replicaHasFile(1, replicationDatabase)).To(BeTrue())
+			repl.expectSameMarkers(2)
+		})
+
+		It("should hold a commit for seconds only when a replica goes silent before the session connects", func() {
 			repl.waitForPrimaryServing()
-			count := repl.sql(Default, "localhost", replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")
+			revision := repl.primaryRevision()
+			logged := len(repl.replicationLog(Default))
+			reconnect := silencePod(repl.replicaPodName(1))
+			defer reconnect()
+
+			start := time.Now()
+			output, err := repl.runSQL(Default, "SYSDBA", repl.sysdbaSecret(),
+				"localhost:"+replicationDataPath+replicationDatabase, "INSERT INTO MARKER VALUES (500);\nCOMMIT;")
+			took := time.Since(start)
+			Expect(err).NotTo(HaveOccurred(), "the commit failed:\n%s", output)
+			_, _ = fmt.Fprintf(GinkgoWriter, "the commit took %s\n", took)
+			// So that the rule did silence it.
+			Expect(took).To(BeNumerically(">", 2*time.Second), "the replica answered")
+			Expect(took).To(BeNumerically("<", silentReplicaCommitLimit))
+
+			By("failing that replica only")
+			Eventually(func(g Gomega) {
+				states := strings.Fields(repl.jsonPath(g, "{.status.replication.replicas[*].state}"))
+				g.Expect(states).To(HaveLen(2))
+				g.Expect(states[1]).NotTo(Equal("Streaming"))
+				g.Expect(states[0]).To(Equal("Streaming"))
+			}, 2*time.Minute, 500*time.Millisecond).Should(Succeed())
+			reconnect()
+
+			By("seeding it again, every member holding the same rows")
+			Eventually(func(g Gomega) {
+				repl.expectStreaming(g, 2, securityDatabase, replicationDatabase)
+			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+			Expect(repl.primaryRevision()).To(Equal(revision+1), "the primary restarted more than once")
+			repl.waitForPrimaryServing()
+			named, unnamed := replicationLogErrors(repl.replicationLog(Default)[logged:], repl.proxyAddress(1))
+			Expect(named).To(BeNumerically(">", 0), "the primary's log doesn't name the replica")
+			Expect(unnamed).To(BeZero(), "the primary's log has an error naming no replica")
+			repl.expectSameMarkers(2, 500)
+		})
+
+		It("should hold a commit for seconds only when a replica goes silent under a connected session", func() {
+			repl.waitForPrimaryServing()
+			seedID := repl.jsonPath(Default, "{.status.replication.seedID}")
+			password, err := getSecretField(repl.sysdbaSecret(), "password")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("connecting a session to both replicas with a first commit")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "kubectl", "exec", "-i", repl.podName(), "-n", namespace, "-c", firebirdContainer,
+				"--", "isql", "-q", "-user", "SYSDBA", "-password", password,
+				"localhost:"+replicationDataPath+replicationDatabase)
+			var output bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &output, &output
+			cmd.WaitDelay = 5 * time.Second
+			session, err := cmd.StdinPipe()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cmd.Start()).To(Succeed())
+			_, err = io.WriteString(session, "SET BAIL ON;\nINSERT INTO MARKER VALUES (501);\nCOMMIT;\n")
+			Expect(err).NotTo(HaveOccurred())
 			Eventually(func(g Gomega) {
 				for n := range 2 {
-					g.Expect(repl.sql(g, repl.replicaHost(n), replicationDatabase, "SELECT COUNT(*) AS N FROM MARKER;")).
-						To(Equal(count), "replica %d", n)
+					g.Expect(repl.sql(g, repl.replicaHost(n), replicationDatabase,
+						"SELECT COUNT(*) AS N FROM MARKER WHERE ID = 501;")).To(MatchRegexp(`N\s+1`), "replica %d", n)
 				}
-			}, time.Minute, 2*time.Second).Should(Succeed())
+			}, time.Minute, time.Second).Should(Succeed())
+
+			reconnect := silencePod(repl.replicaPodName(1))
+			defer reconnect()
+			start := time.Now()
+			_, err = io.WriteString(session, "INSERT INTO MARKER VALUES (502);\nCOMMIT;\nQUIT;\n")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(session.Close()).To(Succeed())
+			err = cmd.Wait()
+			took := time.Since(start)
+			Expect(err).NotTo(HaveOccurred(), "the commit failed:\n%s", output.String())
+			_, _ = fmt.Fprintf(GinkgoWriter, "the commit took %s\n", took)
+			Expect(took).To(BeNumerically(">", 5*time.Second), "the replica answered")
+			Expect(took).To(BeNumerically("<", silentReplicaCommitLimit))
+
+			// Firebird stops sending the session's changes to all of them.
+			By("failing every replica")
+			Eventually(func(g Gomega) {
+				states := strings.Fields(repl.jsonPath(g, "{.status.replication.replicas[*].state}"))
+				g.Expect(states).To(HaveLen(2))
+				g.Expect(states).NotTo(ContainElement("Streaming"))
+			}, 2*time.Minute, 500*time.Millisecond).Should(Succeed())
+			reconnect()
+
+			By("seeding them again, every member holding the same rows")
+			Eventually(func(g Gomega) {
+				repl.expectStreaming(g, 2, securityDatabase, replicationDatabase)
+			}, replicationSeedTimeout, 2*time.Second).Should(Succeed())
+			Expect(repl.jsonPath(Default, "{.status.replication.seedID}")).NotTo(Equal(seedID))
+			repl.waitForPrimaryServing()
+			repl.expectSameMarkers(2, 501, 502)
 		})
 
 		It("should roll a version change within the major version with the primary held, and back", func() {

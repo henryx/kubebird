@@ -265,17 +265,26 @@ func kindNodeExec(args ...string) (string, error) {
 // harmless.
 func cutNodeFromNFS() func() {
 	By("cutting the Kind node off from the NFS server")
-	_, err := kindNodeExec(append([]string{"iptables", "-I"}, nfsCutRule...)...)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred())
-	reconnected := false
+	return addKindNodeRule(nfsCutRule)
+}
+
+// addKindNodeRule inserts an iptables rule first in its chain on the Kind
+// node, and returns a function removing it, harmless to run twice.
+func addKindNodeRule(rule []string) func() {
+	iptables := func(action string) error {
+		_, err := kindNodeExec(append([]string{"iptables", action}, rule...)...)
+		return err
+	}
+	ExpectWithOffset(2, iptables("-I")).To(Succeed())
+	removed := false
 	return func() {
-		if reconnected {
+		if removed {
 			return
 		}
-		reconnected = true
-		By("reconnecting the Kind node to the NFS server")
-		if _, err := kindNodeExec(append([]string{"iptables", "-D"}, nfsCutRule...)...); err != nil {
-			_, _ = fmt.Fprintf(GinkgoWriter, "failed to reconnect the Kind node to the NFS server: %v\n", err)
+		removed = true
+		By("removing the Kind node's iptables rule")
+		if err := iptables("-D"); err != nil {
+			_, _ = fmt.Fprintf(GinkgoWriter, "failed to remove the Kind node's iptables rule %v: %v\n", rule, err)
 		}
 	}
 }

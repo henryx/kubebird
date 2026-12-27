@@ -103,11 +103,11 @@ the old primary or the member being promoted.
 `internal/controller/instance_replication.go`. The primary's replication is configured by
 `/opt/firebird/replication.conf`, which `replicationConfig` renders. In sync mode it has one
 `database = <path> { ... }` block per replicated database some replica holds, with one
-`sync_replica = SYSDBA:<password>@<pod>.<name>-members.<namespace>.svc/3050:<path>` line per replica
-receiving it. The databases are those `replicatedDatabases` returns: the relocated security database's
+`sync_replica = SYSDBA:<password>@127.1.0.<member>/13050:<path>` line per replica
+receiving it, an address of the sidecar's proxy (see "The proxy, in sync mode" below). The databases are those `replicatedDatabases` returns: the relocated security database's
 file name, then every entry of `status.databases`, all in the primary's data directory; the replicas
-keep the same paths. Each replica is reached through the headless `<name>-members` Service
-(`replicaHost`; [replication-research.md](replication-research.md), section 3).
+keep the same paths. The proxy reaches each replica through the headless `<name>-members` Service
+(`proxyArg`; [replication-research.md](replication-research.md), section 3).
 
 Which replicas a database is sent to comes from `replicaTargets`. A `Streaming` replica receives the
 databases it holds (`status.replication.replicas[].databases`); a `Seeding` one also those the seed in
@@ -131,6 +131,48 @@ the `secrets` RBAC marker. `addReplicationToPodTemplate` mounts it over
 (`replicationConfigHash`, in the `kubebird.github.io/replication-config-hash` annotation), so any
 change restarts the pod. Async mode renders its own configuration through the same function (see
 "Async mode"), so the Secret, the mount and the hash are shared between the two modes.
+
+### The proxy, in sync mode
+
+Built on 2026-12-27 (`internal/fence/proxy.go`); the measurements are in
+[replication-research.md](replication-research.md), section 5, "A silent sync replica". In sync mode
+every commit waits for the replicas. One that refuses connections, or whose name doesn't resolve,
+only delays it by seconds, but one that stops answering (its node lost, its network cut) held it until
+Linux gave up: 136s for a new connection, 956s for an established one. Firebird's `ConnectionTimeout`
+changes neither. So the primary reaches its replicas through a proxy in the fencing sidecar, which
+gives up sooner:
+
+- **Connecting** fails after 3s, the name's lookup included (`ProxyConnectTimeout`).
+- **An established connection** is dropped after 10s of data left unacknowledged
+  (`TCP_USER_TIMEOUT`), or about as long without an answer to keepalive probes when nothing is left
+  to send. The replica's kernel acknowledges, not its server, so a busy replica isn't taken for a
+  lost one.
+
+The replica is told by the loopback address the primary connects to, `127.1.0.0` plus the member's
+number (`ProxyAddress`), on port 13050. The sidecar's one argument, `-proxy=<name>-%d-0.<name>-members.<namespace>.svc:3050`,
+is the same whatever the replicas, so scaling doesn't change the primary's pod template for it. The
+port is bound on every address, since a loopback range can't be bound as a whole, but the proxy closes
+any connection not made to `127.1.0.0/16`: it's no way to the replicas from elsewhere.
+
+**Which replicas are seeded again** depends on when the replica was lost:
+
+- **Before the session connects**, only that one. The proxy answers the connection request with the
+  error Firebird raises itself for a host it can't reach (`networkErrorResponse`), naming the proxy's
+  address, so the `replication.log` entry names the replica (`replicasForLogError` knows both its
+  proxy address and its own name). Merely closing the connection would log an error naming none.
+- **Under a connected session**, every one. The entry names no host, and that's right: Firebird stops
+  sending the session's changes to all of its replicas, and a healthy one was seen missing a row.
+
+So a network cut longer than about 10s now means a reseed, where commits used to wait for it to end.
+
+`addFencingToPodTemplate` adds the argument to the primary's sidecar when `proxyEnabled` (replicas, in
+sync mode). With `failover.enabled: false` there's no fencing, but the sidecar still runs, only as a
+proxy: without a Lease, a token or a ServiceAccount (`proxySidecar`). Being the first init container, it
+runs before the server starts and until after it stops. An operator upgrade adding the proxy restarts
+every sync primary once, and needs a sidecar image that has it: an older one exits on the unknown flag.
+
+Covered by `proxy_test.go`, `TestReplicationConfig`, `TestFencedPodTemplate`,
+`TestUnfencedPodTemplate`, and the two silent-replica specs of the sync e2e suite.
 
 ### Publishing the databases
 
@@ -382,8 +424,8 @@ seed copies it again over the older copy.
 `internal/controller/instance_replication_log.go`; [replication-research.md](replication-research.md),
 section 5. Firebird's defaults are `disable_on_error = true` and `report_errors = false`, which Kubebird
 keeps. With them, confirmed against 4.0.3 and 5.0.4, a sync replica the primary can't reach (its name
-not resolving, nothing listening, or gone while attached) doesn't fail the primary's commits (they
-take ~5s on a DNS failure), but replication of that database stops until it's next attached afresh,
+not resolving, nothing listening, not answering, or gone while attached) doesn't fail the primary's
+commits (the proxy bounds how long they wait), but replication of that database stops until it's next attached afresh,
 and the next attachment replicates again without what changed meanwhile: the replica silently has a
 gap, and has to be seeded again. A conflict applying a change on the replica (e.g. a row missing
 there) is only a `WARNING` in the replica's own log, never an error on the primary. What the primary
@@ -393,8 +435,7 @@ entries being separated by an empty line:
 ```
 <host> (primary) Sat Dec  5 17:10:30 2026
 	Database: /var/lib/firebird/data/test.fdb
-	ERROR: Unable to complete network request to host "<replica host>".
-	Failed to establish a connection.
+	ERROR: Unable to complete network request to host "127.1.0.<member>".
 ```
 
 So while `spec.replicas` is greater than 0, `security-database-init` creates
@@ -427,8 +468,8 @@ A `Failed` replica with `failedAt` stays in `replicaTargets` for its databases, 
 follows lists the same replicas and only the primary's hold restarts it: one restart instead of two
 (user request, 2026-12-16; `TestMissedChangesRestartPrimaryOnce`, and the e2e reseed step checks the
 primary's StatefulSet gains exactly one ControllerRevision, `primaryRevision`). But each fresh
-attachment on the primary tries to reach every replica it lists, up to ~5s when its name doesn't
-resolve, so `detachUnreachableReplicas` (after the fence) clears `failedAt`, leaving the replica out of
+attachment on the primary tries to reach every replica it lists, up to 3s when it doesn't
+answer, so `detachUnreachableReplicas` (after the fence) clears `failedAt`, leaving the replica out of
 `replication.conf` (a restart), once it's older than `replicaRejoinTimeout` (3 minutes) and the
 replica's server is neither running nor held for a seed (`replicaServerRunning`).
 `failReplicasForUpgrade` and a seed's unseeded target set `Failed` without `failedAt`, so they leave
@@ -904,6 +945,8 @@ off changes the primary's template, so it restarts.
   and deletion only, `leaseHolderChanged`, not every renewal): losing any of them stops a healthy
   primary. They are owned by the `Instance`, and deleted once a primary without the sidecar has
   rolled out (`releaseFencing`).
+- **Without fencing**, a sync primary still runs the sidecar, only as a proxy (see "The proxy, in sync
+  mode").
 - **The image** is `fence.DefaultImage`, or the manager's `FENCE_IMAGE`, e.g. for a private registry.
 
 Covered by `instance_fencing_test.go`, `TestLivenessScript`, and an e2e spec of the sync replication

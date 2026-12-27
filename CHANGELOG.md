@@ -36,6 +36,12 @@
   stopped 30 seconds after one doesn't. Every member also renews a Lease of its own, `<name>-<n>`.
   Needs Kubernetes 1.29 or later; the operator gains permissions on Leases,
   ServiceAccounts, Roles and RoleBindings.
+- In sync mode, a replica that stops answering (e.g. its node is lost) holds the primary's commits for
+  about 3 seconds, or 10 on a session already connected to it, instead of minutes: the primary reaches
+  its replicas through a proxy in the `fence` sidecar, which a sync primary now runs even with
+  `failover.enabled: false`. The operator needs a sidecar image that has the proxy. A session that
+  loses a replica it was connected to gets every replica seeded again, since Firebird stops sending
+  its changes to all of them; so does a network cut longer than about 10 seconds.
 - In async mode, segments the replication volume can't take are kept on the primary's PVC and shipped
   once it's back, so commits no longer wait for it, and an idle database catches up too.
 - In async mode, only the current primary can ship journal segments: each move of the primary role
