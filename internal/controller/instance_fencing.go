@@ -108,6 +108,9 @@ func addFencingToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Insta
 	// and back when only the former is cleared.
 	spec.ServiceAccountName, spec.DeprecatedServiceAccount, spec.AutomountServiceAccountToken = "", "", nil
 	if !fencingEnabled(instance) {
+		if proxyEnabled(instance) {
+			spec.InitContainers = append([]corev1.Container{proxySidecar(instance, image)}, spec.InitContainers...)
+		}
 		return
 	}
 
@@ -122,10 +125,37 @@ func addFencingToPodTemplate(sts *appsv1.StatefulSet, instance *kubebirdv1.Insta
 
 	sidecar := fenceSidecar(sts, instance, image, "-lease="+primaryLeaseName(instance))
 	sidecar.VolumeMounts = append(sidecar.VolumeMounts, permit)
+	if proxyEnabled(instance) {
+		sidecar.Args = append(sidecar.Args, proxyArg(instance))
+	}
 	addFenceSidecar(spec, instance, sidecar)
 
 	spec.Volumes = append(spec.Volumes, corev1.Volume{
 		Name: fencePermitVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+}
+
+// proxyEnabled reports whether the primary's replication goes through the
+// sidecar's proxy: in sync mode, where commits wait for the replicas.
+func proxyEnabled(instance *kubebirdv1.Instance) bool {
+	return replicationEnabled(instance) && !asyncReplication(instance)
+}
+
+// proxyArg is the same whatever the replicas, so scaling doesn't restart
+// the primary.
+func proxyArg(instance *kubebirdv1.Instance) string {
+	return fmt.Sprintf("-proxy=%s-%%d-0.%s.%s.svc:%d", instance.Name, membersServiceName(instance), instance.Namespace, firebirdPort)
+}
+
+// proxySidecar returns the sidecar of a primary without fencing: only the
+// proxy, with no Lease to renew and so no token.
+func proxySidecar(instance *kubebirdv1.Instance, image string) corev1.Container {
+	return corev1.Container{
+		Name:            fenceContainerName,
+		Image:           image,
+		Args:            []string{proxyArg(instance)},
+		RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
+		SecurityContext: fenceSecurityContext(),
+	}
 }
 
 // addFenceSidecar puts the sidecar first in the pod, run as the instance's
@@ -180,19 +210,23 @@ func fenceSidecar(sts *appsv1.StatefulSet, instance *kubebirdv1.Instance, image,
 			role,
 			"-failsafe=" + fence.FailsafeDir,
 		},
-		RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
-		SecurityContext: &corev1.SecurityContext{
-			RunAsUser:                ptr.To(int64(fenceUser)),
-			RunAsNonRoot:             ptr.To(true),
-			AllowPrivilegeEscalation: ptr.To(false),
-			ReadOnlyRootFilesystem:   ptr.To(true),
-			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-		},
+		RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
+		SecurityContext: fenceSecurityContext(),
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: failsafeVolumeName, MountPath: fence.FailsafeDir, ReadOnly: true},
 			{Name: fenceTokenVolumeName, MountPath: serviceAccountMountPath, ReadOnly: true},
 		},
+	}
+}
+
+func fenceSecurityContext() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		RunAsUser:                ptr.To(int64(fenceUser)),
+		RunAsNonRoot:             ptr.To(true),
+		AllowPrivilegeEscalation: ptr.To(false),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
 }
 

@@ -88,20 +88,20 @@ func TestReplicationConfig(t *testing.T) {
 
 database = /var/lib/firebird/data/security4.fdb
 {
-	sync_replica = SYSDBA:s3cr3t_-Pass@test-1-0.test-members.default.svc/3050:/var/lib/firebird/data/security4.fdb
-	sync_replica = SYSDBA:s3cr3t_-Pass@test-2-0.test-members.default.svc/3050:/var/lib/firebird/data/security4.fdb
+	sync_replica = SYSDBA:s3cr3t_-Pass@127.1.0.1/13050:/var/lib/firebird/data/security4.fdb
+	sync_replica = SYSDBA:s3cr3t_-Pass@127.1.0.2/13050:/var/lib/firebird/data/security4.fdb
 }
 
 database = /var/lib/firebird/data/a.fdb
 {
-	sync_replica = SYSDBA:s3cr3t_-Pass@test-1-0.test-members.default.svc/3050:/var/lib/firebird/data/a.fdb
-	sync_replica = SYSDBA:s3cr3t_-Pass@test-2-0.test-members.default.svc/3050:/var/lib/firebird/data/a.fdb
+	sync_replica = SYSDBA:s3cr3t_-Pass@127.1.0.1/13050:/var/lib/firebird/data/a.fdb
+	sync_replica = SYSDBA:s3cr3t_-Pass@127.1.0.2/13050:/var/lib/firebird/data/a.fdb
 }
 
 database = /var/lib/firebird/data/b.fdb
 {
-	sync_replica = SYSDBA:s3cr3t_-Pass@test-1-0.test-members.default.svc/3050:/var/lib/firebird/data/b.fdb
-	sync_replica = SYSDBA:s3cr3t_-Pass@test-2-0.test-members.default.svc/3050:/var/lib/firebird/data/b.fdb
+	sync_replica = SYSDBA:s3cr3t_-Pass@127.1.0.1/13050:/var/lib/firebird/data/b.fdb
+	sync_replica = SYSDBA:s3cr3t_-Pass@127.1.0.2/13050:/var/lib/firebird/data/b.fdb
 }
 `
 	if got != want {
@@ -120,8 +120,8 @@ func TestReplicationConfigSeeding(t *testing.T) {
 		dbPath := "/var/lib/firebird/data/" + db
 		b := "\ndatabase = " + dbPath + "\n{\n"
 		for _, replica := range replicas {
-			b += "\tsync_replica = SYSDBA:" + replicationTestPassword + "@" + replica +
-				".test-members.default.svc/3050:" + dbPath + "\n"
+			host := map[string]string{testReplica0: "127.1.0.1", testReplica1: "127.1.0.2"}[replica]
+			b += "\tsync_replica = SYSDBA:" + replicationTestPassword + "@" + host + "/13050:" + dbPath + "\n"
 		}
 		return b + "}\n"
 	}

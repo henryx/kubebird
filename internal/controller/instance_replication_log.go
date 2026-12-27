@@ -184,9 +184,12 @@ func replicasForLogError(instance *kubebirdv1.Instance, entry replicationLogErro
 	status := instance.Status.Replication
 	if entry.host != "" {
 		for _, replica := range status.Replicas {
-			host := strings.TrimSuffix(replicaHost(instance, replica.Name), fmt.Sprintf("/%d", firebirdPort))
-			if entry.host == host || strings.HasPrefix(entry.host, host+"/") || strings.HasPrefix(entry.host, host+":") {
-				return []string{replica.Name}
+			// By its own name too: an entry may predate the proxy.
+			for _, address := range []string{replicaProxyHost(instance, replica.Name), replicaHost(instance, replica.Name)} {
+				host, _, _ := strings.Cut(address, "/")
+				if entry.host == host || strings.HasPrefix(entry.host, host+"/") || strings.HasPrefix(entry.host, host+":") {
+					return []string{replica.Name}
+				}
 			}
 		}
 		return nil

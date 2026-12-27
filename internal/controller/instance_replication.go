@@ -32,6 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kubebirdv1 "github.com/henryx/kubebird/api/v1"
+	"github.com/henryx/kubebird/internal/fence"
 )
 
 // Primary side of Firebird's own replication (spec.replicas,
@@ -100,6 +101,18 @@ func replicationSecretName(instance *kubebirdv1.Instance) string {
 // through the members' headless Service.
 func replicaHost(instance *kubebirdv1.Instance, podName string) string {
 	return fmt.Sprintf("%s.%s.%s.svc/%d", podName, membersServiceName(instance), instance.Namespace, firebirdPort)
+}
+
+// replicaProxyHost returns the host/port the primary's replication.conf
+// names a replica by: its address on the sidecar's proxy (fence.Proxy),
+// which fails the connection within seconds when the replica doesn't
+// answer, or replicaHost for a pod that isn't a member's.
+func replicaProxyHost(instance *kubebirdv1.Instance, podName string) string {
+	n, ok := memberOrdinal(instance, podMember(instance, podName))
+	if !ok {
+		return replicaHost(instance, podName)
+	}
+	return fmt.Sprintf("%s/%d", fence.ProxyAddress(n), fence.ProxyPort)
 }
 
 // replicatedDatabases returns the file names of the databases the primary
@@ -184,7 +197,7 @@ func replicationConfig(instance *kubebirdv1.Instance, password string) string {
 		dbPath := path.Join(primaryDataMountPath, name)
 		fmt.Fprintf(&b, "\ndatabase = %s\n{\n", dbPath)
 		for _, replica := range replicas {
-			fmt.Fprintf(&b, "\tsync_replica = %s:%s@%s:%s\n", sysdbaUsername, password, replicaHost(instance, replica), dbPath)
+			fmt.Fprintf(&b, "\tsync_replica = %s:%s@%s:%s\n", sysdbaUsername, password, replicaProxyHost(instance, replica), dbPath)
 		}
 		b.WriteString("}\n")
 	}

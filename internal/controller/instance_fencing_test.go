@@ -70,7 +70,8 @@ func TestFencedPodTemplate(t *testing.T) {
 		t.Errorf("first init container = %s (%s, restartPolicy %v), want the native sidecar",
 			sidecar.Name, sidecar.Image, sidecar.RestartPolicy)
 	}
-	if want := []string{"-namespace=default", "-member=" + testPrimaryMember, "-lease=" + testPrimaryLease, "-failsafe=" + fence.FailsafeDir}; !slices.Equal(sidecar.Args, want) {
+	if want := []string{"-namespace=default", "-member=" + testPrimaryMember, "-lease=" + testPrimaryLease,
+		"-failsafe=" + fence.FailsafeDir, "-proxy=test-%d-0.test-members.default.svc:3050"}; !slices.Equal(sidecar.Args, want) {
 		t.Errorf("sidecar args = %v, want %v", sidecar.Args, want)
 	}
 	if len(spec.InitContainers) != 3 || spec.InitContainers[2].Name != replicaSeedContainerName {
@@ -224,7 +225,14 @@ func TestUnfencedPodTemplate(t *testing.T) {
 			t.Fatal(err)
 		}
 		spec := sts.Spec.Template.Spec
-		if slices.Contains(containerNames(spec.InitContainers), fenceContainerName) || spec.Containers[0].Command != nil ||
+		// Without failover, sync replication still goes through the proxy.
+		proxied := slices.ContainsFunc(spec.InitContainers, func(c corev1.Container) bool {
+			return c.Name == fenceContainerName && slices.Equal(c.Args, []string{proxyArg(instance)})
+		})
+		if proxied != (instance.Spec.Replicas > 0) {
+			t.Errorf("%s: proxied: %v", name, proxied)
+		}
+		if spec.Containers[0].Command != nil ||
 			spec.Containers[0].LivenessProbe.TCPSocket == nil {
 			t.Errorf("%s: still fenced: %+v", name, spec)
 		}

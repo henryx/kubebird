@@ -48,7 +48,7 @@ func main() {
 }
 
 type options struct {
-	namespace, lease, member, permit, failsafe, listen string
+	namespace, lease, member, permit, failsafe, listen, proxy string
 
 	log logr.Logger
 }
@@ -61,11 +61,24 @@ func run() error {
 	flag.StringVar(&o.permit, "permit", fence.PermitFile, "The permit file shared with the Firebird container.")
 	flag.StringVar(&o.failsafe, "failsafe", "", "The directory holding the failsafe's key and replicas.")
 	flag.StringVar(&o.listen, "listen", "", "The address to confirm on, on a replica.")
+	flag.StringVar(&o.proxy, "proxy", "", "The replicas' address to proxy replication to, %d being the member's number.")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	o.log = zap.New()
+	if o.proxy != "" {
+		proxy := &fence.Proxy{Target: o.proxy, Log: o.log}
+		if o.lease == "" && o.listen == "" {
+			// A primary without fencing.
+			return proxy.Run(ctx)
+		}
+		go func() {
+			if err := proxy.Run(ctx); err != nil {
+				o.log.Error(err, "Failed to proxy replication")
+			}
+		}()
+	}
 	switch {
 	case o.member == "" || o.namespace == "" || (o.lease == "") == (o.listen == ""):
 		return errors.New("-member, -namespace and either -lease or -listen are required")
